@@ -68,7 +68,7 @@ def test_alignment(science_path, reference_path, output_dir, verbose=1):
             "scamp_exe_loc": "scamp",
             "scamp_astref_catalog": "GAIA-DR3",
             "scamp_ref_timeout": 60,
-            "scamp_ref_server": "vizier.cfa.harvard.edu",
+            "scamp_ref_server": "vizier.idia.ac.za",
         },
         "template_subtraction": {
             "alignment_method": "swarp",
