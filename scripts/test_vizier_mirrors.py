@@ -35,6 +35,7 @@ import requests
 # Mirror list from https://vizier.cds.unistra.fr/doc/asu-summary.htx
 # (host label, hostname, location)
 MIRRORS = [
+    ("IDIA", "vizier.idia.ac.za", "Cape Town, ZA"),
     ("CDS", "vizier.cds.unistra.fr", "Strasbourg, FR"),
     ("CFA", "vizier.cfa.harvard.edu", "Harvard, US"),
     ("CADC", "vizier.hia.nrc.ca", "Victoria, CA"),
