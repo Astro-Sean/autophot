@@ -1399,8 +1399,10 @@ def _coverage_optimal_center(ra_deg, dec_deg, region):
 
 
 # VizieR mirrors that carry J/ApJ/867/105/refcat2, tried in order.
-# The unistra primary has served 404s; the CfA mirror is reliable.
+# The IDIA mirror (South Africa) leads; the unistra primary has served
+# 404s.  catalog.vizier_server is prepended at call time when set.
 _REFCAT_VIZIER_SERVERS = (
+    "vizier.idia.ac.za",
     "vizier.cfa.harvard.edu",
     "vizier.cds.unistra.fr",
     "vizier.nao.ac.jp",
@@ -2661,7 +2663,8 @@ class Catalog:
         return res
 
     def fetch_refcat2_vizier(
-        self, ra, dec, sr, nsources=1000, servers=None, row_limit=100000
+        self, ra, dec, sr, nsources=1000, servers=None, row_limit=100000,
+        preferred=None,
     ):
         """Fetch ATLAS-RefCat2 through the VizieR mirror (no credentials).
 
@@ -2670,8 +2673,18 @@ class Catalog:
         tried in order; a mirror that is down or does not carry the
         catalog just yields the next one.  ``row_limit`` must be finite -
         VizieR silently returns nothing for an unrestricted query.
+        ``preferred`` (host or host list, e.g. catalog.vizier_server)
+        leads the built-in mirror order when ``servers`` is unset.
         """
-        servers = list(servers) if servers else list(_REFCAT_VIZIER_SERVERS)
+        if servers:
+            servers = list(servers)
+        else:
+            if isinstance(preferred, str):
+                preferred = [preferred]
+            preferred = [str(h).strip() for h in (preferred or []) if h]
+            servers = preferred + [
+                s for s in _REFCAT_VIZIER_SERVERS if s not in preferred
+            ]
         # Request every column: VizieR returns an empty table when an
         # explicit column name does not exist on that mirror, and
         # names differ between mirrors.  The schema map below selects
@@ -3234,6 +3247,7 @@ class Catalog:
                                 servers=_rcfg.get("refcat_vizier_servers"),
                                 row_limit=_rcfg.get("refcat_vizier_row_limit")
                                 or 100000,
+                                preferred=_rcfg.get("vizier_server"),
                             )
                         except Exception as e:
                             _refcat_errors.append(f"vizier: {e}")
@@ -3315,6 +3329,10 @@ class Catalog:
                     )
                     # vizier_query_region retries across the public
                     # mirrors; a CDS outage no longer fails the image.
+                    # catalog.vizier_server picks the preferred host.
+                    _vizier_srv = (
+                        self.input_yaml.get("catalog", {}) or {}
+                    ).get("vizier_server")
                     if use_box:
                         # Rectangular query matched to the footprint
                         # bounds: no cone-corner waste (~36% of the
@@ -3325,12 +3343,14 @@ class Catalog:
                             height=Angle(box_wh[1], "deg"),
                             catalog=catalogName,
                             frame="icrs",
+                            servers=_vizier_srv,
                         )
                     else:
                         catalog_search = vizier_query_region(
                             query_coords,
                             radius=Angle(radius_deg, "deg"),
                             catalog=catalogName,
+                            servers=_vizier_srv,
                         )
                     if len(catalog_search) < 1:
                         selectedCatalog = pd.DataFrame()
