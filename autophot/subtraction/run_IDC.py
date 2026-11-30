@@ -63,6 +63,8 @@ from ..core.functions import (
     refresh_sibling_weight_map,
     invalidate_fits_cache,
     stat_block,
+    configured_vizier_server,
+    DEFAULT_VIZIER_SERVER,
 )
 from ..pipeline.wcs import get_wcs, _normalize_projection_codes
 from .run_sex import SExtractorWrapper
@@ -182,7 +184,7 @@ class ImageDistortionCorrector:
         "SOLVE_ASTROM": "Y",
         "SOLVE_PHOTOM": "N",  # Alignment-only; photometric solution unused and wastes time
         "REF_TIMEOUT": 60,
-        "REF_SERVER": "vizier.cfa.harvard.edu",
+        "REF_SERVER": DEFAULT_VIZIER_SERVER,
         "DISTORT_DEGREES": None,  # Will be set from config
         "MATCH": "Y",
         "MATCH_RESOL": 0,
@@ -8744,7 +8746,9 @@ class ImageDistortionCorrector:
         _yaml_scamp = {
             "REF_TIMEOUT": int(wcs_cfg.get("scamp_ref_timeout", 60)),
             "REF_SERVER": str(
-                wcs_cfg.get("scamp_ref_server") or "vizier.cfa.harvard.edu"
+                wcs_cfg.get("scamp_ref_server")
+                or configured_vizier_server(iy)
+                or DEFAULT_VIZIER_SERVER
             ),
             "CROSSID_RADIUS": float(wcs_cfg.get("scamp_crossid_radius", 2.5)),
             "POSITION_MAXERR": float(wcs_cfg.get("scamp_position_maxerr", 1.0)),
