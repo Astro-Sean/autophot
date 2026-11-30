@@ -41,6 +41,8 @@ from ..core.functions import (
     cap_console_lines,
     which_exe,
     ascii_table,
+    configured_vizier_server,
+    DEFAULT_VIZIER_SERVER,
     STATUS,
 )  # type: ignore
 
@@ -156,8 +158,9 @@ def _log_scamp_vizier_failure_hint(
         "SCAMP astrometric catalog fetch failed (Vizier/network).\n"
         "    Raise `wcs.scamp_ref_timeout` (AutoPHoT default 60 s; SCAMP\n"
         "    built-in is 10 s) or set `wcs.scamp_ref_server` to another\n"
-        "    mirror (default is vizier.cfa.harvard.edu; alternatives\n"
-        "    include vizier.unistra.fr, vizier.ast.cam.ac.uk).\n"
+        "    mirror (default is catalog.vizier_server, i.e.\n"
+        "    vizier.idia.ac.za; alternatives include\n"
+        "    vizier.cfa.harvard.edu, vizier.ast.cam.ac.uk).\n"
         "    SCAMP log: %s",
         scamp_log_fpath,
     )
@@ -2540,7 +2543,11 @@ class WCSSolver:
                 "MOSAIC_TYPE": str(wcs_cfg.get("scamp_mosaic_type", "UNCHANGED")),
                 "STABILITY_TYPE": str(wcs_cfg.get("scamp_stability_type", "EXPOSURE")),
             }
-            _ref_srv = wcs_cfg.get("scamp_ref_server") or "vizier.cfa.harvard.edu"
+            _ref_srv = (
+                wcs_cfg.get("scamp_ref_server")
+                or configured_vizier_server(self.default_input)
+                or DEFAULT_VIZIER_SERVER
+            )
             scamp_cfg["REF_SERVER"] = str(_ref_srv).strip()
             with open(scamp_cfg_path, "w") as f:
                 for k, v in scamp_cfg.items():
@@ -5145,7 +5152,9 @@ class WCSSolver:
                             # origin - drop the distortion to emit a pure TAN
                             # solution (honest, not subtly wrong).
                             for _dk in list(wcs_header.keys()):
-                                _ku = str(_dk).upper().lstrip("HIERARCH ")
+                                _ku = str(_dk).upper()
+                                if _ku.startswith("HIERARCH "):
+                                    _ku = _ku[len("HIERARCH ") :]
                                 if _ku.startswith(_WCS_KEY_STEMS) or _ku.startswith(
                                     ("PV", "D_", "DP_")
                                 ):
