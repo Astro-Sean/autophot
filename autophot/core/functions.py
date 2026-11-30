@@ -203,10 +203,13 @@ def patch_simbad_session_timeout(timeout: float = 30.0) -> None:
 
 
 # VizieR mirror list (https://vizier.cds.unistra.fr/doc/asu-summary.htx).
-# The query itself is the health check: only exceptions trigger failover,
-# an empty TableList is a valid answer on any host.  The first winner is
-# cached on the class so later calls in the process skip dead mirrors.
+# The IDIA mirror (South Africa) leads: the CDS primary has recurring
+# outages.  The query itself is the health check: only exceptions trigger
+# failover, an empty TableList is a valid answer on any host.  The first
+# winner is cached on the class so later calls in the process skip dead
+# mirrors.
 VIZIER_MIRRORS = (
+    "vizier.idia.ac.za",
     "vizier.cds.unistra.fr",
     "vizier.cfa.harvard.edu",
     "vizier.hia.nrc.ca",
@@ -216,24 +219,55 @@ VIZIER_MIRRORS = (
     "data.bao.ac.cn",
 )
 
+# Fallback host for code paths that take a single server (e.g. SCAMP
+# REF_SERVER) when neither that key nor catalog.vizier_server is set.
+DEFAULT_VIZIER_SERVER = VIZIER_MIRRORS[0]
 
-def vizier_query_region(*args, **kwargs):
+
+def configured_vizier_server(input_yaml):
+    """``catalog.vizier_server`` as a single host string, or None.
+
+    The key accepts a host or an ordered host list; single-server callers
+    (SCAMP REF_SERVER) take the first entry.
+    """
+    cat = (input_yaml or {}).get("catalog") or {}
+    srv = cat.get("vizier_server")
+    if isinstance(srv, (list, tuple)):
+        srv = next((h for h in srv if h), None)
+    srv = str(srv).strip() if srv else ""
+    return srv or None
+
+
+def vizier_query_region(*args, servers=None, **kwargs):
     """Vizier.query_region with failover across the public mirrors.
 
     CDS outages return 404s on /viz-bin/*, which astroquery turns into
     HTTPError - retry the same query on the next mirror instead of
-    failing the whole image.
+    failing the whole image.  ``servers`` (a host or ordered host list,
+    e.g. catalog.vizier_server) leads the order; the host that answered
+    last follows, then the remaining public mirrors.
     """
     from astroquery.vizier import Vizier
 
+    preferred = []
+    if servers:
+        if isinstance(servers, str):
+            servers = [servers]
+        preferred = [str(h).strip() for h in servers if h]
+
     hosts = list(VIZIER_MIRRORS)
+    for host in reversed(preferred):
+        if host in hosts:
+            hosts.remove(host)
+        hosts.insert(0, host)
+
     current = getattr(
         Vizier, "_autophot_vizier_host", getattr(Vizier, "VIZIER_SERVER", None)
     )
-    if current in hosts:
-        hosts.remove(current)
-    if current:
-        hosts.insert(0, current)
+    if current and current not in preferred:
+        if current in hosts:
+            hosts.remove(current)
+        hosts.insert(len(preferred), current)
 
     last_exc = None
     for host in hosts:
@@ -3167,6 +3201,7 @@ _CONFIG_LOADED_SECTIONS = (
     "limiting_magnitude",
     "alignment",
     "template_subtraction",
+    "stacking",
     "background",
     "zeropoint",
     "error",
@@ -3226,7 +3261,9 @@ _CONFIG_DEPRECATED_KEYS = {
 # case-insensitive.  A bad value otherwise degrades silently (forceconv maps
 # to REF) or to a mid-run warning (finder, alignment_method).
 _CONFIG_ENUM_VALUES = {
-    "template_subtraction.method": {"sfft", "hotpants", "zogy", "auto"},
+    "template_subtraction.method": {"sfft", "hotpants", "zogy", "auto", "lutra"},
+    "template_subtraction.lutra_shift_method": {"auto", "wcs", "fft"},
+    "stacking.method": {"swarp", "scamp_swarp", "lutra"},
     "template_subtraction.forceconv": {"auto", "ref", "sci"},
     "template_subtraction.zogy_nan_fill": {"median", "zero"},
     "template_subtraction.alignment_method": {
