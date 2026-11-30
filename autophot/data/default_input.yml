@@ -398,7 +398,7 @@ default_input:
     sextractor_exe_loc: null # str|null --- Optional explicit path to SExtractor executable.
     scamp_astref_catalog: GAIA-DR3 # str --- Reference catalog name for SCAMP (if used).
     scamp_ref_timeout: 120 # int --- Vizier connection timeout (s) for SCAMP REF_TIMEOUT (built-in default 10 is often too low).
-    scamp_ref_server: vizier.unistra.fr # str --- SCAMP REF_SERVER (Vizier mirror). Override if needed (e.g. vizier.unistra.fr, vizier.ast.cam.ac.uk).
+    scamp_ref_server: null # str|null --- SCAMP REF_SERVER (VizieR mirror). Null inherits catalog.vizier_server (default vizier.idia.ac.za, South Africa); set to override (e.g. vizier.cfa.harvard.edu, vizier.ast.cam.ac.uk).
     scamp_single_call: True # bool --- If True (default), run SCAMP only once per image (disables multi-trial optimization).
     scamp_optimize_after_solve: False # bool --- (Advanced) If True, try multiple SCAMP parameter trials after solve-field.
     scamp_optimize_max_trials: 1 # int --- Maximum SCAMP optimization trials to evaluate (1=base only).
@@ -546,9 +546,11 @@ default_input:
     coverage_recenter_min: 0.8 # float --- Coverage fraction below which the auto-catalog optimizer re-centres a cone query on covered sky. A survey boundary through the field leaves the footprint-centred query half-empty; distance-ordered (refcat, legacy) and radius-clamped cones then spend their row budget on unobserved sky, so the query is re-issued centred on the covered portion and kept only when the required box gains coverage or rows. The adopted centre propagates into catalog_query_regions for the per-image downloads. Box backends (apass, 2mass, sdss) cover their region exactly and are never recentred - a boundary cannot gain sources by moving. Set <= 0 or null to disable.
     refcat_nsources: null # int|null --- Max RefCat2 rows kept per query (spatially subsampled from a wider fetch so coverage stays uniform). When null the cap scales with the query area (~3 sources/arcmin^2, floored at 500, capped at 10000) so the footprint-anchored optimizer regions are not thinned to the old flat 500; the cap rides in the cache filename so older truncated caches are not reused.
 
+    vizier_server: vizier.idia.ac.za # str|list|null --- Preferred VizieR mirror host(s) for CDS catalog queries (APASS/2MASS/SDSS downloads, RefCat2 via VizieR, and SCAMP astrometric reference when wcs.scamp_ref_server is unset). The IDIA mirror (South Africa) is the default; any public mirror host or ordered host list works (e.g. vizier.cfa.harvard.edu, vizier.cds.unistra.fr). Configured hosts are tried first; the remaining public mirrors act as failover during outages. Null keeps the built-in order (IDIA first).
+
     refcat_backend: auto # str --- Which transport fetches RefCat2 rows: 'auto' tries local files, then the VizieR mirror (no MAST credentials needed), then MAST CasJobs (quick endpoint, then the queued job). 'local', 'vizier', or 'casjobs' pins a single path. CasJobs remains the fallback for caps beyond what VizieR can page.
 
-    refcat_vizier_servers: null # list|null --- Ordered VizieR mirror hosts for the refcat2 cone query (e.g. [vizier.cfa.harvard.edu, vizier.cds.unistra.fr]). Mirrors are tried in order since any single host can be down or missing the catalog. Null uses the built-in mirror list.
+    refcat_vizier_servers: null # list|null --- Ordered VizieR mirror hosts for the refcat2 cone query (e.g. [vizier.cfa.harvard.edu, vizier.cds.unistra.fr]). Mirrors are tried in order since any single host can be down or missing the catalog. Null uses catalog.vizier_server followed by the built-in mirror list.
 
     refcat_vizier_row_limit: 100000 # int --- Max rows paged from VizieR per refcat2 cone query. Must stay finite: an unrestricted VizieR query returns nothing. Values far above real field density just waste bandwidth; hitting the limit warns since the cone is then centre-biased.
 
@@ -881,7 +883,7 @@ default_input:
     gaia_cache_dir: null # str|null --- Directory to cache downloaded GAIA-DR3 reference catalogs for SCAMP. If null, uses ~/.autophot/scamp_gaia_cache. Caching avoids repeated Vizier downloads for the same field.
     gaia_cache_ttl_days: 30 # int --- Time-to-live for cached GAIA catalogs (days). GAIA-DR3 is static, so long TTLs are safe.
     preserve_scamp_logs: False # bool --- If True, keep SCAMP log files on failure for debugging. Useful when diagnosing astrometric alignment issues.
-    method: sfft # str --- Subtraction backend (sfft default; hotpants or zogy optional where available; auto selects from image quality). "auto" picks ZOGY for well-sampled frames (broad FWHM >= 2.5 px) with PSF stamps available when the science/template PSF is matched (FWHM ratio < 1.5) OR when the vetted matching-source count cannot constrain SFFT's delta-basis kernel ((2*hw+1)^2 pixels > sfft_kernel_pix_per_source per source -- sparse fields leave the SFFT solve noise-dominated with broken flux scaling, while ZOGY's PSF-derived kernel needs almost no sources), and SFFT otherwise. The in-subtract cascade (zogy -> sfft -> hotpants) still falls through on failure. The ZOGY backend is a self-contained numpy implementation (no external package needed).
+    method: sfft # str --- Subtraction backend (sfft default; hotpants or zogy optional where available; auto selects from image quality; lutra uses the band template folder as a set of undersampled reference frames -- Schlanger & Zackay 2026). "auto" picks ZOGY for well-sampled frames (broad FWHM >= 2.5 px) with PSF stamps available when the science/template PSF is matched (FWHM ratio < 1.5) OR when the vetted matching-source count cannot constrain SFFT's delta-basis kernel ((2*hw+1)^2 pixels > sfft_kernel_pix_per_source per source -- sparse fields leave the SFFT solve noise-dominated with broken flux scaling, while ZOGY's PSF-derived kernel needs almost no sources), and SFFT otherwise. The in-subtract cascade (zogy -> sfft -> hotpants) still falls through on failure. The ZOGY backend is a self-contained numpy implementation (no external package needed). "lutra" (EXPERIMENTAL - not recommended for production photometry) is different in kind: it consumes the whole <band>_template folder as a set of undersampled reference frames rather than one aligned template. Frames already sharing the science pixel grid modulo translation (dithered same-instrument sets) are used natively to preserve their sub-pixel dithers; off-grid frames are resampled onto the science grid with alignment_method and contribute at science resolution. Without >= B^2 natively dithered members the product is degraded -- use sfft instead. See the lutra_* keys below.
     sky_subtract: True # bool --- Subtract the sigma-clipped median sky from both images before subtraction. SFFT ONLY: the sky-subtracted copies are written to temporary prepared FITS files inside the SFFT branch, so a SFFT->HOTPANTS fallback always retries on the original images (HOTPANTS models the background itself via -bgo; ZOGY subtracts its own median internally). Without this the sky pedestal creates step edges at SFFT mask boundaries that contaminate the kernel solution. Invalid/sentinel pixels are preserved as NaN. Backward compat: sfft_sky_subtract and zogy_sky_subtract are still read as fallbacks.
     common_grid_tol_px: 0.5 # float --- Maximum allowed science-vs-template WCS disagreement (pixels, probed at frame corners and centre) before subtraction refuses to run. The backends subtract pixel-by-pixel, so both inputs must share a common pixel grid after alignment.
     zogy_per_pixel_noise: True # bool --- Compute per-pixel noise maps for ZOGY variance estimation. When True, estimates local noise on a coarse grid (zogy_noise_map_box_size) and upsamples. Captures spatially varying noise (chip gaps, bright galaxy backgrounds). A supplied pipeline noise map (the folded <base>.weight.fits product, when present and grid-valid) always takes precedence over this internal estimate. NOTE: the maps feed only the S/Scorr detection maps (ZOGY Eqs. 25-31) -- the difference image D itself always uses the scalar noise estimate, so this option has no effect unless zogy_write_score_images is also enabled.
@@ -1075,6 +1077,42 @@ default_input:
     inpaint_dilate_radius: 6 # int --- Mask dilation radius (pixels) around saturated cores before inpainting.
     subtraction_saturate_fraction: 0.90 # float --- Saturation threshold as fraction of SATURATE for source filtering in template subtraction. Sources with peak_flux >= this fraction * SATURATE are excluded from kernel fitting to avoid non-linear regime. Matches PSF building default (0.9).
     inpaint_max_mask_fraction: 0.01 # float --- Safety limit: skip inpainting if mask covers more than this fraction of the image.
+
+    # LUTRA backend (method: lutra) -- Schlanger & Zackay 2026, arXiv:2607.18054.
+    # The <band>_template folder is treated as a set of undersampled reference
+    # frames on the science grid; the output is diff_<base>.fits (science grid,
+    # flux-conserving block sum) plus diff_<base>_hres.fits (super-resolution
+    # map with rescaled WCS). Frames failing the same-grid check are skipped
+    # with warnings; never silently resampled.
+    lutra_downsample: 2 # int --- Super-resolution factor B (HR pixels per LR pixel). 2-3 typical; the sufficient statistic needs >= ~B^2 distinct sub-pixel dithers to constrain the HR grid.
+    lutra_min_ref_images: 4 # int --- Minimum reference frames accepted on the science grid; below this the subtraction refuses to run. LUTRA's coadd is only constrained where the dithers cover the HR phases, so undersampled sets need ~B^2 or more.
+    lutra_padding: 16 # int --- Padding (LR pixels) around the frame for the LUTRA Fourier sufficient statistic; 0 = library default (max PSF stamp width).
+    lutra_shift_method: auto # str --- Sub-pixel shift estimation per frame: "wcs" (WCS pix2world->world2pix through the science frame's WCS), "fft" (masked cross-correlation against the science image), or "auto" (WCS when both sides carry it, else FFT).
+    lutra_grid_scale_tol: 0.02 # float --- Max relative pixel-scale difference accepted between a reference frame's WCS and the science WCS (per axis). LUTRA assumes identical sampling; rotated/scaled frames are rejected, not resampled.
+    lutra_grid_cd_tol: 0.05 # float --- Max absolute difference in the scale-normalised CD matrix elements (rotation/shear test) before a reference frame is rejected as off-grid.
+    lutra_grid_drift_px: 0.3 # float --- Max residual grid offset (pixels) tolerated over the science field after removing the best translation: even a scale/rotation difference small enough to pass lutra_grid_scale_tol/cd_tol displaces pixels by angle x field-size, which LUTRA cannot model. Frames over this drift are resampled onto the science grid via alignment_method - but only when native members alone cannot reach the B^2 floor (resampled members carry no dither and add PSF-mismatch residuals).
+    lutra_reference_dir: null # str|null --- Extra directory scanned (non-recursive) for same-band FITS frames to join the LUTRA reference set. LUTRA's native inputs are dithered same-instrument epochs of the field, which a single survey template can never supply - point this at a folder of earlier same-camera frames (e.g. the run's images dir).
+    lutra_reference_require_band: true # bool --- Discovered frames must match the science frame's FILTER header keyword. Band identity is case-significant: ZTF_r never equals ZTF_R.
+    lutra_reference_max_mjd: null # float|null --- Only frames observed before this MJD join the reference set. Set it to the transient's explosion epoch so frames containing it never contaminate the reference. MJD is read from MJD-OBS/MJD/MJDOBS/OBSMJD/DATE-OBS headers, else a YYYY-MM-DD date in the filename; frames with no usable date are excluded when set.
+    lutra_max_shift_px: 0 # float --- If >0, reject frames whose estimated sub-pixel shift exceeds this many LR pixels (a large shift means the frame is not on the science footprint).
+    lutra_psf: gaussian # str --- Per-frame PSF model: "gaussian" renders a Gaussian at the measured frame FWHM. LUTRA needs the PSF to <~10% multiplicative error; aberration/wings are not captured by the Gaussian, so expect residuals at bright sources.
+    lutra_detect_nsigma: 5 # float --- Detection threshold (MAD sigmas over the LR amplitude-map floor) for sources rendered into the flux-density diff_ product. The amplitude map itself stays complete in diff_*_amplitude.fits; this only controls which sources appear as flux*PSF in the photometry product.
+    lutra_rng_seed: null # int|null --- RNG seed for the LUTRA summary's internal draws; null = nondeterministic.
+
+  # Optional science-image stacking stage. Groups frames by
+  # (band, TELESCOP, INSTRUME) and time_window_hours, co-adds each group,
+  # and feeds the products back into the file list (products land in
+  # <fits_dir>_<outdir_name>/stacks/). Off by default.
+  stacking:
+    enabled: False # bool --- Master switch for the stacking stage.
+    method: swarp # str --- Stacking backend: "swarp" (SWarp co-add on existing WCS), "scamp_swarp" (SExtractor catalogs -> joint SCAMP astrometry -> SWarp), or "lutra" (super-resolution coadd on same-grid frames only -- uses the lutra_* knobs above).
+    time_window_hours: 12 # float --- Maximum MJD span of one stack group (fixed-width window from the group's first member; ~12h = same night).
+    min_members: 2 # int --- Minimum frames per stack group; smaller groups are left unstacked.
+    replace_inputs: True # bool --- If True (default), member frames of a successful stack are removed from the file list so the stack -- not the members -- is photometered. False appends stacks alongside the originals (duplicated photometry on stacked nights).
+    combine_type: MEDIAN # str --- SWarp COMBINE_TYPE for swarp/scamp_swarp backends (MEDIAN, AVERAGE, SUM, ...). MEDIAN is robust to CRs; AVERAGE preserves flux linearity better on clean frames.
+    resampling_type: LANCZOS3 # str --- SWarp RESAMPLING_TYPE (LANCZOS3 default; BILINEAR/NEAREST are cheaper).
+    # LUTRA stacking only: minimum same-grid members after grid filtering.
+    lutra_min_images: 4 # int --- Minimum frames on the anchor grid for a LUTRA stack (>= ~lutra_downsample^2 needed to constrain the HR image).
 
   background:
     crowded_bright_frac_min: 0.40 # float --- Crowded-field trigger based on bright-source fraction (pipeline-specific metric).
