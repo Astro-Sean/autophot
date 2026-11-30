@@ -25,6 +25,7 @@ Created on Thu Oct 27 11:27:05 2022
 # =============================================================================
 import gc
 import glob
+import hashlib
 import json
 import logging
 import os
@@ -6918,6 +6919,23 @@ from ..calibration.zeropoint import FixedSlopeRegressor  # noqa: E402
 # =============================================================================
 
 
+def _template_image_data(fpath) -> Optional[np.ndarray]:
+    """Return the FITS file's image array when it holds a 2-D frame.
+
+    Template folders also collect header-only astrometry products
+    (``*.wcs.fits``) alongside real images; those pass the suffix filter
+    but carry no pixel data (``fits.getdata`` raises ``IndexError``).
+    Weight maps and PSF models are excluded by name upstream.
+    """
+    try:
+        data = fits.getdata(str(fpath))
+    except Exception:
+        return None
+    if getattr(data, "ndim", 0) != 2 or data.size == 0:
+        return None
+    return np.asarray(data)
+
+
 class Templates:
     """
     End-to-end handler for template-based image subtraction.
@@ -7761,18 +7779,100 @@ class Templates:
                     logger.debug("Template filepath: %s", result)
                     return result
 
-            result = str(candidates[0])
-            if template_dir.name.endswith("_template"):
-                logger.debug("Template filepath (legacy folder): %s", result)
-            else:
-                logger.debug("Template filepath: %s", result)
-            return result
+            # Header-only products (e.g. astrometry *.wcs.fits) pass the
+            # suffix filter but carry no image; take the first candidate
+            # that actually contains a 2-D frame.
+            for p in candidates:
+                if _template_image_data(p) is None:
+                    continue
+                result = str(p)
+                if template_dir.name.endswith("_template"):
+                    logger.debug("Template filepath (legacy folder): %s", result)
+                else:
+                    logger.debug("Template filepath: %s", result)
+                return result
+            logger.info(
+                "No usable template image in %s (header-only products skipped)",
+                template_dir,
+            )
 
         logger.info(
             "Template directory does not exist: %s",
             ", ".join(str(d) for d in candidate_dirs),
         )
         return None
+
+    def get_template_set(self) -> List[str]:
+        """
+        Return all template FITS frames for the current filter.
+
+        Same discovery rules as :meth:`get_template` (nearest
+        ``templates`` root, ``<filter>_template`` dir with the legacy
+        ``<filter>p_template`` fallback), but returns every candidate
+        FITS in the first matching directory instead of a single
+        preferred file.  Used by the LUTRA backend, which treats the
+        folder as a set of undersampled reference frames.
+
+        Returns
+        -------
+        list of str
+            Sorted candidate paths (empty when no template dir matches).
+        """
+        use_filter = self.input_yaml.get("imageFilter")
+        if not use_filter:
+            logger.info("Image filter not specified in input YAML")
+            return []
+        use_filter = str(use_filter).strip()
+
+        dir_labels = [f"{use_filter}_template"]
+        if use_filter in {"u", "g", "r", "i", "z"}:
+            dir_labels.append(f"{use_filter}p_template")
+
+        template_roots = self._template_roots()
+        candidate_dirs = [root / d for root in template_roots for d in dir_labels]
+
+        for template_dir in candidate_dirs:
+            if not template_dir.is_dir():
+                continue
+            candidates = []
+            seen_hashes = set()
+            for p in sorted(template_dir.iterdir()):
+                if (
+                    p.suffix.lower() not in {".fits", ".fts", ".fit"}
+                    or "PSF_model_" in p.name
+                    or ".weight" in p.name.lower()
+                ):
+                    continue
+                data = _template_image_data(p)
+                if data is None:
+                    # Header-only products (astrometry *.wcs.fits) are not
+                    # usable reference frames.
+                    continue
+                # Staged duplicates of one template (identical pixels
+                # under a different name) are degenerate set members:
+                # same shift, same noise realisation - they add collinear
+                # rows to the sufficient statistic.  Keep the first copy.
+                try:
+                    digest = hashlib.md5(
+                        np.ascontiguousarray(data).tobytes()
+                    ).hexdigest()
+                    key = (tuple(data.shape), digest)
+                except Exception:
+                    key = None
+                if key is not None:
+                    if key in seen_hashes:
+                        continue
+                    seen_hashes.add(key)
+                candidates.append(str(p))
+            if candidates:
+                logger.info(
+                    "LUTRA reference set: %d frame(s) from %s",
+                    len(candidates), template_dir,
+                )
+                return candidates
+            logger.info("No template files found in %s", template_dir)
+
+        return []
 
     # -----------------------------------------------------------------
     # Alignment
@@ -13594,6 +13694,257 @@ class Templates:
     # Image subtraction
     # -----------------------------------------------------------------
 
+    def subtract_lutra(
+        self,
+        scienceFpath: str,
+        templateFpath: Optional[str] = None,
+        reference_fpaths: Optional[List[str]] = None,
+    ) -> Tuple[
+        Optional[str],
+        Optional[np.ndarray],
+        Optional[List[Tuple[float, float]]],
+        Optional[int],
+    ]:
+        """
+        LUTRA subtraction: optimal transient detection between a set of
+        undersampled reference frames and the science image
+        (Schlanger & Zackay 2026, arXiv:2607.18054).
+
+        Reference frames already on the science lattice (same scale and
+        orientation, only a shift) are consumed directly - resampling
+        them would erase the sub-pixel dither information LUTRA exploits.
+        Frames that fail those grid checks are resampled onto the science
+        grid with the configured ``alignment_method`` cascade and join
+        the solve as non-dithered members at science resolution.
+
+        Parameters
+        ----------
+        scienceFpath : str
+            Science FITS path (original grid, never resampled).
+        templateFpath : str or None
+            Ignored except for logging - kept for signature parity with
+            :meth:`subtract`.  The reference set is discovered via
+            :meth:`get_template_set` unless ``reference_fpaths`` is given.
+        reference_fpaths : list of str or None
+            Explicit reference frames; default is the ``<band>_template``
+            folder contents from :meth:`get_template_set`.
+
+        Returns
+        -------
+        Same 4-tuple as :meth:`subtract`: (differenceFpath,
+        visualization_mask, masked_centers, kernel_half_width).
+        ``differenceFpath`` is the flux-conserving block sum of the
+        super-resolution transient map on the science grid; the native
+        HR map is written alongside as ``diff_<base>_hres.fits``.
+        """
+        try:
+            from .run_lutra import LutraError, run_lutra_subtraction
+        except Exception as exc:
+            logger.warning("LUTRA backend unavailable: %s", exc)
+            return None, None, None, None
+
+        t0 = time.time()
+        logger.info(
+            log_step(f"Image subtraction (LUTRA): {Path(scienceFpath).name}")
+        )
+        logger.warning(
+            "LUTRA is an experimental integration, not a recommended "
+            "subtraction backend: unlike sfft/hotpants it requires a set of "
+            ">= B^2 natively dithered reference frames sharing the science "
+            "pixel lattice. With any other reference set (single template, "
+            "resampled frames) its product is degraded - use sfft for "
+            "production photometry unless such a set exists."
+        )
+        if reference_fpaths is None:
+            reference_fpaths = self.get_template_set()
+        if not reference_fpaths:
+            logger.info(
+                "LUTRA: no frames in the band template folder; relying on "
+                "lutra_reference_dir discovery."
+            )
+            reference_fpaths = []
+
+        cfg = (self.input_yaml or {}).get("template_subtraction", {}) or {}
+
+        # Supplementary reference frames outside the template folder:
+        # same-instrument dithered epochs are LUTRA's native inputs, and a
+        # single survey template can never supply B^2 members.
+        _ref_dir = cfg.get("lutra_reference_dir")
+        if _ref_dir:
+            _ref_dir = str(_ref_dir)
+            if not os.path.isdir(_ref_dir) and not os.path.isabs(_ref_dir):
+                # Relative path: try anchors near the science file - its
+                # own directory and the run root two levels up (the
+                # images_REDUCED/<name>/ layout).
+                _sci_dir = os.path.dirname(os.path.abspath(str(scienceFpath)))
+                for _anchor in (_sci_dir, os.path.dirname(_sci_dir), os.path.dirname(os.path.dirname(_sci_dir))):
+                    _cand = os.path.join(_anchor, _ref_dir)
+                    if os.path.isdir(_cand):
+                        _ref_dir = _cand
+                        break
+            try:
+                from .run_lutra import discover_lutra_references
+
+                _extra = discover_lutra_references(
+                    str(_ref_dir), str(scienceFpath), cfg
+                )
+                _seen = set(reference_fpaths)
+                _new = [fp for fp in _extra if fp not in _seen]
+                if _new:
+                    logger.info(
+                        "LUTRA: %d additional reference candidate(s) from %s",
+                        len(_new),
+                        _ref_dir,
+                    )
+                    reference_fpaths = list(reference_fpaths) + _new
+            except Exception as exc:
+                logger.warning(
+                    "LUTRA: reference discovery in %s failed (%s)",
+                    _ref_dir,
+                    exc,
+                )
+        if not reference_fpaths:
+            logger.warning(
+                "LUTRA: no reference frames found (template folder and "
+                "lutra_reference_dir both empty); skipping subtraction."
+            )
+            return None, None, None, None
+
+        # Triage: frames already on the science lattice keep their native
+        # sub-pixel dithers.  Off-lattice frames are resampled through the
+        # standard alignment cascade ONLY when native coverage alone cannot
+        # reach the B^2 member floor - resampled members have no dither and
+        # their interpolated PSF injects residuals at bright stars, so they
+        # are a rescue, not a supplement.
+        try:
+            from .run_lutra import lutra_min_members, plan_lutra_members
+
+            _sci_hdr = fits.getheader(scienceFpath)
+            _sci_shape = (int(_sci_hdr["NAXIS2"]), int(_sci_hdr["NAXIS1"]))
+            _plan = plan_lutra_members(
+                _sci_shape, get_wcs(_sci_hdr), list(reference_fpaths), cfg
+            )
+            _skipped = _plan.get("skipped", [])
+            _min_ref = lutra_min_members(cfg)
+        except Exception as exc:
+            logger.warning(
+                "LUTRA: reference triage failed (%s); using unaligned set", exc
+            )
+            _skipped = []
+
+        if _skipped:
+            _skipped_paths = {fp for fp, _ in _skipped}
+            _native = [fp for fp in reference_fpaths if fp not in _skipped_paths]
+            _n_native = len(_plan.get("members", []))
+            if _n_native >= _min_ref:
+                logger.info(
+                    "LUTRA: %d off-lattice frame(s) dropped - %d native "
+                    "members already constrain the solve",
+                    len(_skipped),
+                    _n_native,
+                )
+                reference_fpaths = _native
+            else:
+                _needed = _min_ref - _n_native
+                _align_method = str(
+                    cfg.get("alignment_method", "spalipy") or "spalipy"
+                )
+                _aligned = []
+                for fp, why in _skipped:
+                    if len(_aligned) >= _needed:
+                        break
+                    logger.info(
+                        "LUTRA: %s is off the science lattice (%s); aligning "
+                        "via %s (%d more member(s) needed)",
+                        Path(fp).name,
+                        why,
+                        _align_method,
+                        _needed - len(_aligned),
+                    )
+                    res = None
+                    try:
+                        res = self.align(
+                            scienceFpath=str(scienceFpath),
+                            templateFpath=str(fp),
+                            method=_align_method,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "LUTRA: alignment of %s raised %s", Path(fp).name, exc
+                        )
+                    if res is not None and res.success:
+                        _aligned.append(str(res.template_path))
+                    else:
+                        logger.warning(
+                            "LUTRA: %s dropped - alignment failed (%s)",
+                            Path(fp).name,
+                            getattr(res, "message", "no output")
+                            if res is not None
+                            else "exception",
+                        )
+                if _aligned:
+                    logger.info(
+                        "LUTRA: %d reference(s) resampled onto the science "
+                        "grid via %s to reach the %d-member floor; they "
+                        "carry no sub-pixel dither, so the solve is limited "
+                        "to science resolution",
+                        len(_aligned),
+                        _align_method,
+                        _min_ref,
+                    )
+                    if not _native:
+                        logger.warning(
+                            "LUTRA: every reference frame needed resampling - "
+                            "no native dither survives. The transient map is "
+                            "a degenerate-direction solve: expect a positive "
+                            "amplitude bias and residuals at bright stars. "
+                            "For cleaner results use a natively dithered "
+                            "same-grid reference set (lutra_reference_dir), "
+                            "or an aligned-template backend (sfft/hotpants)."
+                        )
+                reference_fpaths = _native + _aligned
+
+            if not reference_fpaths:
+                logger.warning(
+                    "LUTRA: no usable reference frames after triage and "
+                    "alignment; skipping subtraction."
+                )
+                return None, None, None, None
+
+        try:
+            result = run_lutra_subtraction(
+                science_fpath=str(scienceFpath),
+                reference_fpaths=list(reference_fpaths),
+                cfg=cfg,
+                input_yaml=self.input_yaml,
+                out_dir=str(Path(scienceFpath).parent),
+            )
+        except LutraError as exc:
+            logger.warning("LUTRA subtraction failed: %s", exc)
+            return None, None, None, None
+        except Exception:
+            logger.exception("LUTRA subtraction failed unexpectedly")
+            return None, None, None, None
+
+        # Visualisation mask for the subtraction_check diagnostic: mark
+        # pixels the padded/block-summed map could not fill.
+        visualization_mask = None
+        try:
+            with fits.open(result["diff_path"], memmap=False) as _hd:
+                _dm = ~np.isfinite(np.asarray(_hd[0].data))
+            if _dm.any():
+                visualization_mask = np.zeros(_dm.shape, dtype=np.int16)
+                visualization_mask[_dm] = 1
+        except Exception:
+            visualization_mask = None
+
+        logger.info(
+            "LUTRA subtraction completed in %.1fs (%d reference frames, "
+            "downsample=%d)",
+            time.time() - t0, result["n_ref"], result["downsample"],
+        )
+        return result["diff_path"], visualization_mask, None, None
+
     def subtract(
         self,
         scienceFpath: str,
@@ -13637,9 +13988,12 @@ class Templates:
         scienceFpath, templateFpath : str
             Input FITS file paths.
         method : str
-            Initial backend choice ('sfft', 'hotpants', 'zogy', or 'auto').
-            'auto' selects ZOGY for well-sampled, PSF-matched frames and SFFT
-            otherwise, from the measured science/template FWHM.
+            Initial backend choice ('sfft', 'hotpants', 'zogy', 'auto',
+            or 'lutra').  'auto' selects ZOGY for well-sampled,
+            PSF-matched frames and SFFT otherwise, from the measured
+            science/template FWHM.  'lutra' dispatches to
+            :meth:`subtract_lutra` and ignores ``templateFpath`` - the
+            reference set is discovered from the band template folder.
         kernel_order : int
             Spatial-variation polynomial order.
         matching_sources : list of (x, y) or None
@@ -13692,11 +14046,17 @@ class Templates:
         # lowercase names, so a config value like "SFFT" would otherwise be
         # silently skipped and fall through to the validation failure.
         method = str(method or "sfft").strip().lower()
-        if method not in ("sfft", "hotpants", "zogy", "auto"):
+        if method not in ("sfft", "hotpants", "zogy", "auto", "lutra"):
             logger.warning(
                 "Unknown subtraction method %r; defaulting to 'sfft'.", method
             )
             method = "sfft"
+
+        if method == "lutra":
+            return self.subtract_lutra(
+                scienceFpath=scienceFpath,
+                templateFpath=templateFpath,
+            )
 
         t0 = time.time()
         sci_name = Path(scienceFpath).name
