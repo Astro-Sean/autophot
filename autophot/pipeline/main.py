@@ -4721,9 +4721,49 @@ def run_photometry():
             and not prepare_template
         ):
             begin_stage("Template: locate, align, and match")
-            try:
-                templateFpath = template_functions.get_template()
+            _sub_method_cfg = (
+                str(
+                    input_yaml["template_subtraction"].get("method", "sfft")
+                    or "sfft"
+                )
+                .strip()
+                .lower()
+            )
+            if _sub_method_cfg == "lutra":
+                # LUTRA consumes the <band>_template folder directly as a
+                # set of undersampled reference frames sharing the science
+                # grid modulo sub-pixel shifts.  No staging, no alignment:
+                # resampling a frame would erase the dither information
+                # the method is built on, so fpath stays the original
+                # science image.
                 try:
+                    template_set = template_functions.get_template_set()
+                    if not template_set:
+                        # An empty band folder is not fatal for LUTRA when
+                        # lutra_reference_dir is configured: subtract()
+                        # discovers same-band frames there.  Only then is
+                        # the stage skipped here.
+                        _ref_dir = input_yaml["template_subtraction"].get(
+                            "lutra_reference_dir"
+                        )
+                        if not _ref_dir:
+                            raise Exception("Template file not found")
+                        templateFpath = None
+                        logging.info(
+                            "LUTRA: no frames in the band template folder; "
+                            "references will be discovered under %s",
+                            _ref_dir,
+                        )
+                    else:
+                        templateFpath = template_set[0]
+                    template_available = True
+                except Exception as e:
+                    logging.warning("Template acquisition failed: %s", e)
+                    template_available = False
+                    input_yaml["template_subtraction"]["do_subtraction"] = False
+            else:
+                try:
+                    templateFpath = template_functions.get_template()
                     if templateFpath is None:
                         template_available = False
                         raise Exception("Template file not found")
@@ -4944,10 +4984,6 @@ def run_photometry():
                     log_exception(e, "Template alignment failed")
                     template_available = False
                     input_yaml["template_subtraction"]["do_subtraction"] = False
-
-            except Exception as e:
-                log_exception(e, "Template subtraction failed")
-                template_available = False
 
         # =============================================================================
         # Source Masking
@@ -7823,7 +7859,71 @@ def run_photometry():
         PreformSubtraction = False
         ConsistentSources = None
 
+        _sub_method = (
+            str(input_yaml["template_subtraction"].get("method", "sfft") or "sfft")
+            .strip()
+            .lower()
+        )
         if (
+            input_yaml["template_subtraction"].get("do_subtraction", False)
+            and template_available
+            and not prepare_template
+            and _sub_method == "lutra"
+        ):
+            # LUTRA consumes the <band>_template folder as a set of
+            # undersampled reference frames on the science image's
+            # original grid: none of the aligned-template machinery below
+            # (staging, shape cropping, source matching, kernel priors)
+            # applies, and cropping the science image would destroy the
+            # grid the reference frames are anchored to.  templateFpath
+            # only names a member of the set for logging; subtract()
+            # rediscovers the full set via get_template_set().
+            begin_stage("Difference image (template subtraction)")
+            try:
+                fpath, subtraction_mask, masked_centers, kernel_half_width = (
+                    Templates(input_yaml=input_yaml).subtract(
+                        scienceFpath=fpath,
+                        templateFpath=templateFpath,
+                        method="lutra",
+                    )
+                )
+            except Exception as e:
+                log_exception(e)
+                fpath = science_path_original
+                PreformSubtraction = False
+            else:
+                if fpath is None:
+                    logging.warning(
+                        "LUTRA subtraction produced no usable difference image; "
+                        "continuing with the original science image."
+                    )
+                    fpath = science_path_original
+                    PreformSubtraction = False
+                else:
+                    PreformSubtraction = True
+            # Same null-difference sanity check as the aligned backends.
+            image = get_image(fpath)
+            if not np.any(image) or not np.any(np.isfinite(image)):
+                logging.info(
+                    "TEMPLATE SUBTRACTION RETURNED ZERO IMAGE - Attempting on original image"
+                )
+                fpath = science_path_original
+                PreformSubtraction = False
+                image = get_image(fpath)
+            elif PreformSubtraction:
+                try:
+                    _dmed = float(np.nanmedian(image))
+                    _dstd = float(np.nanstd(image))
+                    _dnan = float(np.mean(~np.isfinite(image))) * 100.0
+                    end_stage(
+                        "LUTRA subtraction; diff med %.2f, std %.2f ADU; %.1f%% masked",
+                        _dmed,
+                        _dstd,
+                        _dnan,
+                    )
+                except Exception as _se:
+                    logging.debug("Subtraction summary failed: %s", _se)
+        elif (
             input_yaml["template_subtraction"].get("do_subtraction", False)
             and template_available
             and not prepare_template
