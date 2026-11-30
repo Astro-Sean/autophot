@@ -184,8 +184,8 @@ def parse_scales(text):
 
 def remote_size(url):
     try:
-        req = urllib.request.Request(url, method="HEAD", timeout=30)
-        with urllib.request.urlopen(req) as r:
+        req = urllib.request.Request(url, method="HEAD")
+        with urllib.request.urlopen(req, timeout=30) as r:
             return int(r.headers.get("Content-Length") or -1)
     except Exception:
         return -1
