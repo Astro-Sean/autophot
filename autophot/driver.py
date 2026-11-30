@@ -2463,6 +2463,32 @@ class AutomatedPhotometry:
             else:
                 required_filters = available_filters
 
+            # Optional science-image stacking: group frames by
+            # (band, telescope, instrument) within a time window and
+            # co-add each group.  Stacked products join file_list and
+            # are registered in file_filter_map so every downstream
+            # stage (footprints, filter dispatch, photometry) treats
+            # them as ordinary science frames.  Off by default.
+            _stack_cfg = default_input.get("stacking") or {}
+            if do_photometry and _stack_cfg.get("enabled", False):
+                try:
+                    from .pipeline.stacking import run_stacking
+
+                    file_list, _stack_products = run_stacking(
+                        list(file_list),
+                        getattr(prepare_db, "file_filter_map", {}) or {},
+                        default_input,
+                    )
+                    for _sp in _stack_products:
+                        prepare_db.file_filter_map[
+                            os.path.abspath(_sp["stack_path"])
+                        ] = _sp["band"]
+                except Exception as _st_exc:
+                    _log(
+                        f"[WARNING] Image stacking failed ({_st_exc}); "
+                        "continuing with the unstacked file list."
+                    )
+
             if do_photometry:
                 required_filters = list(set(required_filters))
 
