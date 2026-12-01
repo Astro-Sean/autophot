@@ -19,7 +19,7 @@
 
 AutoPhOT processes FITS images of transients and variable sources. Built on [Photutils](https://photutils.readthedocs.io/) and [Astropy](https://www.astropy.org/), it locates a target in each frame, measures its flux, calibrates the measurements against survey catalogs, and builds a light curve. It supports different telescopes, filters, and pixel scales.
 
-It has been used in <!-- citation-count -->85<!-- /citation-count --> papers so far (updated: <!-- citation-date -->01-12-2026<!-- /citation-date -->; [full list on SciX](https://scixplorer.org/search?q=citations%28bibcode%3A2022A%26A...667A..62B%29&sort=date%20desc)).
+
 
 > [!NOTE]
 > One person maintains AutoPhOT. If you find a problem, open an issue on GitHub and I will look into it.
@@ -126,9 +126,13 @@ e.g. `from autophot.analysis.lightcurve import plot_lightcurve`.
 
 <h2 align="center">Citation</h2>
 
+
+It has been used in <!-- citation-count -->85<!-- /citation-count --> papers so far (updated: <!-- citation-date -->01-12-2026<!-- /citation-date -->; [full list on SciX](https://scixplorer.org/search?q=citations%28bibcode%3A2022A%26A...667A..62B%29&sort=date%20desc)).
+
+
 ![Cumulative count of papers citing AutoPhOT](figures/citations_over_time.png)
 
-If AutoPhOT earns a place in your paper, please cite:
+If AutoPhOT is used in your work, please cite:
 
 > Brennan, S. J., & Fraser, M. 2022, A&A, 667, A62
 
