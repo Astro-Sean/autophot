@@ -452,7 +452,7 @@ class TestTrailMaskAxisAligned:
 class TestMaxiMaskIntegration:
     """Optional MaxiMask defect mask (background.use_maximask).
 
-    These tests stub ``_maximask_probabilities`` so the plumbing (class
+    These tests stub ``_maximask_bitmask`` so the plumbing (class
     selection, thresholding, dilation, union into the defect masks, seeding
     into the source mask) is checked without TensorFlow.  Real end-to-end
     inference is covered by tests/MaxiMask.
@@ -476,23 +476,20 @@ class TestMaxiMaskIntegration:
     )
 
     @staticmethod
-    def _fake_probs(shape, hot_regions):
-        """(probs, abbrs, thresh) with the given classes hot on regions."""
-        probs = np.zeros(
-            (len(TestMaxiMaskIntegration.MM_ABBRS),) + shape, dtype=np.float32
-        )
+    def _fake_bitmask(shape, hot_regions):
+        """Packed MaxiMask bits with the given classes hot on regions."""
+        bitmask = np.zeros(shape, dtype=np.uint16)
         for name, region in hot_regions.items():
             idx = TestMaxiMaskIntegration.MM_ABBRS.index(name)
-            probs[idx][region] = 1.0
-        thresh = np.full(len(TestMaxiMaskIntegration.MM_ABBRS), 0.5, dtype=np.float32)
-        return probs, TestMaxiMaskIntegration.MM_ABBRS, thresh
+            bitmask[region] |= np.uint16(1 << idx)
+        return bitmask, TestMaxiMaskIntegration.MM_ABBRS
 
     @staticmethod
-    def _patch_probs(monkeypatch, fake):
+    def _patch_bitmask(monkeypatch, fake):
         monkeypatch.setattr(
             BackgroundSubtractor,
-            "_maximask_probabilities",
-            lambda self, image, batch_size, allow_gpu: fake,
+            "_maximask_bitmask",
+            lambda self, image, batch_size, allow_gpu, include_bg: fake,
         )
 
     def _cfg(self, base_config, **bkg):
@@ -503,7 +500,7 @@ class TestMaxiMaskIntegration:
     def test_disabled_by_default(self, flat_image, base_config, monkeypatch):
         monkeypatch.setattr(
             BackgroundSubtractor,
-            "_maximask_probabilities",
+            "_maximask_bitmask",
             lambda *a, **k: pytest.fail("inference ran while disabled"),
         )
         res = BackgroundSubtractor(base_config).remove(flat_image, plot=False)
@@ -512,16 +509,16 @@ class TestMaxiMaskIntegration:
     def test_union_into_hardware_and_defects(
         self, flat_image, base_config, monkeypatch
     ):
-        fake = self._fake_probs(flat_image.shape, {"SAT": np.s_[40:60, 40:60]})
-        self._patch_probs(monkeypatch, fake)
+        fake = self._fake_bitmask(flat_image.shape, {"SAT": np.s_[40:60, 40:60]})
+        self._patch_bitmask(monkeypatch, fake)
         cfg = self._cfg(base_config, use_maximask=True, maximask_dilate_iterations=0)
         res = BackgroundSubtractor(cfg).remove(flat_image, plot=False)
         assert res["hardware_defects_mask"][40:60, 40:60].all()
         assert res["defects_mask"][40:60, 40:60].all()
 
     def test_class_subset_respected(self, flat_image, base_config, monkeypatch):
-        fake = self._fake_probs(flat_image.shape, {"SAT": np.s_[40:60, 40:60]})
-        self._patch_probs(monkeypatch, fake)
+        fake = self._fake_bitmask(flat_image.shape, {"SAT": np.s_[40:60, 40:60]})
+        self._patch_bitmask(monkeypatch, fake)
         # SAT is hot but not requested: nothing may be flagged.
         cfg = self._cfg(base_config, use_maximask=True, maximask_classes=["CR"])
         res = BackgroundSubtractor(cfg).remove(flat_image, plot=False)
@@ -532,8 +529,8 @@ class TestMaxiMaskIntegration:
         assert res["hardware_defects_mask"][45:55, 45:55].all()
 
     def test_seeded_into_source_mask(self, flat_image, base_config, monkeypatch):
-        fake = self._fake_probs(flat_image.shape, {"TRL": np.s_[10:20, :]})
-        self._patch_probs(monkeypatch, fake)
+        fake = self._fake_bitmask(flat_image.shape, {"TRL": np.s_[10:20, :]})
+        self._patch_bitmask(monkeypatch, fake)
         seen = {}
         orig = BackgroundSubtractor._make_source_mask
 
@@ -547,14 +544,14 @@ class TestMaxiMaskIntegration:
         assert seen["initial_mask"][10:20, :].all()
 
     def test_inference_failure_is_graceful(self, flat_image, base_config, monkeypatch):
-        self._patch_probs(monkeypatch, None)
+        self._patch_bitmask(monkeypatch, None)
         cfg = self._cfg(base_config, use_maximask=True)
         res = BackgroundSubtractor(cfg).remove(flat_image, plot=False)
         assert res["image"].shape == flat_image.shape
 
     def test_maximask_active_flag(self, flat_image, base_config, monkeypatch):
-        fake = self._fake_probs(flat_image.shape, {"CR": np.s_[0:5, 0:5]})
-        self._patch_probs(monkeypatch, fake)
+        fake = self._fake_bitmask(flat_image.shape, {"CR": np.s_[0:5, 0:5]})
+        self._patch_bitmask(monkeypatch, fake)
         cfg = self._cfg(base_config, use_maximask=True)
         sub = BackgroundSubtractor(cfg)
         assert sub.maximask_active is False
@@ -564,7 +561,7 @@ class TestMaxiMaskIntegration:
     def test_maximask_active_false_on_failure(
         self, flat_image, base_config, monkeypatch
     ):
-        self._patch_probs(monkeypatch, None)
+        self._patch_bitmask(monkeypatch, None)
         cfg = self._cfg(base_config, use_maximask=True)
         sub = BackgroundSubtractor(cfg)
         sub.remove(flat_image, plot=False)
@@ -577,7 +574,7 @@ class TestMaxiMaskIntegration:
     ):
         monkeypatch.setattr(
             BackgroundSubtractor,
-            "_maximask_probabilities",
+            "_maximask_bitmask",
             lambda *a, **k: pytest.fail("inference ran while disabled"),
         )
         sub = BackgroundSubtractor(base_config)
@@ -585,8 +582,8 @@ class TestMaxiMaskIntegration:
         assert sub.maximask_active is False
 
     def test_string_classes_parsed(self, flat_image, base_config, monkeypatch):
-        fake = self._fake_probs(flat_image.shape, {"CR": np.s_[0:5, 0:5]})
-        self._patch_probs(monkeypatch, fake)
+        fake = self._fake_bitmask(flat_image.shape, {"CR": np.s_[0:5, 0:5]})
+        self._patch_bitmask(monkeypatch, fake)
         cfg = self._cfg(base_config, use_maximask=True, maximask_classes="CR, SAT")
         res = BackgroundSubtractor(cfg).remove(flat_image, plot=False)
         assert res["hardware_defects_mask"][1:4, 1:4].all()
@@ -622,8 +619,8 @@ class TestMaxiMaskIntegration:
         self, flat_image, base_config, monkeypatch, tmp_path
     ):
         """With plot=True a Maximask_<base> figure lands next to fpath."""
-        fake = self._fake_probs(flat_image.shape, {"TRL": np.s_[40:44, 30:60]})
-        self._patch_probs(monkeypatch, fake)
+        fake = self._fake_bitmask(flat_image.shape, {"TRL": np.s_[40:44, 30:60]})
+        self._patch_bitmask(monkeypatch, fake)
         cfg = self._cfg(base_config, use_maximask=True, maximask_classes=["TRL"])
         sub = BackgroundSubtractor(cfg)
         sub.remove(flat_image, plot=True)
@@ -641,8 +638,8 @@ class TestMaxiMaskIntegration:
     ):
         """use_maximask must emit Maximask_<base> even on plot=False passes -
         the second/third remove() calls per epoch run without diagnostics."""
-        fake = self._fake_probs(flat_image.shape, {"SAT": np.s_[40:44, 30:60]})
-        self._patch_probs(monkeypatch, fake)
+        fake = self._fake_bitmask(flat_image.shape, {"SAT": np.s_[40:44, 30:60]})
+        self._patch_bitmask(monkeypatch, fake)
         cfg = self._cfg(base_config, use_maximask=True, maximask_classes=["SAT"])
         BackgroundSubtractor(cfg).remove(flat_image, plot=False)
         assert len(list(tmp_path.glob("Maximask_*"))) == 1
@@ -652,7 +649,7 @@ class TestMaxiMaskIntegration:
     ):
         """A failed/unavailable MaxiMask stage still leaves a figure behind,
         annotated with the reason, so 'requested but broken' is visible."""
-        self._patch_probs(monkeypatch, None)
+        self._patch_bitmask(monkeypatch, None)
         cfg = self._cfg(base_config, use_maximask=True)
         sub = BackgroundSubtractor(cfg)
         sub.remove(flat_image, plot=False)
@@ -664,13 +661,13 @@ class TestMaxiMaskIntegration:
         call must reuse the cached mask instead of re-running inference."""
         calls = []
 
-        def counting(self, image, batch_size, allow_gpu):
+        def counting(self, image, batch_size, allow_gpu, include_bg):
             calls.append(1)
-            return TestMaxiMaskIntegration._fake_probs(
+            return TestMaxiMaskIntegration._fake_bitmask(
                 image.shape, {"CR": np.s_[0:5, 0:5]}
             )
 
-        monkeypatch.setattr(BackgroundSubtractor, "_maximask_probabilities", counting)
+        monkeypatch.setattr(BackgroundSubtractor, "_maximask_bitmask", counting)
         cfg = self._cfg(base_config, use_maximask=True)
         sub = BackgroundSubtractor(cfg)
         sub.remove(flat_image, plot=False)
@@ -684,13 +681,13 @@ class TestMaxiMaskIntegration:
         subtracted in place: defects do not move under affine flux changes."""
         calls = []
 
-        def counting(self, image, batch_size, allow_gpu):
+        def counting(self, image, batch_size, allow_gpu, include_bg):
             calls.append(1)
-            return TestMaxiMaskIntegration._fake_probs(
+            return TestMaxiMaskIntegration._fake_bitmask(
                 image.shape, {"CR": np.s_[0:5, 0:5]}
             )
 
-        monkeypatch.setattr(BackgroundSubtractor, "_maximask_probabilities", counting)
+        monkeypatch.setattr(BackgroundSubtractor, "_maximask_bitmask", counting)
         cfg = self._cfg(base_config, use_maximask=True)
         sub = BackgroundSubtractor(cfg)
         sub.remove(flat_image, plot=False)
@@ -702,13 +699,13 @@ class TestMaxiMaskIntegration:
     ):
         """result["maximask_active"] lets callers tell a covered frame
         from a merely configured or failed stage."""
-        fake = self._fake_probs(flat_image.shape, {"CR": np.s_[0:5, 0:5]})
-        self._patch_probs(monkeypatch, fake)
+        fake = self._fake_bitmask(flat_image.shape, {"CR": np.s_[0:5, 0:5]})
+        self._patch_bitmask(monkeypatch, fake)
         cfg = self._cfg(base_config, use_maximask=True)
         res = BackgroundSubtractor(cfg).remove(flat_image, plot=False)
         assert res["maximask_active"] is True
 
-        self._patch_probs(monkeypatch, None)
+        self._patch_bitmask(monkeypatch, None)
         res = BackgroundSubtractor(cfg).remove(flat_image, plot=False)
         assert res["maximask_active"] is False
 
@@ -720,11 +717,11 @@ class TestMaxiMaskIntegration:
     ):
         """A failed pass after a successful one must not leave
         maximask_active claiming coverage for the new pixels."""
-        fake = self._fake_probs(flat_image.shape, {"CR": np.s_[0:5, 0:5]})
+        fake = self._fake_bitmask(flat_image.shape, {"CR": np.s_[0:5, 0:5]})
         monkeypatch.setattr(
             BackgroundSubtractor,
-            "_maximask_probabilities",
-            lambda self, image, batch_size, allow_gpu: (
+            "_maximask_bitmask",
+            lambda self, image, batch_size, allow_gpu, include_bg: (
                 fake if image.shape == flat_image.shape else None
             ),
         )
@@ -744,11 +741,11 @@ class TestMaxiMaskIntegration:
     ):
         """The SP channel feeds the PSF stamp veto even when "SP" is not
         in maximask_classes - the network computes it regardless."""
-        fake = self._fake_probs(
+        fake = self._fake_bitmask(
             flat_image.shape,
             {"SP": np.s_[10:40, 10:40], "SAT": np.s_[50:60, 50:60]},
         )
-        self._patch_probs(monkeypatch, fake)
+        self._patch_bitmask(monkeypatch, fake)
         cfg = self._cfg(
             base_config,
             use_maximask=True,
@@ -764,6 +761,73 @@ class TestMaxiMaskIntegration:
         assert res["maximask_spike_mask"][10:40, 10:40].all()
         # And "SP" must not appear in the requested-class diagnostics.
         assert "SP" not in sub._maximask_class_masks
+
+    def test_probability_sink_overwrites_overlapping_tiles(self):
+        """Tile overlaps use later-write semantics, not a union of detections."""
+        from autophot.pipeline.background import _MaxiMaskProbabilityBitSink
+
+        sink = _MaxiMaskProbabilityBitSink((3, 3), [0, 2], [0.5, 0.5, 0.5])
+        hot = np.zeros((2, 2, 2), dtype=np.float32)
+        hot[..., 0] = 1.0
+        sink[np.s_[0:2, 0:2]] = hot
+        sink[np.s_[1:3, 1:3]] = np.zeros((2, 2, 2), dtype=np.float32)
+        assert sink.bitmask[0, 0] == 1
+        # The second tile covers pixel (1, 1) and clears the first tile's bit.
+        assert sink.bitmask[1, 1] == 0
+
+    def test_single_bit_sink_overwrites_overlapping_tiles(self):
+        from autophot.pipeline.background import _MaxiMaskSingleBitSink
+
+        sink = _MaxiMaskSingleBitSink((3, 3))
+        sink[np.s_[0:2, 0:2]] = np.full((2, 2), 5.0, dtype=np.float32)
+        sink[np.s_[1:3, 1:3]] = np.zeros((2, 2), dtype=np.float32)
+        assert sink.bitmask[0, 0] == 5
+        assert sink.bitmask[1, 1] == 0
+        assert sink.bitmask.dtype == np.uint16
+
+    def test_bg_request_selects_probability_streaming(
+        self, flat_image, base_config, monkeypatch
+    ):
+        """BG is absent from MaxiMask's packed output, so requesting it must
+        select the per-channel probability fallback."""
+        seen = []
+
+        def fake(self, image, batch_size, allow_gpu, include_bg):
+            seen.append(include_bg)
+            return TestMaxiMaskIntegration._fake_bitmask(image.shape, {})
+
+        monkeypatch.setattr(BackgroundSubtractor, "_maximask_bitmask", fake)
+        cfg = self._cfg(base_config, use_maximask=True, maximask_classes=["BG"])
+        BackgroundSubtractor(cfg).remove(flat_image, plot=False)
+        assert seen == [True]
+
+        seen.clear()
+        cfg = self._cfg(base_config, use_maximask=True, maximask_classes=["SAT"])
+        BackgroundSubtractor(cfg).remove(flat_image, plot=False)
+        assert seen == [False]
+
+    def test_lazy_class_mask_mapping_expands_bits(self):
+        from autophot.pipeline.background import _MaxiMaskClassMasks
+
+        bitmask = np.zeros((4, 4), dtype=np.uint16)
+        bitmask[1:3, 1:3] |= np.uint16(1 << self.MM_ABBRS.index("TRL"))
+        masks = _MaxiMaskClassMasks(bitmask, self.MM_ABBRS, ["TRL"])
+        expanded = masks["TRL"]
+        assert expanded.dtype == bool
+        assert expanded[1:3, 1:3].all()
+        assert int(expanded.sum()) == 4
+        with pytest.raises(KeyError):
+            masks["SAT"]
+
+    def test_duplicate_tiles_keep_last_write_position(self):
+        from autophot.pipeline.background import _maximask_unique_block_coords
+
+        coords = [(0, 0), (200, 0), (0, 0), (200, 200), (200, 0)]
+        assert _maximask_unique_block_coords(coords) == [
+            (0, 0),
+            (200, 200),
+            (200, 0),
+        ]
 
     def test_read_mm_class_table_maps_by_name(self, tmp_path):
         """Class tables are keyed by abbreviation, not row position."""
