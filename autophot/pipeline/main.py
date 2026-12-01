@@ -2470,8 +2470,8 @@ def run_photometry():
 
         logging.getLogger("").addHandler(console)
 
-        # WARNING records get a stable [TAG] prefix and are registered
-        # for the end-of-run warnings recap.
+        # WARNING records get a stable [TAG] prefix and mark their
+        # pipeline stage as warned.
         install_warning_tagger()
         reset_run_state()
 
