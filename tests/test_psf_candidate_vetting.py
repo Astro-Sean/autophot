@@ -141,6 +141,21 @@ class TestSpikeFlagCounts:
         cnt = _psf_spike_flag_counts(mask, [[np.nan, 10.0]], 4)
         assert cnt[0] == 0
 
+    def test_integral_image_path_matches_bruteforce(self):
+        rng = np.random.default_rng(12)
+        mask = rng.random((100, 100)) < 0.1
+        xy = rng.uniform(0, 99, size=(2000, 2))
+        cnt = _psf_spike_flag_counts(mask, xy, 1)
+        expected = []
+        for x, y in xy:
+            xi, yi = int(np.rint(x)), int(np.rint(y))
+            expected.append(
+                np.count_nonzero(
+                    mask[max(yi - 1, 0) : yi + 2, max(xi - 1, 0) : xi + 2]
+                )
+            )
+        assert np.array_equal(cnt, np.asarray(expected, dtype=np.int64))
+
 
 def _build_yaml(tmp_path, phot_extra=None):
     phot = {
