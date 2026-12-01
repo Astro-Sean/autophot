@@ -35,6 +35,10 @@ from autophot.core.functions import (
     load_default_input_schema,
     strict_config_enabled,
     canonical_target_name,
+    ordered_vizier_servers,
+    scamp_vizier_servers,
+    vizier_query_region,
+    VIZIER_MIRRORS,
 )
 
 
@@ -1130,3 +1134,169 @@ class TestExternalWeightToRms:
         assert out.shape == (10, 10)
         # 4:1 depth step survives the resample onto the coarser grid
         assert out[5, 0] / out[5, -1] == pytest.approx(2.0, rel=0.05)
+
+
+# ---------------------------------------------------------------------------
+# VizieR mirror ordering
+# ---------------------------------------------------------------------------
+
+class TestVizierServerOrdering:
+    """Configured VizieR hosts lead, with public mirrors as fallbacks."""
+
+    def test_string_host_leads_public_mirrors(self):
+        hosts = ordered_vizier_servers("example.vizier.host")
+        assert hosts[0] == "example.vizier.host"
+        assert hosts[1:] == list(VIZIER_MIRRORS)
+
+    def test_list_order_and_duplicates_preserved_once(self):
+        hosts = ordered_vizier_servers(
+            ["vizier.cfa.harvard.edu", "custom.host", "vizier.cfa.harvard.edu"]
+        )
+        assert hosts[:2] == ["vizier.cfa.harvard.edu", "custom.host"]
+        assert hosts.count("vizier.cfa.harvard.edu") == 1
+        assert set(VIZIER_MIRRORS).issubset(hosts)
+
+    def test_comma_separated_hosts_are_split(self):
+        hosts = ordered_vizier_servers("one.example, two.example")
+        assert hosts[:2] == ["one.example", "two.example"]
+
+    def test_scamp_uses_catalog_server_list_before_mirrors(self):
+        hosts = scamp_vizier_servers(
+            {"catalog": {"vizier_server": ["first.example", "second.example"]}}
+        )
+        assert hosts[:2] == ["first.example", "second.example"]
+        assert hosts[2] == VIZIER_MIRRORS[0]
+
+    def test_scamp_explicit_server_overrides_catalog_server(self):
+        hosts = scamp_vizier_servers(
+            {"catalog": {"vizier_server": "catalog.example"}},
+            scamp_ref_server="wcs.example",
+        )
+        assert hosts[0] == "wcs.example"
+        assert "catalog.example" not in hosts
+
+
+class TestVizierQueryFailover:
+    """VizieR queries move to the next mirror when a host raises."""
+
+    def test_query_fails_over_and_caches_working_host(self, monkeypatch):
+        from astroquery.vizier import Vizier
+
+        monkeypatch.delattr(Vizier, "_autophot_vizier_host", raising=False)
+        monkeypatch.delattr(Vizier, "_autophot_vizier_failed_hosts", raising=False)
+        calls = []
+
+        def _fake_query(*args, **kwargs):
+            calls.append(Vizier.VIZIER_SERVER)
+            if len(calls) == 1:
+                raise RuntimeError("mirror down")
+            return ["ok"]
+
+        monkeypatch.setattr(Vizier, "query_region", _fake_query)
+        result = vizier_query_region("coords", servers="dead.example")
+
+        assert result == ["ok"]
+        assert calls[0] == "dead.example"
+        assert calls[1] == VIZIER_MIRRORS[0]
+        assert Vizier._autophot_vizier_host == calls[-1]
+
+
+    def test_failed_preferred_host_is_demoted_on_next_query(self, monkeypatch):
+        from astroquery.vizier import Vizier
+
+        monkeypatch.delattr(Vizier, "_autophot_vizier_host", raising=False)
+        monkeypatch.delattr(Vizier, "_autophot_vizier_failed_hosts", raising=False)
+        calls = []
+
+        def _fake_query(*args, **kwargs):
+            calls.append(Vizier.VIZIER_SERVER)
+            if Vizier.VIZIER_SERVER == "dead.example":
+                raise RuntimeError("mirror down")
+            return ["ok"]
+
+        monkeypatch.setattr(Vizier, "query_region", _fake_query)
+        vizier_query_region("coords", servers="dead.example")
+        calls.clear()
+        vizier_query_region("coords", servers="dead.example")
+
+        assert calls[0] == VIZIER_MIRRORS[0]
+        assert "dead.example" not in calls
+
+    def test_query_raises_last_error_after_all_mirrors(self, monkeypatch):
+        from astroquery.vizier import Vizier
+
+        monkeypatch.delattr(Vizier, "_autophot_vizier_host", raising=False)
+        monkeypatch.delattr(Vizier, "_autophot_vizier_failed_hosts", raising=False)
+        calls = []
+
+        def _fake_query(*args, **kwargs):
+            calls.append(Vizier.VIZIER_SERVER)
+            raise RuntimeError(f"down-{len(calls)}")
+
+        monkeypatch.setattr(Vizier, "query_region", _fake_query)
+        with pytest.raises(RuntimeError, match="down-"):
+            vizier_query_region("coords", servers="dead.example")
+
+        assert calls[0] == "dead.example"
+        assert len(calls) == 1 + len(VIZIER_MIRRORS)
+        assert set(VIZIER_MIRRORS).issubset(calls[1:])
+
+class TestSimbadMirrorSelection:
+    """SIMBAD moves to the Harvard mirror only when CDS is unreachable."""
+
+    def test_cds_failure_selects_harvard_mirror(self, monkeypatch):
+        import requests
+        from astroquery.simbad import Simbad
+
+        from autophot.core.functions import _select_simbad_mirror
+
+        class _Response:
+            status_code = 503
+
+        monkeypatch.setattr(Simbad, "_autophot_mirror_checked", False, raising=False)
+        monkeypatch.setattr(Simbad, "server", "simbad.cds.unistra.fr")
+        monkeypatch.setattr(requests, "get", lambda *a, **k: _Response())
+
+        _select_simbad_mirror()
+        assert Simbad.server == "simbad.harvard.edu"
+
+    def test_reachable_cds_keeps_primary_server(self, monkeypatch):
+        import requests
+        from astroquery.simbad import Simbad
+
+        from autophot.core.functions import _select_simbad_mirror
+
+        class _Response:
+            status_code = 200
+
+        monkeypatch.setattr(Simbad, "_autophot_mirror_checked", False, raising=False)
+        monkeypatch.setattr(Simbad, "server", "simbad.cds.unistra.fr")
+        monkeypatch.setattr(requests, "get", lambda *a, **k: _Response())
+
+        _select_simbad_mirror()
+        assert Simbad.server == "simbad.cds.unistra.fr"
+
+
+def test_simbad_query_retries_once_on_alternate_mirror(monkeypatch):
+    from astroquery.simbad import Simbad
+
+    import autophot.core.functions as funcs
+
+    monkeypatch.setattr(funcs, "patch_simbad_session_timeout", lambda: None)
+    monkeypatch.setattr(Simbad, "server", "simbad.cds.unistra.fr")
+    calls = []
+
+    def _query(name):
+        calls.append((name, Simbad.server))
+        if len(calls) == 1:
+            raise RuntimeError("tap unavailable")
+        return "ok"
+
+    result = funcs.simbad_query_with_mirror_fallback(_query, "Vega")
+
+    assert result == "ok"
+    assert calls == [
+        ("Vega", "simbad.cds.unistra.fr"),
+        ("Vega", "simbad.harvard.edu"),
+    ]
+    assert Simbad.server == "simbad.harvard.edu"
