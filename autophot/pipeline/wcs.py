@@ -41,8 +41,7 @@ from ..core.functions import (
     cap_console_lines,
     which_exe,
     ascii_table,
-    configured_vizier_server,
-    DEFAULT_VIZIER_SERVER,
+    scamp_vizier_servers,
     STATUS,
 )  # type: ignore
 
@@ -155,13 +154,10 @@ def _log_scamp_vizier_failure_hint(
     ):
         return
     logger.warning(
-        "SCAMP astrometric catalog fetch failed (Vizier/network).\n"
-        "    Raise `wcs.scamp_ref_timeout` (AutoPHoT default 60 s; SCAMP\n"
-        "    built-in is 10 s) or set `wcs.scamp_ref_server` to another\n"
-        "    mirror (default is catalog.vizier_server, i.e.\n"
-        "    vizier.idia.ac.za; alternatives include\n"
-        "    vizier.cfa.harvard.edu, vizier.ast.cam.ac.uk).\n"
-        "    SCAMP log: %s",
+        "SCAMP astrometric catalog fetch failed on the configured VizieR\n"
+        "    mirror sequence. Raise `wcs.scamp_ref_timeout` (AutoPHoT default\n"
+        "    60 s) or set `wcs.scamp_ref_server`/`catalog.vizier_server` to a\n"
+        "    reachable mirror. SCAMP log: %s",
         scamp_log_fpath,
     )
 
@@ -2506,7 +2502,6 @@ class WCSSolver:
             scamp_cfg = {
                 "SOLVE_ASTROM": "Y",
                 "SOLVE_PHOTOM": "N",
-                "REF_TIMEOUT": _wcs_cfg_int(wcs_cfg, "scamp_ref_timeout", 60),
                 "DISTORT_DEGREES": _wcs_cfg_int(wcs_cfg, "scamp_distort_degrees", 4),
                 "MATCH": "Y",
                 "MATCH_RESOL": 0,
@@ -2543,12 +2538,18 @@ class WCSSolver:
                 "MOSAIC_TYPE": str(wcs_cfg.get("scamp_mosaic_type", "UNCHANGED")),
                 "STABILITY_TYPE": str(wcs_cfg.get("scamp_stability_type", "EXPOSURE")),
             }
-            _ref_srv = (
-                wcs_cfg.get("scamp_ref_server")
-                or configured_vizier_server(self.default_input)
-                or DEFAULT_VIZIER_SERVER
+            _ref_servers = scamp_vizier_servers(
+                self.default_input,
+                scamp_ref_server=wcs_cfg.get("scamp_ref_server"),
             )
-            scamp_cfg["REF_SERVER"] = str(_ref_srv).strip()
+            scamp_cfg["REF_SERVER"] = ",".join(_ref_servers)
+            # REF_SERVER is a list keyword in SCAMP.  Give every mirror the
+            # same per-server timeout so a dead endpoint costs at most one
+            # timeout before SCAMP tries the next mirror.
+            _ref_timeout = _wcs_cfg_int(wcs_cfg, "scamp_ref_timeout", 60)
+            scamp_cfg["REF_TIMEOUT"] = ",".join(
+                str(_ref_timeout) for _ in _ref_servers
+            )
             with open(scamp_cfg_path, "w") as f:
                 for k, v in scamp_cfg.items():
                     f.write(f"{k}\t{v}\n")
