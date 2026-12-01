@@ -846,7 +846,7 @@ def plot_lightcurve(
         import matplotlib
 
         current_backend = str(plt.get_backend()).lower()
-        if "agg" in current_backend:
+        if current_backend == "agg":
             for backend in ("QtAgg", "TkAgg"):
                 try:
                     matplotlib.use(backend, force=True)
@@ -1801,12 +1801,22 @@ def plot_lightcurve(
     save_kw = dict(dpi=dpi) if format.lower() != "pdf" else {}
     fig.savefig(outpath, **save_kw, bbox_inches="tight", facecolor=get_plot_color("figure_facecolor"))
 
-    if show :
+    if show and interactive_display_allowed():
         import matplotlib
 
-        # Force interactive backend right before show, in case anything
-        # (e.g. imports from main.py) reset it to Agg during the function body.
-        matplotlib.use('QtAgg', force=True)
+        # Only switch away from a non-interactive ("agg") backend, and keep
+        # the switch best-effort: forcing a specific toolkit here discards
+        # existing figure managers via switch_backend, and a GUI backend the
+        # host session has not integrated (e.g. a kernel on tkagg) can block
+        # or crash on show.
+        current_backend = str(plt.get_backend()).lower()
+        if current_backend == "agg":
+            for backend in ("QtAgg", "TkAgg"):
+                try:
+                    matplotlib.use(backend, force=True)
+                    break
+                except Exception:
+                    continue
         plt.show()
     else:
         plt.close(fig)
