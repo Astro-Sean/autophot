@@ -29,10 +29,10 @@ Key design choices
 
 # --- Standard Library ---
 import contextlib
-import io
 import logging
 import os
 import sys
+from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
@@ -242,6 +242,119 @@ def _maximask_num_threads(config) -> int:
     return max(1, min(n, n_cpu, 16))
 
 
+def _union_masks(shape, *masks) -> np.ndarray:
+    """Union boolean masks into one new array without chained temporaries."""
+    out = np.zeros(shape, dtype=bool)
+    for mask in masks:
+        if mask is not None:
+            np.logical_or(out, mask, out=out)
+    return out
+
+
+@lru_cache(maxsize=32)
+def _maximask_bit_lut(bits: int) -> np.ndarray:
+    """Boolean lookup table selecting any of the bit flags in ``bits``."""
+    values = np.arange(1 << 16, dtype=np.uint16)
+    return (values & np.uint16(bits)) != 0
+
+
+def _maximask_mask_from_bits(bitmask: np.ndarray, bits: int) -> np.ndarray:
+    """Expand a packed MaxiMask bit mask to a boolean array."""
+    if bits == 0:
+        return np.zeros(bitmask.shape, dtype=bool)
+    return _maximask_bit_lut(int(bits))[bitmask]
+
+
+def _maximask_bit(class_abbr, class_name: str) -> int:
+    """Bit value for a MaxiMask class in the packed uint16 representation."""
+    return 1 << class_abbr.index(class_name)
+
+
+def _maximask_class_counts(bitmask, class_abbr, classes) -> dict:
+    """Count flagged pixels per requested class in one pass over the bit mask."""
+    if not classes:
+        return {}
+    table_size = 1 << len(class_abbr)
+    hist = np.bincount(bitmask.ravel(), minlength=table_size)
+    values = np.arange(table_size, dtype=np.uint16)
+    counts = {}
+    for name in classes:
+        bit = np.uint16(_maximask_bit(class_abbr, name))
+        counts[name] = int(hist[(values & bit) != 0].sum())
+    return counts
+
+
+class _MaxiMaskClassMasks(Mapping):
+    """Lazy boolean-view mapping backed by one packed uint16 mask.
+
+    Keeping every requested class as a separate full-frame boolean array costs
+    one byte per pixel per class for the lifetime of the subtractor.  The
+    packed representation costs two bytes per pixel total; masks are expanded
+    one class at a time when diagnostics actually need them.
+    """
+
+    def __init__(self, bitmask, class_abbr, classes):
+        self._bitmask = bitmask
+        self._bits = {name: _maximask_bit(class_abbr, name) for name in classes}
+
+    def __getitem__(self, name):
+        try:
+            bit = self._bits[name]
+        except KeyError:
+            raise KeyError(name) from None
+        return _maximask_mask_from_bits(self._bitmask, bit)
+
+    def __iter__(self):
+        return iter(self._bits)
+
+    def __len__(self):
+        return len(self._bits)
+
+
+class _MaxiMaskSingleBitSink:
+    """Array-like target receiving packed single-mask tiles by reference."""
+
+    def __init__(self, shape):
+        self.bitmask = np.zeros(shape, dtype=np.uint16)
+
+    def __setitem__(self, key, value):
+        arr = np.asarray(value)
+        if arr.ndim == 3 and arr.shape[-1] == 1:
+            arr = arr[..., 0]
+        self.bitmask[key] = arr.astype(np.uint16, copy=False)
+
+
+class _MaxiMaskProbabilityBitSink:
+    """Array-like target packing per-class probability tiles into bit masks."""
+
+    def __init__(self, shape, class_indices, thresholds):
+        self.bitmask = np.zeros(shape, dtype=np.uint16)
+        self.class_indices = tuple(int(i) for i in class_indices)
+        self.thresholds = np.asarray(thresholds, dtype=np.float32)
+
+    def __setitem__(self, key, value):
+        arr = np.asarray(value)
+        bits = np.zeros(arr.shape[:2], dtype=np.uint16)
+        for out_channel, class_index in enumerate(self.class_indices):
+            hit = arr[..., out_channel] >= self.thresholds[class_index]
+            if hit.any():
+                bits[hit] |= np.uint16(1 << class_index)
+        self.bitmask[key] = bits
+
+
+def _maximask_unique_block_coords(block_coords):
+    """Drop repeated tile coordinates, keeping each coordinate's last write.
+
+    MaxiMask appends edge tiles that duplicate coordinates already present
+    when width/height are multiples of 200 but not 400.  Tile edge regions
+    can overlap, and later writes win, so the last occurrence is the only
+    one that affects the final image.
+    """
+    coords = [(int(x), int(y)) for x, y in block_coords]
+    last = {coord: i for i, coord in enumerate(coords)}
+    return [coord for i, coord in enumerate(coords) if last[coord] == i]
+
+
 def _smooth_for_detection(
     data: np.ndarray, sigma: float, fallback_kernel=None
 ) -> np.ndarray:
@@ -340,8 +453,10 @@ class BackgroundSubtractor:
         # being configured (e.g. diagnostic logs).
         self.maximask_active = False
         # Per-class masks from the last successful inference; None when
-        # MaxiMask is off or has not run yet.
+        # MaxiMask is off or has not run yet.  The mapping is backed by a
+        # packed bit mask so classes are expanded only when plotted.
         self._maximask_class_masks = None
+        self._maximask_class_counts = {}
         # Raw (pre-dilation) SP-class mask for the PSF stamp veto;
         # extracted even when "SP" is not among the requested defect
         # classes since the channel is computed regardless.
@@ -1488,21 +1603,19 @@ class BackgroundSubtractor:
     # -------------------------------------------------------------------------
     # MaxiMask deep-learning defect mask (optional)
     # -------------------------------------------------------------------------
-    def _maximask_probabilities(
-        self, image: np.ndarray, batch_size: int, allow_gpu: bool
+    def _maximask_bitmask(
+        self, image: np.ndarray, batch_size: int, allow_gpu: bool, include_bg: bool
     ):
-        """Run MaxiMask inference on an image.
+        """Run MaxiMask inference and return a packed per-class bit mask.
 
-        Returns ``(probs, class_abbr, thresholds)`` where *probs* has shape
-        ``(nb_classes, ny, nx)`` of prior-modified probabilities, or None
-        when MaxiMask cannot run: missing tensorflow/maximask, image axes
-        below the 400 px inference tile, an all-zero frame, or an
-        inference failure.  The caller then keeps the heuristic defect
-        masks unchanged.
-
-        Inference stays in memory by calling ``process_image`` directly -
-        the file-level ``process_all`` would write a large
-        ``<image>.mask.fits`` beside the input.
+        Returns ``(bitmask, class_abbr)`` where ``bitmask`` is a uint16 array
+        with bit ``i`` set when class ``class_abbr[i]`` exceeds its shipped
+        threshold, or None when MaxiMask cannot run.  Inference is streamed
+        tile-by-tile into the bit mask rather than materialising the
+        (ny, nx, 14) float32 probability cube (56 bytes per pixel).  The
+        model's single-mask output is used where possible; BG is absent from
+        that encoding by design, so an explicit BG request falls back to
+        streaming the per-channel probabilities and thresholding each tile.
         """
         ny, nx = image.shape
         if ny <= 400 or nx <= 400:
@@ -1603,8 +1716,7 @@ class BackgroundSubtractor:
             self._maximask_error = f"missing dependency: {exc}"
             self.logger.warning(
                 "use_maximask requested but %s - continuing without MaxiMask "
-                "(optional extra; install maximask-and-maxitrack and "
-                "tensorflow to enable)",
+                "(optional extra; install MaxiMask and tensorflow to enable)",
                 exc,
             )
             return None
@@ -1623,18 +1735,18 @@ class BackgroundSubtractor:
             mm_dir = Path(utils.__file__).resolve().parent / "maximask"
             nb = mm_inf_mod.MaxiMask_inference.nb_classes
             class_abbr = list(mm_inf_mod.MaxiMask_inference.class_abbr)
+            if nb > 16:
+                raise ValueError(
+                    f"MaxiMask has {nb} classes; uint16 packing supports 16"
+                )
             if allow_gpu and not tf.config.list_physical_devices("GPU"):
                 self.logger.info(
                     "use_maximask: maximask_allow_gpu set but no GPU is "
                     "visible to TensorFlow - running on CPU"
                 )
-            # Every class channel is requested and the per-class selection
-            # happens in numpy below: the SavedModel emits only
-            # sum(class_flags) channels, so honouring a locally edited
-            # classes.flags file would shrink the predictions under the
-            # (ny, nx, nb) buffer allocated here.  Forcing all flags keeps
-            # the channel count and order (``class_abbr``) invariant
-            # whatever the shipped config says.
+            # Keep every class flag enabled.  Some MaxiMask versions expect
+            # fixed-length auxiliary inputs, and locally edited classes.flags
+            # files must not change the channel ordering here.
             class_flags = np.ones(nb, dtype=bool)
             priors = _read_mm_class_table(
                 mm_dir / "config" / "classes.priors", class_abbr, self.logger
@@ -1642,13 +1754,19 @@ class BackgroundSubtractor:
             thresholds = _read_mm_class_table(
                 mm_dir / "config" / "classes.thresh", class_abbr, self.logger
             )
+            # The packed single-mask output is one float32 plane rather than
+            # 14 probability planes.  BG is assigned bit power zero upstream
+            # (it is scene content, not a contaminant), so preserve exact
+            # behaviour for an explicit BG request by streaming the unpacked
+            # probability channels instead.
+            sing_mask = not include_bg
             mm_inf = mm_inf_mod.MaxiMask_inference(
                 None,
                 str(mm_dir / "model"),
                 class_flags,
                 priors,
-                None,
-                False,
+                thresholds if sing_mask else None,
+                sing_mask,
                 batch_size,
             )
             model_key = str(mm_dir / "model")
@@ -1657,36 +1775,47 @@ class BackgroundSubtractor:
                 with _suppress_native_stderr():
                     tf_model = tf.saved_model.load(model_key)
                 _MM_TF_MODEL_CACHE[model_key] = tf_model
-            normed, _ = utils.image_norm(np.asarray(image, dtype=np.float32))
+            # image_norm copies to float32 internally before clipping and
+            # normalising in place.  Do not add a second dtype conversion here.
+            normed, _ = utils.image_norm(image)
             # image_norm divides by its mesh sigma map; a ~0 sigma node
             # (flat overscan/painted regions, spline overshoot) yields
             # inf/NaN, which the convolution then smears across the whole
             # tile as NaN probabilities.  Neutralise them so one bad node
             # costs at most its own tile rather than the full batch.
-            if not np.isfinite(normed).all():
+            finite = np.isfinite(normed)
+            if not finite.all():
+                np.logical_not(finite, out=finite)
                 self.logger.debug(
                     "use_maximask: %d non-finite pixels after image_norm; "
                     "replacing with 0",
-                    int((~np.isfinite(normed)).sum()),
+                    int(np.count_nonzero(finite)),
                 )
-                normed = np.nan_to_num(normed, nan=0.0, posinf=0.0, neginf=0.0)
-            preds = np.zeros(normed.shape + (nb,), dtype=np.float32)
+                normed[finite] = 0.0
+            del finite
+
+            if sing_mask:
+                sink = _MaxiMaskSingleBitSink(image.shape)
+            else:
+                sink = _MaxiMaskProbabilityBitSink(
+                    image.shape, mm_inf.class_idx, thresholds
+                )
             self.logger.info(
                 "Running MaxiMask inference (%s) - this takes ~1 min per MPix on CPU",
                 "GPU" if allow_gpu else "CPU",
             )
-            # process_image drives a tqdm bar with no verbosity switch and
-            # this tqdm predates TQDM_DISABLE; redirect Python-level stderr
-            # during the call.  tqdm binds sys.stderr at construction while
-            # logging handlers hold their original stream, so pipeline logs
-            # still print.
-            with contextlib.redirect_stderr(io.StringIO()):
-                mm_inf.process_image(normed, preds, tf_model)
-            return (
-                np.transpose(preds, (2, 0, 1)),
-                class_abbr,
-                thresholds,
+            block_coords = _maximask_unique_block_coords(
+                mm_inf.get_block_coords(ny, nx)
             )
+            for start in range(0, len(block_coords), batch_size):
+                mm_inf.process_batch(
+                    normed,
+                    sink,
+                    tf_model,
+                    block_coords[start : start + batch_size],
+                )
+            del normed
+            return sink.bitmask, class_abbr
         except Exception as exc:
             self._maximask_error = f"inference failed: {exc}"
             self.logger.warning("MaxiMask inference failed: %s", exc)
@@ -1707,11 +1836,9 @@ class BackgroundSubtractor:
         classes = cfg_bkg.get("maximask_classes", list(MAXIMASK_DEFECT_CLASSES))
         if isinstance(classes, str):
             classes = [c.strip() for c in classes.split(",") if c.strip()]
-        # Batch-size effect is strongly non-monotonic on CPU: measured
-        # (14-core, TF 2.21, 64-tile frame) bs=4: 22 s, bs=8: 36 s,
-        # bs=16: 72 s, bs=32: 175 s.  Larger batches lose to memory traffic
-        # and serial post-ops inside the SavedModel graph.  Clamp >=1: a
-        # zero/negative value divides by zero inside process_image.
+        # Small batches are usually faster on CPU: larger batches lose to
+        # memory traffic and serial post-ops inside the SavedModel graph.
+        # Clamp >=1: a zero/negative value divides by zero in the tile loop.
         batch_size = max(1, int(cfg_bkg.get("maximask_batch_size", 4) or 4))
         dilate_iterations = int(cfg_bkg.get("maximask_dilate_iterations", 1))
         allow_gpu = bool(cfg_bkg.get("maximask_allow_gpu", False))
@@ -1734,6 +1861,7 @@ class BackgroundSubtractor:
             self._maximask_error = getattr(self, "_mm_error", None)
             return self._mm_mask
         self._maximask_class_masks = None
+        self._maximask_class_counts = {}
         self._maximask_error = None
         self._maximask_spike_mask = None
         # Cleared before every fresh attempt and re-set only on a completed
@@ -1762,16 +1890,18 @@ class BackgroundSubtractor:
             "Using MaxiMask (Paillassa et al. 2020) to detect %s",
             ", ".join(_MAXIMASK_CLASS_NAMES.get(c, c) for c in classes),
         )
-        out = self._maximask_probabilities(image, batch_size, allow_gpu)
+        include_bg = "BG" in classes
+        out = self._maximask_bitmask(image, batch_size, allow_gpu, include_bg)
         if out is None:
             if self._maximask_error is None:
                 self._maximask_error = "inference unavailable"
             mask = np.zeros(image.shape, dtype=bool)
             self._maximask_class_masks = {}
+            self._maximask_class_counts = {}
             self._mm_sig, self._mm_mask = sig, mask
             self._mm_error = self._maximask_error
             return mask
-        probs, class_abbr, thresholds = out
+        bitmask, class_abbr = out
         self.maximask_active = True
         self._maximask_error = None
 
@@ -1782,36 +1912,44 @@ class BackgroundSubtractor:
                 unknown,
                 class_abbr,
             )
-        mask = np.zeros(image.shape, dtype=bool)
-        class_masks = {}
+        valid_classes = []
         for c in classes:
-            if c not in class_abbr:
-                continue
-            i = class_abbr.index(c)
-            cls_mask = probs[i] >= thresholds[i]
-            if cls_mask.any():
-                class_masks[c] = cls_mask
-            mask |= cls_mask
+            if c in class_abbr and c not in valid_classes:
+                valid_classes.append(c)
+        count_classes = list(valid_classes)
+        if "SP" in class_abbr and "SP" not in count_classes:
+            count_classes.append("SP")
+        class_counts = _maximask_class_counts(bitmask, class_abbr, count_classes)
+        self._maximask_class_counts = class_counts
+        present_classes = [c for c in valid_classes if class_counts.get(c, 0) > 0]
         # Retained for the Maximask_<base> diagnostic figure; pre-dilation
-        # so the plot shows the network's raw per-class detections.
-        self._maximask_class_masks = class_masks
+        # so the plot shows the network's raw per-class detections.  The
+        # mapping expands one boolean plane at a time from the packed mask.
+        self._maximask_class_masks = (
+            _MaxiMaskClassMasks(bitmask, class_abbr, present_classes)
+            if present_classes
+            else {}
+        )
+
+        mask_bits = 0
+        for c in valid_classes:
+            mask_bits |= _maximask_bit(class_abbr, c)
+        mask = _maximask_mask_from_bits(bitmask, mask_bits)
 
         # SP pixels also feed the PSF stamp veto downstream; extract them
         # even when "SP" is absent from the requested defect classes - the
         # channel is computed regardless, so the veto is free.
-        if "SP" in class_abbr:
-            i = class_abbr.index("SP")
-            spike_mask = probs[i] >= thresholds[i]
-            self._maximask_spike_mask = spike_mask if spike_mask.any() else None
-        # Drop the (nb, ny, nx) probability cube before dilation - on
-        # megapixel frames it is by far the largest array this stage holds.
-        del probs
+        if "SP" in class_abbr and class_counts.get("SP", 0) > 0:
+            self._maximask_spike_mask = _maximask_mask_from_bits(
+                bitmask, _maximask_bit(class_abbr, "SP")
+            )
 
         if dilate_iterations > 0 and np.any(mask):
-            mask = binary_dilation(
+            binary_dilation(
                 mask,
                 structure=np.ones((3, 3), dtype=int),
                 iterations=dilate_iterations,
+                output=mask,
             )
         self._mm_sig, self._mm_mask = sig, mask
         self._mm_error = None
@@ -2526,6 +2664,7 @@ class BackgroundSubtractor:
                 # An opt-in defect stage must never take the frame down;
                 # the diagnostic figure below still records the failure.
                 self._maximask_class_masks = {}
+                self._maximask_class_counts = {}
                 self._maximask_error = f"mask build failed: {exc}"
                 self.logger.warning("MaxiMask mask build failed: %s", exc)
 
@@ -2543,15 +2682,16 @@ class BackgroundSubtractor:
             n_iterations=n_iter_src,
             dilate_iterations=regime_params.get("dilate_iterations", 3),
             max_mask_fraction=max_mask_frac,
-            initial_mask=(
-                mask
-                | nan_mask
-                | zero_mask
-                | sat_mask
-                | streak_mask
-                | trail_mask
-                | column_mask
-                | maximask_mask
+            initial_mask=_union_masks(
+                image.shape,
+                mask,
+                nan_mask,
+                zero_mask,
+                sat_mask,
+                streak_mask,
+                trail_mask,
+                column_mask,
+                maximask_mask,
             ),
         )
 
@@ -2566,17 +2706,18 @@ class BackgroundSubtractor:
             )
 
         # Union of all mask layers.
-        mask = (
-            mask
-            | nan_mask
-            | source_mask
-            | galaxy_mask
-            | zero_mask
-            | sat_mask
-            | streak_mask
-            | trail_mask
-            | column_mask
-            | maximask_mask
+        mask = _union_masks(
+            image.shape,
+            mask,
+            nan_mask,
+            source_mask,
+            galaxy_mask,
+            zero_mask,
+            sat_mask,
+            streak_mask,
+            trail_mask,
+            column_mask,
+            maximask_mask,
         )
 
         masked_frac = mask.mean()
@@ -2729,18 +2870,17 @@ class BackgroundSubtractor:
         # satellite trails, MaxiMask contaminants).  Safe to pass to downstream
         # steps that operate on a geometrically different (e.g. SWarp-resampled)
         # version of the same image.
-        # logical_or.reduce unions in place on one output array - a | b | c
-        # chain would allocate an image-size temporary per operator.
-        hardware_defects_mask = np.logical_or.reduce(
-            [
-                nan_mask,
-                zero_mask,
-                sat_mask,
-                streak_mask,
-                trail_mask,
-                column_mask,
-                maximask_mask,
-            ]
+        # Accumulate into one output array - a | b | c chain allocates an
+        # image-size temporary per operator.
+        hardware_defects_mask = _union_masks(
+            image.shape,
+            nan_mask,
+            zero_mask,
+            sat_mask,
+            streak_mask,
+            trail_mask,
+            column_mask,
+            maximask_mask,
         )
 
         # defects_mask: adds the iterative source mask so that PSF building,
@@ -3320,6 +3460,7 @@ class BackgroundSubtractor:
             interpolation="none",
         )
         handles = []
+        class_counts = getattr(self, "_maximask_class_counts", {}) or {}
         for name, cls_mask in (class_masks or {}).items():
             color = _MAXIMASK_CLASS_COLORS.get(name, "magenta")
             overlay_mask_hatch(ax, cls_mask, color=color, fill_alpha=0.35, zorder=8)
@@ -3328,7 +3469,7 @@ class BackgroundSubtractor:
                     color=color,
                     fill_alpha=0.35,
                     label=f"{_MAXIMASK_CLASS_NAMES.get(name, name)} "
-                    f"({int(cls_mask.sum())} px)",
+                    f"({class_counts.get(name, int(cls_mask.sum()))} px)",
                 )
             )
         ax.set_xlabel("X [Pixel]", fontsize=9)
