@@ -112,7 +112,7 @@ def test_plots_and_summary_written(result):
     assert summary.exists() and "TRL" in summary.read_text()
 
 
-def test_integrates_into_hardware_defects(result):
+def test_integrates_into_hardware_defects(result, tmp_path):
     """background.use_maximask unions detections into the defect masks.
 
     Exercises the real wiring used downstream: the returned
@@ -125,10 +125,11 @@ def test_integrates_into_hardware_defects(result):
     sub = BackgroundSubtractor(
         {
             "saturate": 60000.0,
+            "fpath": str(tmp_path / "sci.fits"),
             "background": {
                 "use_maximask": True,
-                # Defaults exclude TRL; request it explicitly so the test
-                # is independent of the shipped default class set.
+                # Request TRL explicitly so the test is independent of the
+                # shipped default class set.
                 "maximask_classes": ["TRL"],
             },
         }
