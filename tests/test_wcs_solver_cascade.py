@@ -315,3 +315,67 @@ def test_run_solve_field_timeout_drops_partial_wcs(tmp_path, monkeypatch):
     )
     assert ok is False
     assert not wcs_file.exists()
+
+
+def test_scamp_config_uses_ordered_vizier_mirror_failover(tmp_path, monkeypatch):
+    """SCAMP receives configured VizieR hosts plus public mirror fallbacks."""
+    import os
+    from pathlib import Path
+
+    import autophot.pipeline.wcs as wcs_mod
+
+    solver = _make_solver(
+        tmp_path,
+        {"scamp_ref_server": "preferred.vizier.example", "scamp_ref_timeout": 17},
+    )
+    monkeypatch.setattr(wcs_mod, "which_exe", lambda _name: "/bin/true")
+    monkeypatch.setattr(wcs_mod, "_resolve_sextractor_exe", lambda: "/bin/true")
+
+    captured = {}
+
+    class _Result:
+        stdout = b""
+        stderr = b""
+        returncode = 0
+
+    def _fake_run(cmd, **kwargs):
+        if "-CATALOG_NAME" in cmd:
+            cat_path = cmd[cmd.index("-CATALOG_NAME") + 1]
+            Path(cat_path).write_bytes(b"")
+            return _Result()
+        if "-NTHREADS" in cmd:
+            cfg_path = cmd[cmd.index("-c") + 1]
+            captured["config"] = Path(cfg_path).read_text()
+            cwd = kwargs.get("cwd")
+            if cwd:
+                hdr = fits.Header()
+                hdr["CRVAL1"] = 150.0
+                hdr["CRVAL2"] = 30.0
+                hdr["CRPIX1"] = 100.0
+                hdr["CRPIX2"] = 100.0
+                hdr["CTYPE1"] = "RA---TAN"
+                hdr["CTYPE2"] = "DEC--TAN"
+                Path(os.path.join(cwd, "scamp.head")).write_text(
+                    hdr.tostring(sep="\n", endcard=False, padding=True)
+                )
+            return _Result()
+        raise AssertionError(f"unexpected subprocess command: {cmd}")
+
+    monkeypatch.setattr(wcs_mod.subprocess, "run", _fake_run)
+    result = solver._plate_solve_scamp(solver.default_input["wcs"], cpulimit=5)
+
+    assert isinstance(result, fits.Header)
+    cfg = captured["config"]
+    ref_server = next(
+        line for line in cfg.splitlines() if line.startswith("REF_SERVER\t")
+    ).split("\t", 1)[1]
+    ref_timeout = next(
+        line for line in cfg.splitlines() if line.startswith("REF_TIMEOUT\t")
+    ).split("\t", 1)[1]
+    hosts = ref_server.split(",")
+    timeouts = ref_timeout.split(",")
+    assert hosts[0] == "preferred.vizier.example"
+    assert "vizier.idia.ac.za" in hosts
+    assert "vizier.cds.unistra.fr" in hosts
+    assert len(timeouts) == len(hosts)
+    assert set(timeouts) == {"17"}
