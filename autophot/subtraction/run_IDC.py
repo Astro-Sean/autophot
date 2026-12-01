@@ -63,8 +63,8 @@ from ..core.functions import (
     refresh_sibling_weight_map,
     invalidate_fits_cache,
     stat_block,
-    configured_vizier_server,
     DEFAULT_VIZIER_SERVER,
+    scamp_vizier_servers,
 )
 from ..pipeline.wcs import get_wcs, _normalize_projection_codes
 from .run_sex import SExtractorWrapper
@@ -8745,9 +8745,9 @@ class ImageDistortionCorrector:
         # per-call `config` entries still take precedence.
         _yaml_scamp = {
             "REF_TIMEOUT": int(wcs_cfg.get("scamp_ref_timeout", 60)),
-            "REF_SERVER": str(
+            "REF_SERVER": (
                 wcs_cfg.get("scamp_ref_server")
-                or configured_vizier_server(iy)
+                or (iy.get("catalog", {}) or {}).get("vizier_server")
                 or DEFAULT_VIZIER_SERVER
             ),
             "CROSSID_RADIUS": float(wcs_cfg.get("scamp_crossid_radius", 2.5)),
@@ -8793,6 +8793,25 @@ class ImageDistortionCorrector:
         # COMBINE is a SWarp keyword, not a SCAMP keyword. Do not pass it to SCAMP.
         final_config.pop("COMBINE", None)
         final_config = {k: v for k, v in final_config.items() if v is not None}
+
+        # SCAMP accepts REF_SERVER as a comma-separated list and queries the
+        # servers in sequence.  Keep any configured server first, then append
+        # the public VizieR mirrors so a CDS outage does not end the solve.
+        _ref_servers = scamp_vizier_servers(
+            iy,
+            scamp_ref_server=final_config.get("REF_SERVER"),
+        )
+        final_config["REF_SERVER"] = ",".join(_ref_servers)
+        try:
+            _raw_ref_timeout = final_config.get("REF_TIMEOUT", 60) or 60
+            if isinstance(_raw_ref_timeout, str) and "," in _raw_ref_timeout:
+                _raw_ref_timeout = _raw_ref_timeout.split(",", 1)[0].strip()
+            _ref_timeout = int(_raw_ref_timeout)
+        except (TypeError, ValueError):
+            _ref_timeout = 60
+        final_config["REF_TIMEOUT"] = ",".join(
+            str(_ref_timeout) for _ in _ref_servers
+        )
 
         # If downloading GAIA (cache miss), ask SCAMP to save it for next time.
         if reference_cat is None and gaia_cache_key is not None:
