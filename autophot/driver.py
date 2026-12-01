@@ -771,9 +771,6 @@ def _run_main_subprocess(
     # LOG_<base>.log. The parent prints a [i/N] counter line per completion.
     from subprocess import DEVNULL
 
-    kwargs = {"check": False, "text": True}
-    if suppress_output:
-        kwargs.update({"stdout": DEVNULL, "stderr": DEVNULL})
     # -m resolves autophot through sys.path, so the package parent dir goes
     # on PYTHONPATH: repo root in a checkout, site-packages when installed.
     env = os.environ.copy()
@@ -781,11 +778,57 @@ def _run_main_subprocess(
     env["PYTHONPATH"] = pkg_parent + os.pathsep + env.get("PYTHONPATH", "")
     if gpu_ordinal is not None:
         env = _child_gpu_env(env, gpu_ordinal)
-    kwargs["env"] = env
 
     try:
-        result = subprocess.run(args, **kwargs)
-        return filename, result.returncode
+        if suppress_output:
+            result = subprocess.run(
+                args, check=False, text=True,
+                stdout=DEVNULL, stderr=DEVNULL, env=env,
+            )
+            return filename, result.returncode
+        # Stream worker output through this process rather than letting the
+        # child inherit stdout/stderr. In non-terminal contexts (Spyder or
+        # Jupyter kernels) those inherited fds are pipes owned by the
+        # frontend; if it stops draining them the worker blocks on write()
+        # mid-run and the pipeline freezes.
+        proc = subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, env=env,
+        )
+        try:
+            for line in proc.stdout:
+                sys.stdout.write(line)
+            sys.stdout.flush()
+            return filename, proc.wait()
+        except BaseException:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait()
+            except Exception:
+                pass
+            raise
+    except KeyboardInterrupt:
+        # subprocess.run already kills the worker on unwind, but an
+        # interrupt landing mid-spawn or during the final wait() can leave
+        # it un-reaped. Sweep any exited children so an interrupted run
+        # does not leave a zombie in the process table.
+        try:
+            for _ in range(100):
+                try:
+                    pid, _ = os.waitpid(-1, os.WNOHANG)
+                except ChildProcessError:
+                    break  # no children left
+                if pid == 0:
+                    time.sleep(0.05)
+        except Exception:
+            pass
+        _log_always(
+            f"[INTERRUPTED] {filename}: run aborted by user interrupt (SIGINT)"
+        )
+        raise
     except Exception:
         return filename, 1
 
