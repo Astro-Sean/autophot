@@ -489,8 +489,10 @@ if [[ "${TEST_ONLY}" -eq 0 ]]; then
 
 log "Checking required tools..."
 run_in_env conda-build --version >/dev/null
-# anaconda-client CLI does not have --version; check availability via --help.
-run_in_env anaconda --help >/dev/null 2>&1 || die "anaconda-client not available (needed for upload)."
+# The plugin-based anaconda CLI (anaconda-cli-base) answers --help without
+# anaconda-client installed, so probe the actual upload subcommand.
+run_in_env anaconda upload --help >/dev/null 2>&1 || \
+  die "anaconda upload not available (install anaconda-client in the build env)."
 
 # Verify that the libmamba solver plugin is actually installed in the
 # build environment.  conda config may say solver=libmamba, but if the
