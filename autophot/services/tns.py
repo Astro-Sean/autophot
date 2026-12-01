@@ -11,7 +11,11 @@ import json
 import logging
 from collections import OrderedDict
 
-from ..core.functions import ascii_kv, patch_simbad_session_timeout
+from ..core.functions import (
+    ascii_kv,
+    patch_simbad_session_timeout,
+    simbad_query_with_mirror_fallback,
+)
 
 logger = logging.getLogger(__name__.rsplit(".", 1)[-1])
 
@@ -168,7 +172,9 @@ def get_coords_simbad(target_name):
         Simbad.reset_votable_fields()
         Simbad.add_votable_fields("ra", "dec", "otype")
 
-        result = Simbad.query_object(target_name)
+        result = simbad_query_with_mirror_fallback(
+            Simbad.query_object, target_name
+        )
         if result is None or len(result) == 0:
             logger.warning("SIMBAD did not find object '%s'.", target_name)
             return None
