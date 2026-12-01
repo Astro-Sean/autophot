@@ -72,6 +72,7 @@ from ..core.functions import (
     canonical_target_name,
     SUPPORTED_PHOTOMETRIC_FILTERS,
     vizier_query_region,
+    VIZIER_MIRRORS,
     data_path,
 )
 from ..photometry.aperture import Aperture
@@ -1398,16 +1399,10 @@ def _coverage_optimal_center(ra_deg, dec_deg, region):
     )
 
 
-# VizieR mirrors that carry J/ApJ/867/105/refcat2, tried in order.
-# The IDIA mirror (South Africa) leads; the unistra primary has served
-# 404s.  catalog.vizier_server is prepended at call time when set.
-_REFCAT_VIZIER_SERVERS = (
-    "vizier.idia.ac.za",
-    "vizier.cfa.harvard.edu",
-    "vizier.cds.unistra.fr",
-    "vizier.nao.ac.jp",
-    "vizier.iucaa.in",
-)
+# VizieR mirrors tried for J/ApJ/867/105/refcat2.  Mirrors that do not
+# carry the catalog fail fast and the query moves to the next host;
+# catalog.vizier_server is prepended at call time when set.
+_REFCAT_VIZIER_SERVERS = VIZIER_MIRRORS
 
 
 def _refcat_nsources_cap(cat_cfg, radius_arcmin):
