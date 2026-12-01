@@ -3,8 +3,8 @@
 One module owns every repeated layout: 80-column stage banners, the
 70-column sub-block rule, aligned tables, hanging-indent wrapping,
 once-per-config deduplication, debug-dump files for large data blocks,
-and the per-run registry behind the end-of-run warnings recap and
-stage timing table.
+and the per-run stage registry behind warning-aware stage statuses and
+the stage timing table.
 
 Standard library only -- log lines must stay plain text and portable.
 """
@@ -281,18 +281,9 @@ class _RunState:
         # (name, seconds) for finished stages; last stage closes at
         # summary time via open_stage.
         self.stages = []
-        # (tag, stage, first_line, count) - identical messages merge.
-        self.warnings = []
 
-    def record_warning(self, tag, message):
-        stage = self.stage_name or self.last_stage or "setup"
+    def mark_warning(self):
         self.stage_warn += 1
-        key = (tag, stage, message)
-        for i, (t, s, m, c) in enumerate(self.warnings):
-            if (t, s, m) == key:
-                self.warnings[i] = (t, s, m, c + 1)
-                return
-        self.warnings.append((tag, stage, message, 1))
 
     def close_stage(self):
         if self.stage_name is not None:
@@ -371,18 +362,6 @@ def run_header(version, input_name, started, config_pairs=None) -> str:
     return "\n".join(lines)
 
 
-def warnings_summary_lines():
-    """'WARNINGS (N):' plus one numbered line per distinct warning."""
-    if not _RUN.warnings:
-        return []
-    total = sum(c for _, _, _, c in _RUN.warnings)
-    lines = ["", f"  WARNINGS ({total}):"]
-    for i, (tag, stage, msg, count) in enumerate(_RUN.warnings, 1):
-        suffix = f" (x{count})" if count > 1 else ""
-        lines.append(f"  {i:>2}. [{tag}] {msg}{suffix}  -- {stage}")
-    return lines
-
-
 def timings_summary_lines(total_s: float):
     """'STAGE TIMINGS:' table: stage, seconds, percent of total."""
     _RUN.close_stage()
@@ -402,8 +381,8 @@ def timings_summary_lines(total_s: float):
     return lines
 
 
-def final_summary(finished, time_taken_s, usage, warnings_stage=None) -> str:
-    """End-of-run box: result tokens, warnings recap, stage timings."""
+def final_summary(finished, time_taken_s, usage) -> str:
+    """End-of-run box: result tokens and stage timings."""
     lines = ["=" * LOG_WIDTH, "RUN SUMMARY", "=" * LOG_WIDTH]
     lines += _kv_lines(
         [
@@ -412,7 +391,6 @@ def final_summary(finished, time_taken_s, usage, warnings_stage=None) -> str:
             ("Usage", str(usage)),
         ]
     )
-    lines += warnings_summary_lines()
     lines += timings_summary_lines(float(time_taken_s))
     lines.append("=" * LOG_WIDTH)
     return "\n".join(lines)
@@ -434,7 +412,7 @@ def _tag_for(record: logging.LogRecord) -> str:
 
 class WarningTagger(logging.Filter):
     """Attach to handlers: prefixes ``[TAG]`` on WARNING records and
-    registers them for the end-of-run recap.
+    marks the active stage as warned.
 
     Records that already start with a bracket tag keep it.  Tagging
     mutates the record once; every handler sees the same one-line
@@ -457,10 +435,7 @@ class WarningTagger(logging.Filter):
         else:
             tag = _tag_for(record)
             body = msg
-        first_line = " ".join(str(body).splitlines())
-        if len(first_line) > 160:
-            first_line = first_line[:160].rsplit(" ", 1)[0].rstrip(",;") + " ..."
-        _RUN.record_warning(tag, first_line.strip())
+        _RUN.mark_warning()
         record.msg = f"[{tag}] {body}"
         record.args = None
         record._warn_tagged = True
