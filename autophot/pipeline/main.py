@@ -2452,7 +2452,7 @@ def run_photometry():
         plain_formatter = PlainFormatter(
             fmt="%(levelname)s - %(message)s",
         )
-        # PlainFormatter wraps file lines itself (max_width=100).
+        # PlainFormatter normalizes file lines itself.
         file_handler.setFormatter(plain_formatter)
 
         root_logger = logging.getLogger("")
@@ -2463,8 +2463,8 @@ def run_photometry():
         console.setLevel(logging.DEBUG)  # level enforced by ConsoleLevelFilter
         console.addFilter(ConsoleLevelFilter(console_level))
 
-        # ColoredLevelFormatter wraps console lines itself (max_width=90,
-        # level-aware so the "[LEVEL] " tag stays inside the budget).
+        # ColoredLevelFormatter normalizes console lines itself (level-aware
+        # so the "[LEVEL] " tag stays inside the budget when one is set).
         formatter = ColoredLevelFormatter(use_color=True)
         console.setFormatter(formatter)
 
