@@ -958,7 +958,10 @@ def find_variable_sources(
     # patching the shared requests session bounds connect+read for every
     # call below, including the metadata fetches votable-field setup makes.
     try:
-        from .core.functions import patch_simbad_session_timeout
+        from .core.functions import (
+            patch_simbad_session_timeout,
+            simbad_query_with_mirror_fallback,
+        )
 
         patch_simbad_session_timeout()
     except Exception as exc:
@@ -1034,7 +1037,11 @@ def find_variable_sources(
     result = None
 
     try:
-        result = Simbad.query_region(centre_coord, radius=radius_arcmin * u.arcmin)
+        result = simbad_query_with_mirror_fallback(
+            Simbad.query_region,
+            centre_coord,
+            radius=radius_arcmin * u.arcmin,
+        )
         query_time = time.perf_counter() - query_start
 
         if query_time > 25:
@@ -3596,6 +3603,31 @@ class AutomatedPhotometry:
                                     else f"Catalog '{_cat_name}' returned 0 sources."
                                 )
                                 sys.exit(0)
+                            if not _auto_mode:
+                                _err_line = (
+                                    str(_ce).splitlines()[0]
+                                    if str(_ce)
+                                    else type(_ce).__name__
+                                )
+                                _log(
+                                    ascii_card(
+                                        f"Catalog '{_cat_name}' pre-fetch failed",
+                                        [
+                                            f"Target: RA={backup_yaml['target_ra']:.6f} deg, "
+                                            f"Dec={backup_yaml['target_dec']:.6f} deg",
+                                            "",
+                                            f"Error: {_err_line}",
+                                            "",
+                                            "Catalogs are downloaded once before per-image",
+                                            "processing so workers never repeat failing remote",
+                                            "queries. Check the service or set",
+                                            "'catalog.use_catalog' to another backend, then re-run.",
+                                        ],
+                                    )
+                                    if ascii_card
+                                    else f"Catalog '{_cat_name}' pre-fetch failed: {_err_line}"
+                                )
+                                sys.exit(0)
                             _log(
                                 f"  [WARNING] Pre-fetch of '{_cat_name}' failed: {_ce}"
                             )
@@ -3752,10 +3784,24 @@ class AutomatedPhotometry:
                                     f"catalog selection ({_we})"
                                 )
                 except Exception as _pe:
-                    _log(f"[WARNING] Catalog pre-download step failed: {_pe}")
-                    _log(
-                        "         main.py will retry per-image (cached CSV may still exist)."
+                    _err_line = (
+                        str(_pe).splitlines()[0] if str(_pe) else type(_pe).__name__
                     )
+                    _log(
+                        ascii_card(
+                            "Catalog pre-download step failed",
+                            [
+                                f"Error: {_err_line}",
+                                "",
+                                "Catalogs must be staged before per-image processing",
+                                "so workers do not repeat remote queries. Fix the",
+                                "catalog configuration or service problem, then re-run.",
+                            ],
+                        )
+                        if ascii_card
+                        else f"Catalog pre-download step failed: {_err_line}"
+                    )
+                    sys.exit(0)
                 _log("")
 
                 # SIMBAD variable sources near target for context
