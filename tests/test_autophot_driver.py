@@ -76,6 +76,9 @@ def test_suppress_output_silences_child(capfd, fake_main, input_yaml):
 def test_unsuppressed_child_output_reaches_terminal(
     capfd, fake_main, input_yaml
 ):
+    """Worker output is piped through this process so a stalled frontend
+    pipe can never block the child; both child streams reach the parent's
+    stdout."""
     fname, rc = _run_main_subprocess(
         sys.executable,
         fake_main,
@@ -87,7 +90,7 @@ def test_unsuppressed_child_output_reaches_terminal(
     assert rc == 0
     captured = capfd.readouterr()
     assert "child stdout noise" in captured.out
-    assert "child stderr noise" in captured.err
+    assert "child stderr noise" in captured.out
 
 
 def test_suppression_ignores_quiet_mode(capfd, fake_main, input_yaml):
