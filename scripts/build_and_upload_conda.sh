@@ -13,7 +13,8 @@ set -euo pipefail
 #   - Auto-regenerates requirements.txt from pyproject.toml dependencies
 #   - Validates environment.yml and meta.yaml for dependency drift (warn-only)
 #   - Tests the built package in a fresh conda env before uploading; the
-#     test env is always removed afterwards, on success or failure
+#     test env is always removed afterwards, on success or failure, and
+#     stale test envs from interrupted runs are removed at startup
 #   - Executes the bundled example notebook (template-subtracted photometry
 #     on examples/example_data) in that test env as an end-to-end
 #     install test; --test-only runs the same check against the latest
@@ -440,6 +441,100 @@ if missing_meta:
 PY
 }
 
+conda_envs_dirs() {
+  conda config --show envs_dirs --json 2>/dev/null | \
+    python -c 'import json,sys; print("\n".join(json.load(sys.stdin).get("envs_dirs", [])))' 2>/dev/null || true
+}
+
+remove_test_env_prefix() {
+  local prefix="$1"
+  local label="${2:-test environment}"
+  local name
+  [[ -n "${prefix}" ]] || return 0
+  name="$(basename "${prefix%/}")"
+  if [[ ! "${name}" =~ ^autophot_test_[0-9]+$ ]]; then
+    log "WARNING: Refusing to remove unexpected test env path: ${prefix}"
+    return 1
+  fi
+  [[ -d "${prefix}" ]] || return 0
+
+  conda env remove -y -p "${prefix}" >/dev/null 2>&1 || true
+  if [[ -d "${prefix}" ]]; then
+    rm -rf -- "${prefix}" || true
+  fi
+  if [[ -d "${prefix}" ]]; then
+    log "WARNING: Could not remove ${label}: ${prefix}"
+    return 1
+  fi
+}
+
+test_env_owner_alive() {
+  local name pid
+  name="$(basename "${1%/}")"
+  pid="${name#autophot_test_}"
+  [[ "${pid}" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "${pid}" 2>/dev/null || return 1
+  ps -p "${pid}" -o args= 2>/dev/null | grep -qF 'build_and_upload_conda.sh'
+}
+
+cleanup_stale_test_envs() {
+  local current_prefix="$1"
+  local root prefix
+  local removed=0 failed=0 skipped=0
+  local -A candidates=()
+  local -A roots=()
+
+  while IFS= read -r root; do
+    [[ -n "${root}" ]] || continue
+    roots["${root}"]=1
+    if [[ "${root}" == */envs/*/envs ]]; then
+      roots["${root%/envs/*/envs}/envs"]=1
+    fi
+  done < <(conda_envs_dirs)
+
+  local conda_base
+  conda_base="$(conda info --base 2>/dev/null || true)"
+  if [[ -n "${conda_base}" ]]; then
+    roots["${conda_base}/envs"]=1
+    if [[ "${conda_base}" == */envs/* ]]; then
+      roots["${conda_base%/envs/*}/envs"]=1
+    fi
+  fi
+
+  for root in "${!roots[@]}"; do
+    [[ -d "${root}" ]] || continue
+    while IFS= read -r prefix; do
+      candidates["${prefix}"]=1
+    done < <(find "${root}" -maxdepth 3 -type d -regextype posix-extended \
+      -regex '.*/autophot_test_[0-9]+' -print 2>/dev/null)
+  done
+
+  while IFS= read -r prefix; do
+    [[ -n "${prefix}" ]] || continue
+    if [[ "${prefix}" != "${current_prefix}" ]] && test_env_owner_alive "${prefix}"; then
+      log "  Keeping active test env: ${prefix}"
+      skipped=$((skipped + 1))
+      continue
+    fi
+    log "  Removing stale env: ${prefix}"
+    if remove_test_env_prefix "${prefix}" "stale test environment"; then
+      removed=$((removed + 1))
+    else
+      failed=$((failed + 1))
+    fi
+  done < <(printf '%s\n' "${!candidates[@]}" | sort)
+
+  if (( removed > 0 )); then
+    log "Removed ${removed} stale test environment(s)."
+  fi
+  if (( skipped > 0 )); then
+    log "Kept ${skipped} active test environment(s)."
+  fi
+  if (( failed > 0 )); then
+    log "WARNING: ${failed} stale test environment(s) could not be removed."
+  fi
+}
+
 # -----------------------------------------------------------------------------
 # Shared cleanup: remove the test env and scratch dirs on exit, purge partial
 # builds after a failure, and roll back the version bump if the run aborts
@@ -449,11 +544,12 @@ BACKUP_DIR="$(mktemp -d)"
 VERSION_BUMPED=0
 BUILD_LOG=""
 TEST_ENV_NAME=""
+TEST_ENV_PREFIX=""
 TEST_WORKDIR=""
 cleanup() {
   local ec=$?
-  if [[ -n "${TEST_ENV_NAME}" ]]; then
-    conda env remove -y -n "${TEST_ENV_NAME}" >/dev/null 2>&1 || true
+  if [[ -n "${TEST_ENV_PREFIX}" ]]; then
+    remove_test_env_prefix "${TEST_ENV_PREFIX}" "test environment" || true
   fi
   rm -f "${BUILD_LOG}"
   rm -rf "${TEST_WORKDIR}"
@@ -484,6 +580,20 @@ cleanup() {
   exit "${ec}"
 }
 trap cleanup EXIT
+
+TEST_ENV_NAME="autophot_test_$$"
+TEST_ENV_ROOT="$(conda_envs_dirs | sed -n '1p')"
+if [[ -z "${TEST_ENV_ROOT}" ]]; then
+  TEST_ENV_ROOT="$(conda info --base 2>/dev/null)/envs"
+fi
+[[ -n "${TEST_ENV_ROOT}" ]] || die "Could not determine where to create the test environment."
+TEST_ENV_PREFIX="${TEST_ENV_ROOT}/${TEST_ENV_NAME}"
+
+# Clean stale test environments before doing any work.  The scan includes
+# nested env roots because conda can be run from another environment's own
+# conda installation.
+log "Cleaning up stale autophot_test_* environments..."
+cleanup_stale_test_envs "${TEST_ENV_PREFIX}"
 
 if [[ "${TEST_ONLY}" -eq 0 ]]; then
 
@@ -724,44 +834,15 @@ fi
 # -----------------------------------------------------------------------------
 # Test the package in a fresh conda environment before upload
 # -----------------------------------------------------------------------------
-TEST_ENV_NAME="autophot_test_$$"
-
-# Clean up any stale test environments from previous failed runs.
-# The PID-based naming means failed runs leave orphaned envs that waste disk.
-log "Cleaning up stale autophot_test_* environments..."
-for _stale_env in $(conda env list 2>/dev/null | grep -oE 'autophot_test_[0-9]+' | sort -u); do
-  if [[ "${_stale_env}" != "${TEST_ENV_NAME}" ]]; then
-    log "  Removing stale env: ${_stale_env}"
-    conda env remove -y -n "${_stale_env}" >/dev/null 2>&1 || true
-  fi
-done
-
 log "---"
-log "Creating test conda environment: ${TEST_ENV_NAME} (python=${TEST_PYTHON}, cython)"
+log "Creating test conda environment: ${TEST_ENV_PREFIX} (python=${TEST_PYTHON}, cython)"
 # Include cython in the initial env creation so it's present before autophot
 # is installed.  Installing cython separately after autophot triggers a
 # re-solve that finds the local autophot package "inconsistent".  The test
 # env Python must satisfy the package pin (python>=3.12,<3.13) or the
 # install re-solve fails outright.
-conda create -y -n "${TEST_ENV_NAME}" --override-channels -c conda-forge "python=${TEST_PYTHON}" cython 2>&1 || die "Failed to create test environment"
-
-# Resolve the env prefix and call its binaries directly.  `conda run` is
-# unsafe here: when it cannot find the executable inside the env it falls
-# back to PATH resolution, which can silently run a bare system python
-# (e.g. ~/.local/bin/python -> /usr/bin/python3, no numpy) and make the
-# install test fail on the repo file instead of the real package.
-TEST_ENV_PREFIX="$(conda env list --json 2>/dev/null | python -c '
-import json, os, sys
-name = sys.argv[1]
-try:
-    envs = json.load(sys.stdin).get("envs", [])
-except Exception:
-    envs = []
-for p in envs:
-    if os.path.basename(p.rstrip("/")) == name:
-        print(p)
-        break
-' "${TEST_ENV_NAME}")"
+mkdir -p "${TEST_ENV_ROOT}"
+conda create -y -p "${TEST_ENV_PREFIX}" --override-channels -c conda-forge "python=${TEST_PYTHON}" cython 2>&1 || die "Failed to create test environment"
 [[ -x "${TEST_ENV_PREFIX}/bin/python" ]] || \
   die "Test env has no python binary at ${TEST_ENV_PREFIX}/bin/python"
 
@@ -775,16 +856,16 @@ for p in envs:
 # currently publishes - the same command a user would run.
 if [[ "${TEST_ONLY}" -eq 1 ]]; then
   log "Installing latest published autophot in test environment..."
-  if ! conda install -y -n "${TEST_ENV_NAME}" --override-channels -c conda-forge -c "${CHANNEL_USERNAME}" autophot 2>&1; then
+  if ! conda install -y -p "${TEST_ENV_PREFIX}" --override-channels -c conda-forge -c "${CHANNEL_USERNAME}" autophot 2>&1; then
     die "Failed to install published autophot in test environment"
   fi
 else
   log "Installing autophot package in test environment..."
-  if ! conda install -y -n "${TEST_ENV_NAME}" --override-channels --use-local -c conda-forge "autophot=${SELECTED_VERSION}" 2>&1; then
+  if ! conda install -y -p "${TEST_ENV_PREFIX}" --override-channels --use-local -c conda-forge "autophot=${SELECTED_VERSION}" 2>&1; then
     die "Failed to install autophot in test environment"
   fi
 fi
-conda list -n "${TEST_ENV_NAME}" | grep -E '^autophot ' | sed 's/^/  /' || true
+conda list -p "${TEST_ENV_PREFIX}" | grep -E '^autophot ' | sed 's/^/  /' || true
 
 # sfft and sip_tpv are pip-only (not on conda-forge); install them for the test.
 # sfft builds from sdist (Cython extension), so it needs cython + numpy + gcc.
@@ -820,7 +901,7 @@ else
   log "ERROR: Package test failed. Output:"
   sed 's/^/  /' "${TEST_OUTPUT}" >&2
   log "Env contents for autophot/numpy:"
-  conda list -n "${TEST_ENV_NAME}" 2>/dev/null | grep -E 'autophot|numpy' | sed 's/^/  /' >&2 || true
+  conda list -p "${TEST_ENV_PREFIX}" 2>/dev/null | grep -E 'autophot|numpy' | sed 's/^/  /' >&2 || true
   rm -f "${TEST_OUTPUT}"
   die "Package test failed; aborting upload"
 fi
@@ -909,9 +990,13 @@ rm -rf "${TEST_WORKDIR}"
 TEST_WORKDIR=""
 
 log "Cleaning up test environment..."
-conda env remove -y -n "${TEST_ENV_NAME}" >/dev/null 2>&1 || true
+if remove_test_env_prefix "${TEST_ENV_PREFIX}" "test environment"; then
+  log "Test environment removed successfully"
+else
+  log "WARNING: Test environment remains at ${TEST_ENV_PREFIX}"
+fi
 TEST_ENV_NAME=""
-log "Test environment removed successfully"
+TEST_ENV_PREFIX=""
 
 if [[ "${TEST_ONLY}" -eq 1 ]]; then
   log "Test-only run finished; nothing was built or uploaded."
