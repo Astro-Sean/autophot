@@ -408,6 +408,23 @@ def _message_kind(msg: str) -> str:
     return "msg"
 
 
+# Log lines are not wrapped by default: hard wraps break long diagnostics
+# (paths, file names, metric atoms) mid-token.  Set AUTOPHOT_LOG_WIDTH to a
+# positive integer to restore a fixed rendered limit when one is wanted.
+LOG_WRAP_UNLIMITED = 10**9
+
+
+def _resolve_log_width(default: int) -> int:
+    """Rendered line budget: AUTOPHOT_LOG_WIDTH when set, else *default*."""
+    raw = os.environ.get("AUTOPHOT_LOG_WIDTH", "").strip().lower()
+    if raw in ("", "0", "off", "none", "unlimited"):
+        return int(default)
+    try:
+        return max(40, int(raw))
+    except ValueError:
+        return int(default)
+
+
 class PlainFormatter(logging.Formatter):
     """
     Plain text formatter for log files - strips ANSI escape codes.
@@ -421,9 +438,9 @@ class PlainFormatter(logging.Formatter):
 
     ANSI_ESCAPE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
-    def __init__(self, *args, max_width: int = 100, **kwargs):
+    def __init__(self, *args, max_width: int = LOG_WRAP_UNLIMITED, **kwargs):
         super().__init__(*args, **kwargs)
-        self._max_width = int(max_width)
+        self._max_width = _resolve_log_width(max_width)
         self._last_kind = None  # last emitted message kind ("banner" | "step" | "msg")
 
     def format(self, record: logging.LogRecord) -> str:
@@ -501,8 +518,9 @@ class ColoredLevelFormatter(logging.Formatter):
           left so lines stay short.
         - Non-INFO messages carry a ``[LEVEL]`` tag; wrapped continuation
           lines align under the message text.
-        - Lines are soft-wrapped so no emitted line exceeds ``max_width``
-          (default 90), including the ``[LEVEL]`` tag where present.
+        - Lines are not wrapped by default; ``max_width`` or the
+          ``AUTOPHOT_LOG_WIDTH`` env var restores a rendered limit,
+          including the ``[LEVEL]`` tag where present.
 
     Color scheme:
         - INFO/DEBUG:     Plain black (no color)
@@ -521,13 +539,13 @@ class ColoredLevelFormatter(logging.Formatter):
         *args,
         use_color: bool = True,
         compact: bool = True,
-        max_width: int = 90,
+        max_width: int = LOG_WRAP_UNLIMITED,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self._use_color = use_color
         self._compact = compact
-        self._max_width = int(max_width)
+        self._max_width = _resolve_log_width(max_width)
         self._msg_count = 0
         self._in_section = False  # a banner has opened a pipeline section
         self._last_kind = None  # "banner" | "step" | "msg"
@@ -784,7 +802,9 @@ def _wrap_metric_line(
     return out
 
 
-def normalize_log_message(message: str, width: int = 150, hang: int = 0) -> str:
+def normalize_log_message(
+    message: str, width: int = LOG_WRAP_UNLIMITED, hang: int = 0
+) -> str:
     """
     Normalize log message formatting for readability and consistency.
 
@@ -848,12 +868,21 @@ def normalize_log_message(message: str, width: int = 150, hang: int = 0) -> str:
     return "\n".join(wrapped)
 
 
-# Lines that external binaries print on every run but carry no actionable
-# information for this pipeline (single-threaded execution is enforced by
-# the subprocess environment anyway).
+# Lines that subprocesses print on every run but carry no actionable
+# information for this pipeline: ATLAS threading notices from external
+# binaries (single-threaded execution is enforced by the subprocess
+# environment anyway) and arviz/matplotlib backend-detection chatter that
+# every main.py worker emits at import time.
 _SUBPROCESS_LOG_NOISE = (
     "compiled using a version of the ATLAS library without support for multithreading",
+    "as default backend",
+    "exposing its functions as part of the `arviz`",
 )
+
+
+def is_subprocess_noise(line: str) -> bool:
+    """True when a subprocess output line is known-benign chatter."""
+    return any(noise in line for noise in _SUBPROCESS_LOG_NOISE)
 
 
 def strip_subprocess_noise(text: str) -> str:
@@ -861,7 +890,7 @@ def strip_subprocess_noise(text: str) -> str:
     kept = [
         ln
         for ln in str(text).splitlines()
-        if ln.strip() and not any(noise in ln for noise in _SUBPROCESS_LOG_NOISE)
+        if ln.strip() and not is_subprocess_noise(ln)
     ]
     return "\n".join(kept)
 
@@ -914,13 +943,13 @@ class LogMessageNormalizeFilter(logging.Filter):
 
     def __init__(
         self,
-        width: int = 150,
+        width: int = LOG_WRAP_UNLIMITED,
         prefix_fmt: str | None = None,
         prefix_min_level: int = logging.WARNING,
         extra_reserve: int = 0,
     ):
         super().__init__()
-        self.width = int(width)
+        self.width = _resolve_log_width(width)
         self.prefix_fmt = prefix_fmt
         self.prefix_min_level = int(prefix_min_level)
         self.extra_reserve = int(extra_reserve)
@@ -953,11 +982,11 @@ class LogMessageNormalizeFilter(logging.Filter):
 
 def cap_console_lines(
     handlers,
-    width: int = 90,
+    width: int = LOG_WRAP_UNLIMITED,
     prefix_fmt: str | None = "{levelname} - ",
     extra_reserve: int = 0,
 ) -> None:
-    """Attach a 90-column normalize filter to plain-format console handlers.
+    """Attach a normalize filter to plain-format console handlers.
 
     For handlers using ``logging.Formatter`` directly (basicConfig fallback
     setups), where neither ColoredLevelFormatter nor PlainFormatter performs
@@ -1009,7 +1038,7 @@ def configure_console_logging(
     handler = logging.StreamHandler()
     handler.setLevel(level)
     if formatter is None:
-        # ColoredLevelFormatter wraps lines itself (max_width=90).
+        # ColoredLevelFormatter normalizes lines itself.
         formatter = ColoredLevelFormatter(use_color=use_color)
     elif not isinstance(formatter, (ColoredLevelFormatter, PlainFormatter)):
         # Stock/plain formatters do not wrap; reserve the "LEVEL - " prefix.
@@ -1020,7 +1049,7 @@ def configure_console_logging(
         handler.addFilter(SecretScrubFilter())
         handler.addFilter(
             LogMessageNormalizeFilter(
-                width=90, prefix_fmt="{levelname} - ", prefix_min_level=0
+                prefix_fmt="{levelname} - ", prefix_min_level=0
             )
         )
     handler.setFormatter(formatter)
