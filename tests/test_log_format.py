@@ -1,5 +1,6 @@
 """Unit tests for autophot.core.log_format helpers."""
 
+import io
 import logging
 
 import pytest
@@ -15,6 +16,7 @@ from autophot.core.log_format import (
     dedup_reset,
     dedup_suppressed,
     end_stage,
+    final_summary,
     reset_run_state,
     run_header,
     scrub_secrets,
@@ -127,7 +129,7 @@ class TestRunState:
 
     def test_stage_warn_flips_status(self, caplog):
         begin_stage("Test stage")
-        _RUN.record_warning("PSF", "something odd")
+        _RUN.mark_warning()
         with caplog.at_level(25, logger="autophot.core.log_format"):
             end_stage("3 stars kept")
         assert "[WARN] 3 stars kept" in caplog.text
@@ -138,19 +140,8 @@ class TestRunState:
             end_stage("all good")
         assert "[OK] all good" in caplog.text
 
-    def test_warnings_recap_merges_repeats(self):
-        _RUN.record_warning("ZP", "dup message")
-        _RUN.record_warning("ZP", "dup message")
-        _RUN.record_warning("WCS", "other")
-        from autophot.core.log_format import warnings_summary_lines
-
-        lines = warnings_summary_lines()
-        assert "WARNINGS (3)" in lines[1]
-        assert any("(x2)" in ln for ln in lines)
-
-
 class TestWarningTagger:
-    def test_tags_and_registers_once(self):
+    def test_tags_and_marks_stage_once(self):
         reset_run_state()
         tagger = WarningTagger()
         rec = logging.LogRecord(
@@ -164,11 +155,55 @@ class TestWarningTagger:
         )
         tagger.filter(rec)
         assert rec.msg == "[PSF] ePSF degraded: x4"
-        assert _RUN.warnings[0][0] == "PSF"
+        assert _RUN.stage_warn == 1
         # idempotent on second handler
         tagger.filter(rec)
         assert rec.msg == "[PSF] ePSF degraded: x4"
-        assert len(_RUN.warnings) == 1
+        assert _RUN.stage_warn == 1
+
+    def test_warning_not_repeated_in_final_summary(self):
+        reset_run_state()
+        tagger = WarningTagger()
+        rec = logging.LogRecord(
+            "autophot.photometry.psf",
+            logging.WARNING,
+            __file__,
+            1,
+            "ePSF degraded: x4",
+            None,
+            None,
+        )
+        tagger.filter(rec)
+        assert rec.msg == "[PSF] ePSF degraded: x4"
+        summary = final_summary("now", 1.0, "")
+        assert "WARNINGS" not in summary
+        assert "ePSF degraded" not in summary
+
+    def test_warning_logs_inline_in_emission_order(self):
+        reset_run_state()
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        handler.setFormatter(logging.Formatter("%(levelname)s - %(message)s"))
+        handler.addFilter(WarningTagger())
+        logger = logging.getLogger("autophot.test_warning_order")
+        old_propagate = logger.propagate
+        logger.propagate = False
+        logger.setLevel(logging.INFO)
+        logger.addHandler(handler)
+        try:
+            logger.info("before")
+            logger.warning("middle warning")
+            logger.info("after")
+        finally:
+            logger.removeHandler(handler)
+            handler.close()
+            logger.propagate = old_propagate
+        lines = [ln for ln in stream.getvalue().splitlines() if ln]
+        assert lines == [
+            "INFO - before",
+            "WARNING - [PIPE] middle warning",
+            "INFO - after",
+        ]
 
     def test_existing_tag_kept(self):
         reset_run_state()
