@@ -1678,7 +1678,7 @@ class Plot:
             import matplotlib.pyplot as _plt_check
 
             current_backend = str(_plt_check.get_backend()).lower()
-            if "agg" in current_backend:
+            if current_backend == "agg":
                 for backend in ("QtAgg", "TkAgg"):
                     try:
                         matplotlib.use(backend, force=True)
