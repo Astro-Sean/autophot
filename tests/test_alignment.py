@@ -339,8 +339,15 @@ class TestRunScampConfig:
             )
 
         cfg_text = (tmp_path / "fake_default.scamp").read_text()
-        assert "REF_TIMEOUT\t120" in cfg_text
-        assert "REF_SERVER\tvizier.unistra.fr" in cfg_text
+        ref_timeout = next(
+            line for line in cfg_text.splitlines() if line.startswith("REF_TIMEOUT\t")
+        )
+        ref_server = next(
+            line for line in cfg_text.splitlines() if line.startswith("REF_SERVER\t")
+        )
+        assert ref_timeout.split("\t", 1)[1].split(",")[0] == "120"
+        assert ref_server.split("\t", 1)[1].split(",")[0] == "vizier.unistra.fr"
+        assert "vizier.idia.ac.za" in ref_server
         assert "DISTORT_DEGREES\t3" in cfg_text
         assert "CROSSID_RADIUS\t2.5" in cfg_text
         assert "POSITION_MAXERR\t1.0" in cfg_text
@@ -366,7 +373,10 @@ class TestRunScampConfig:
                 config={"REF_TIMEOUT": 45},
             )
         cfg_text = (tmp_path / "fake_default.scamp").read_text()
-        assert "REF_TIMEOUT\t45" in cfg_text
+        ref_timeout = next(
+            line for line in cfg_text.splitlines() if line.startswith("REF_TIMEOUT\t")
+        )
+        assert ref_timeout.split("\t", 1)[1].split(",")[0] == "45"
 
 
 # ---------------------------------------------------------------------------
