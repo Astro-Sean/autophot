@@ -398,7 +398,7 @@ default_input:
     sextractor_exe_loc: null # str|null --- Optional explicit path to SExtractor executable.
     scamp_astref_catalog: GAIA-DR3 # str --- Reference catalog name for SCAMP (if used).
     scamp_ref_timeout: 120 # int --- Vizier connection timeout (s) for SCAMP REF_TIMEOUT (built-in default 10 is often too low).
-    scamp_ref_server: null # str|null --- SCAMP REF_SERVER (VizieR mirror). Null inherits catalog.vizier_server (default vizier.idia.ac.za, South Africa); set to override (e.g. vizier.cfa.harvard.edu, vizier.ast.cam.ac.uk).
+    scamp_ref_server: null # str|list|null --- Preferred SCAMP REF_SERVER VizieR mirror(s). Null inherits catalog.vizier_server. Configured hosts are tried first and the remaining public mirrors are appended automatically for outage failover.
     scamp_single_call: True # bool --- If True (default), run SCAMP only once per image (disables multi-trial optimization).
     scamp_optimize_after_solve: False # bool --- (Advanced) If True, try multiple SCAMP parameter trials after solve-field.
     scamp_optimize_max_trials: 1 # int --- Maximum SCAMP optimization trials to evaluate (1=base only).
@@ -1159,7 +1159,7 @@ default_input:
     # are used unchanged.
     use_maximask: False # bool --- Enable the MaxiMask deep-learning defect mask.
     maximask_classes: [HCL, DCL, HP, DP, P, TRL, SAT, SP, OV] # list --- MaxiMask classes unioned into the defect mask. Default is every true defect/artifact class: the CNN catches faint instances the heuristic masks miss, at no extra inference cost. CR is omitted because astroscrappy (cosmic_rays.remove_cmrays) is the single CR detector and its mask is unioned downstream anyway (add 'CR' to cover frames when astroscrappy is off). BG/BBG/FR/NEB mark scene content or sky structure, not bad pixels (BBG would flag legitimate bright sources). SP-class pixels additionally feed the PSF spike-stamp veto even if removed from this list.
-    maximask_batch_size: 4 # int --- Inference batch size in 400x400 tiles; lower it if memory-limited. Smaller is faster on CPU: measured bs=4 22s vs bs=8 36s vs bs=32 175s per ~4MPix frame (non-monotonic, CPU-dependent; tune per machine). Larger batches may help on GPU.
+    maximask_batch_size: 4 # int --- Inference batch size in 400x400 tiles; lower it if memory-limited. Small batches are usually faster on CPU because larger batches lose to memory traffic and serial post-ops in the SavedModel graph; larger batches may help on GPU. Tune per machine.
     maximask_dilate_iterations: 1 # int --- 3x3 dilation applied to the MaxiMask mask to cover detection edges.
     maximask_allow_gpu: False # bool --- Allow TensorFlow to use a GPU. Default False forces CPU-only inference (safe on any host; ~0.02 MPix/s on CPU). Falls back to CPU with a log note when no GPU is visible to TensorFlow; honours the nGPU round-robin device pinning when enabled.
     maximask_num_threads: 0 # int --- CPU threads for TensorFlow inference (intra/inter-op pools). 0 = auto: min(4, cpus) when the pipeline processes images serially (nCPU<=1), 1 when nCPU>1 so parallel image workers do not oversubscribe. TensorFlow ignores the OMP/BLAS thread pins applied at interpreter start.
