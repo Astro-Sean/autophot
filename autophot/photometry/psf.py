@@ -2180,8 +2180,9 @@ def _psf_spike_flag_counts(mask, xy, radius):
     outside the stellar core; a distance-to-nearest-pixel check misses a
     star whose arm only becomes detectable further out.  Counting
     flagged pixels inside the ePSF stamp footprint is the source-level
-    reading of the per-pixel mask.  Box sums come from an integral image
-    so each candidate costs O(1).
+    reading of the per-pixel mask.  Small candidate lists are summed
+    directly; large lists use an integral image so each candidate costs
+    O(1) without paying the full-frame allocation in the common case.
     """
     xy = np.asarray(xy, dtype=float)
     counts = np.zeros(len(xy), dtype=np.int64)
@@ -2191,19 +2192,40 @@ def _psf_spike_flag_counts(mask, xy, radius):
     if not np.any(mask):
         return counts
     ny, nx = mask.shape
-    ii = np.zeros((ny + 1, nx + 1), dtype=np.int64)
-    ii[1:, 1:] = mask.cumsum(axis=0).cumsum(axis=1)
     r = max(int(radius), 1)
     fin = np.isfinite(xy).all(axis=1)
     if not fin.any():
         return counts
+    fin_idx = np.flatnonzero(fin)
     xi = np.rint(xy[fin, 0]).astype(int)
     yi = np.rint(xy[fin, 1]).astype(int)
     x0 = np.clip(xi - r, 0, nx)
     x1 = np.clip(xi + r + 1, 0, nx)
     y0 = np.clip(yi - r, 0, ny)
     y1 = np.clip(yi + r + 1, 0, ny)
-    counts[fin] = ii[y1, x1] - ii[y0, x1] - ii[y1, x0] + ii[y0, x0]
+
+    # Direct stamps cost at most len(xy)*(2r+1)^2 pixel reads; the
+    # integral image costs one read and a several-byte-per-pixel buffer
+    # over the full frame.  Choose the cheaper route for sparse candidate
+    # lists instead of always allocating the integral image.
+    if len(fin_idx) * (2 * r + 1) ** 2 <= ny * nx:
+        for out_i, xa, xb, ya, yb in zip(fin_idx, x0, x1, y0, y1):
+            counts[out_i] = np.count_nonzero(mask[ya:yb, xa:xb])
+        return counts
+
+    # Counts fit in uint32 for any practical frame; use uint64 only for
+    # images large enough to overflow it.  In-place cumulative sums avoid
+    # the full-frame temporaries produced by the expression form.
+    ii_dtype = np.uint32 if ny * nx <= np.iinfo(np.uint32).max else np.uint64
+    ii = np.zeros((ny + 1, nx + 1), dtype=ii_dtype)
+    np.cumsum(mask, axis=0, dtype=ii_dtype, out=ii[1:, 1:])
+    np.cumsum(ii[1:, 1:], axis=1, out=ii[1:, 1:])
+    counts[fin] = (
+        ii[y1, x1].astype(np.int64)
+        - ii[y0, x1].astype(np.int64)
+        - ii[y1, x0].astype(np.int64)
+        + ii[y0, x0].astype(np.int64)
+    )
     return counts
 
 
