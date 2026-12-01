@@ -1924,7 +1924,7 @@ def differential_photometry(
     )
     log.info("differential_photometry: saved '%s'", outpath)
 
-    if show:
+    if show and interactive_display_allowed():
         plt.show()
     else:
         plt.close(fig)
