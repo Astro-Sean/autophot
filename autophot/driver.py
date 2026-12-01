@@ -771,6 +771,8 @@ def _run_main_subprocess(
     # LOG_<base>.log. The parent prints a [i/N] counter line per completion.
     from subprocess import DEVNULL
 
+    from .core.functions import is_subprocess_noise
+
     # -m resolves autophot through sys.path, so the package parent dir goes
     # on PYTHONPATH: repo root in a checkout, site-packages when installed.
     env = os.environ.copy()
@@ -797,6 +799,8 @@ def _run_main_subprocess(
         )
         try:
             for line in proc.stdout:
+                if is_subprocess_noise(line):
+                    continue
                 sys.stdout.write(line)
             sys.stdout.flush()
             return filename, proc.wait()
