@@ -228,7 +228,7 @@ def configured_vizier_server(input_yaml):
     """``catalog.vizier_server`` as a single host string, or None.
 
     The key accepts a host or an ordered host list; single-server callers
-    (SCAMP REF_SERVER) take the first entry.
+    take the first entry.
     """
     cat = (input_yaml or {}).get("catalog") or {}
     srv = cat.get("vizier_server")
@@ -236,6 +236,43 @@ def configured_vizier_server(input_yaml):
         srv = next((h for h in srv if h), None)
     srv = str(srv).strip() if srv else ""
     return srv or None
+
+
+def ordered_vizier_servers(servers=None):
+    """Return configured VizieR hosts followed by the public mirrors.
+
+    ``servers`` may be a host, a comma-separated host string, or an ordered
+    host list.  Configured hosts keep their order and are tried first;
+    remaining public mirrors are appended once as outage fallbacks.
+    """
+    if servers is None:
+        raw = []
+    elif isinstance(servers, str):
+        raw = servers.split(",")
+    elif isinstance(servers, (list, tuple)):
+        raw = []
+        for item in servers:
+            raw.extend(str(item).split(","))
+    else:
+        raw = [str(servers)]
+
+    hosts = []
+    for host in raw:
+        host = str(host).strip()
+        if host and host not in hosts:
+            hosts.append(host)
+    for host in VIZIER_MIRRORS:
+        if host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
+def scamp_vizier_servers(input_yaml=None, scamp_ref_server=None):
+    """Ordered VizieR hosts for SCAMP's multi-server ``REF_SERVER`` key."""
+    configured = scamp_ref_server
+    if configured is None or str(configured).strip() == "":
+        configured = ((input_yaml or {}).get("catalog") or {}).get("vizier_server")
+    return ordered_vizier_servers(configured or DEFAULT_VIZIER_SERVER)
 
 
 def vizier_query_region(*args, servers=None, **kwargs):
@@ -249,25 +286,39 @@ def vizier_query_region(*args, servers=None, **kwargs):
     """
     from astroquery.vizier import Vizier
 
-    preferred = []
     if servers:
         if isinstance(servers, str):
-            servers = [servers]
-        preferred = [str(h).strip() for h in servers if h]
+            raw_preferred = servers.split(",")
+        elif isinstance(servers, (list, tuple)):
+            raw_preferred = []
+            for item in servers:
+                raw_preferred.extend(str(item).split(","))
+        else:
+            raw_preferred = [servers]
+        preferred = [str(h).strip() for h in raw_preferred if str(h).strip()]
+    else:
+        preferred = []
 
-    hosts = list(VIZIER_MIRRORS)
-    for host in reversed(preferred):
-        if host in hosts:
-            hosts.remove(host)
-        hosts.insert(0, host)
+    hosts = ordered_vizier_servers(preferred)
 
-    current = getattr(
-        Vizier, "_autophot_vizier_host", getattr(Vizier, "VIZIER_SERVER", None)
-    )
+    # Only a host that previously completed a query is evidence of a
+    # working mirror.  Vizier.VIZIER_SERVER itself is just astroquery's
+    # unproven CDS default and must not jump ahead of the curated order.
+    current = getattr(Vizier, "_autophot_vizier_host", None)
     if current and current not in preferred:
         if current in hosts:
             hosts.remove(current)
         hosts.insert(len(preferred), current)
+
+    # A mirror that failed earlier in this process is demoted behind the
+    # untried hosts.  It remains at the end rather than being dropped so a
+    # transient outage can still recover on a later query.
+    failed_hosts = set(getattr(Vizier, "_autophot_vizier_failed_hosts", ()))
+    if failed_hosts:
+        hosts = (
+            [h for h in hosts if h not in failed_hosts]
+            + [h for h in hosts if h in failed_hosts]
+        )
 
     last_exc = None
     for host in hosts:
@@ -276,10 +327,14 @@ def vizier_query_region(*args, servers=None, **kwargs):
             result = Vizier.query_region(*args, **kwargs)
         except Exception as exc:
             last_exc = exc
+            failed_hosts.add(host)
+            Vizier._autophot_vizier_failed_hosts = failed_hosts
             logger.warning(
                 "VizieR query via %s failed (%s); trying next mirror", host, exc
             )
             continue
+        failed_hosts.discard(host)
+        Vizier._autophot_vizier_failed_hosts = failed_hosts
         Vizier._autophot_vizier_host = host
         return result
     if last_exc is not None:
@@ -327,6 +382,45 @@ def _select_simbad_mirror() -> None:
         )
     except Exception:
         pass
+
+
+def simbad_query_with_mirror_fallback(query_func, *args, **kwargs):
+    """Run a SIMBAD query, retrying once on the other public mirror.
+
+    ``patch_simbad_session_timeout`` probes the primary endpoint before the
+    first query, but a capabilities probe can succeed while the later TAP
+    query fails.  In that case switch between the CDS and Harvard servers
+    and retry once instead of dropping the metadata/enrichment step.
+    """
+    patch_simbad_session_timeout()
+    try:
+        return query_func(*args, **kwargs)
+    except Exception as first_exc:
+        try:
+            from astroquery.simbad import Simbad
+        except Exception:
+            raise first_exc
+
+        current = getattr(Simbad, "server", "")
+        mirrors = ("simbad.cds.unistra.fr", "simbad.harvard.edu")
+        alternates = [host for host in mirrors if host != current]
+        if not alternates:
+            raise first_exc
+        alternate = alternates[0]
+        try:
+            Simbad.server = alternate
+        except Exception:
+            raise first_exc
+        logger.warning(
+            "SIMBAD query via %s failed (%s); retrying on %s",
+            current or "the default server",
+            first_exc,
+            alternate,
+        )
+        try:
+            return query_func(*args, **kwargs)
+        except Exception as second_exc:
+            raise second_exc from first_exc
 
 
 def _fits_cache_key(fpath):
