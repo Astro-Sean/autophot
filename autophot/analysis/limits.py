@@ -272,6 +272,7 @@ from ..core.functions import (
     STATUS,
     biweight_sky_sigma,
 )
+from ..core.detection import decide_detection
 from ..core.log_format import table as _log_table
 from ..photometry.aperture import (
     Aperture,
@@ -939,16 +940,34 @@ def _injection_worker(args):
             lim_cfg_det.get("recovery_require_positive_flux", True)
         )
 
-        # 1. S/N gate: signed SNR >= threshold (default) or |SNR| >= threshold
-        if use_absolute_snr:
-            det_snr = np.isfinite(snr_val) and (np.abs(snr_val) >= effective_snr_limit)
-        else:
-            det_snr = np.isfinite(snr_val) and (snr_val >= effective_snr_limit)
-
-        # 2. Flux gate: recovered flux must be finite and, by default,
-        #    positive (a negative fit found a dip, not the injected source).
-        #    Disable only for negative-injection experiments
-        #    (recovery_require_positive_flux=false).
+        # 1-2. S/N and flux gates: evaluated by the SAME selection function
+        #    the production pipeline applies to the real target
+        #    (autophot/core/detection.py), so the measured completeness
+        #    answers the same question the light curve is subject to and
+        #    the two implementations cannot drift apart.  Trials do not
+        #    produce reduced_chi2 / mf_snr / prob_detect / empirical FAP /
+        #    centroid separation, so the rescue branches and vetoes inside
+        #    decide_detection cannot fire here; the net effect is that
+        #    production detects slightly deeper than the limit suggests
+        #    (conservative direction).  Negative-injection experiments
+        #    (recovery_require_positive_flux=false) map onto the inverted-
+        #    fit sign convention, which skips the positive-flux criterion.
+        det_output = {
+            "snr": np.abs(snr_val) if use_absolute_snr else snr_val,
+            "snr_ap": np.abs(snr_val) if use_absolute_snr else snr_val,
+            "flux_psf": recovered_flux,
+            "flux_ap": recovered_flux,
+        }
+        det_shared = decide_detection(
+            det_output,
+            input_yaml.get("photometry") or {},
+            effective_snr_limit,
+            False,
+            not require_positive_flux,
+        )
+        # Explicit finite/positive flux requirement: the shared gate only
+        # *rejects* finite negative flux, it does not require finite flux
+        # at all, and for inverted-sign trials it skips the sign check.
         det_flux = np.isfinite(recovered_flux)
         if require_positive_flux and det_flux:
             det_flux = recovered_flux > 0
@@ -973,7 +992,7 @@ def _injection_worker(args):
         ):
             det_flux_consistent = abs(recovered_flux) <= max_flux_ratio * abs(expected_flux)
 
-        detected = det_snr and det_flux and det_flux_err and det_flux_consistent
+        detected = det_shared and det_flux and det_flux_err and det_flux_consistent
         return detected, beta_p, recovered_flux, recovered_flux_err, None
 
     except Exception as exc:
@@ -1183,6 +1202,13 @@ class Limits:
         start_time = time.time()
         self.last_uncal = None
 
+        # Provenance of the PSF the injection stamps are drawn with: when no
+        # empirical ePSF was built, an analytic Moffat substitutes and the
+        # measured limit is produced under a different PSF than the target
+        # photometry - this must be visible in the output record, not only
+        # in the log.
+        injection_psf_kind = "epsf"
+
         try:
             lim_cfg = self.input_yaml.get("limiting_magnitude") or {}
             # Beta-limit support is retained for backwards compatibility, but limiting
@@ -1230,11 +1256,12 @@ class Limits:
                 # recovery; substitute an analytic Moffat at the measured
                 # image FWHM when no empirical ePSF was built.
                 _fwhm_inj = float(self.input_yaml.get("fwhm", 3.0))
+                injection_psf_kind = "analytic_moffat"
                 epsf_model = _analytic_psf_for_injection(_fwhm_inj)
                 if epsf_model is None:
                     logger.info("No PSF model - skipping limiting magnitude")
                     if _return_details:
-                        return {"inject_lmag": np.nan, "inject_lmag_err": np.nan, "bracket_steps": [], "bisect_steps": [], "completeness_target": 0.5, "detection_cutoff": detection_cutoff, "zeropoint": zeropoint, "recovery_method": None, "snr_limit": None, "image_zeropoint": image_zeropoint}
+                        return {"inject_lmag": np.nan, "inject_lmag_err": np.nan, "bracket_steps": [], "bisect_steps": [], "completeness_target": 0.5, "detection_cutoff": detection_cutoff, "zeropoint": zeropoint, "recovery_method": None, "snr_limit": None, "image_zeropoint": image_zeropoint, "injection_psf": locals().get("injection_psf_kind", "unknown")}
                     return np.nan
                 logger.info(
                     "No ePSF model; using analytic Moffat PSF (FWHM=%.2f px) "
@@ -1369,7 +1396,7 @@ class Limits:
             if cutout_img is None or not np.isfinite(cutout_cx) or not np.isfinite(cutout_cy):
                 logger.warning("getCutout returned None or invalid centre; aborting")
                 if _return_details:
-                    return {"inject_lmag": np.nan, "inject_lmag_err": np.nan, "bracket_steps": [], "bisect_steps": [], "completeness_target": 0.5, "detection_cutoff": detection_cutoff, "zeropoint": zeropoint, "recovery_method": None, "snr_limit": None, "image_zeropoint": image_zeropoint}
+                    return {"inject_lmag": np.nan, "inject_lmag_err": np.nan, "bracket_steps": [], "bisect_steps": [], "completeness_target": 0.5, "detection_cutoff": detection_cutoff, "zeropoint": zeropoint, "recovery_method": None, "snr_limit": None, "image_zeropoint": image_zeropoint, "injection_psf": locals().get("injection_psf_kind", "unknown")}
                 return np.nan
 
             cutout = cutout_img
@@ -2082,8 +2109,14 @@ class Limits:
                             mad = np.median(np.abs(ann_vals - mean))
                             std = float(1.4826 * mad)
                             return mean, std
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logging.getLogger(__name__.rsplit(".", 1)[-1]).debug(
+                        "Annulus noise estimate failed at (%.1f, %.1f): %s; "
+                        "returning NaN (propagates to site rejection).",
+                        x,
+                        y,
+                        exc,
+                    )
                 return np.nan, np.nan
 
             def _stratified_annular_candidates(
@@ -2538,7 +2571,7 @@ class Limits:
                     f"    oversampling={oversampling}, gain={_gain_canon:.4g} e/ADU"
                 )
                 if _return_details:
-                    return {"inject_lmag": np.nan, "inject_lmag_err": np.nan, "bracket_steps": [], "bisect_steps": [], "completeness_target": locals().get('completeness_target', 0.5), "detection_cutoff": detection_cutoff, "zeropoint": zeropoint, "recovery_method": None, "snr_limit": None, "image_zeropoint": image_zeropoint}
+                    return {"inject_lmag": np.nan, "inject_lmag_err": np.nan, "bracket_steps": [], "bisect_steps": [], "completeness_target": locals().get('completeness_target', 0.5), "detection_cutoff": detection_cutoff, "zeropoint": zeropoint, "recovery_method": None, "snr_limit": None, "image_zeropoint": image_zeropoint, "injection_psf": locals().get("injection_psf_kind", "unknown")}
                 return np.nan
 
             # Memoised so repeated calls at the same magnitude are free.
@@ -2737,7 +2770,7 @@ class Limits:
                     "No valid candidate sites after NaN/edge/exclusion filtering; cannot run injected limiting magnitude."
                 )
                 if _return_details:
-                    return {"inject_lmag": np.nan, "inject_lmag_err": np.nan, "bracket_steps": [], "bisect_steps": [], "completeness_target": locals().get('completeness_target', 0.5), "detection_cutoff": detection_cutoff, "zeropoint": zeropoint, "recovery_method": None, "snr_limit": None, "image_zeropoint": image_zeropoint}
+                    return {"inject_lmag": np.nan, "inject_lmag_err": np.nan, "bracket_steps": [], "bisect_steps": [], "completeness_target": locals().get('completeness_target', 0.5), "detection_cutoff": detection_cutoff, "zeropoint": zeropoint, "recovery_method": None, "snr_limit": None, "image_zeropoint": image_zeropoint, "injection_psf": locals().get("injection_psf_kind", "unknown")}
                 return np.nan
 
             if use_quiet_sites:
@@ -2802,7 +2835,7 @@ class Limits:
                         "All candidate sites have non-finite scores; cannot find injection sites."
                     )
                     if _return_details:
-                        return {"inject_lmag": np.nan, "inject_lmag_err": np.nan, "bracket_steps": [], "bisect_steps": [], "completeness_target": locals().get('completeness_target', 0.5), "detection_cutoff": detection_cutoff, "zeropoint": zeropoint, "recovery_method": None, "snr_limit": None, "image_zeropoint": image_zeropoint}
+                        return {"inject_lmag": np.nan, "inject_lmag_err": np.nan, "bracket_steps": [], "bisect_steps": [], "completeness_target": locals().get('completeness_target', 0.5), "detection_cutoff": detection_cutoff, "zeropoint": zeropoint, "recovery_method": None, "snr_limit": None, "image_zeropoint": image_zeropoint, "injection_psf": locals().get("injection_psf_kind", "unknown")}
                     return np.nan
 
                 # Sort by combined score (lower = quieter + more similar).
@@ -2893,7 +2926,7 @@ class Limits:
             if n_sites == 0:
                 logger.warning("No valid injection sites after bounds filtering; aborting.")
                 if _return_details:
-                    return {"inject_lmag": np.nan, "inject_lmag_err": np.nan, "bracket_steps": [], "bisect_steps": [], "completeness_target": locals().get('completeness_target', 0.5), "detection_cutoff": detection_cutoff, "zeropoint": zeropoint, "recovery_method": None, "snr_limit": None, "image_zeropoint": image_zeropoint}
+                    return {"inject_lmag": np.nan, "inject_lmag_err": np.nan, "bracket_steps": [], "bisect_steps": [], "completeness_target": locals().get('completeness_target', 0.5), "detection_cutoff": detection_cutoff, "zeropoint": zeropoint, "recovery_method": None, "snr_limit": None, "image_zeropoint": image_zeropoint, "injection_psf": locals().get("injection_psf_kind", "unknown")}
                 return np.nan
 
             # injection_df positions are already jittered from site selection;
@@ -3368,14 +3401,37 @@ class Limits:
                             )
                             _clip = lim_cfg.get("uncal_factor_clip", [0.5, 2.0])
                             _c_lo, _c_hi = float(_clip[0]), float(_clip[1])
+                            # Same heavy-tail guard as the output-column
+                            # scaling: shrinking the gate errors is unsafe
+                            # when the z-scores are a compressed-core /
+                            # heavy-tail mixture rather than a uniform
+                            # overestimate.
+                            _cal_shrink_ok = (
+                                bool(getattr(_cal_res, "shrink_safe", False))
+                                or _kc >= 1.0
+                            )
                             _cal_ok = (
                                 int(getattr(_cal_res, "n_sources", 0) or 0)
                                 >= int(lim_cfg.get("uncal_min_sources", 30))
                                 and np.isfinite(_kc)
                                 and _c_lo <= _kc <= _c_hi
+                                and _cal_shrink_ok
                             )
                             if _cal_ok and not np.isclose(_kc, 1.0):
                                 _snr_gate_factor = _kc
+                            elif (
+                                not _cal_shrink_ok
+                                and np.isfinite(_kc)
+                                and _c_lo <= _kc <= _c_hi
+                            ):
+                                logger.warning(
+                                    "[LIMMAG] Uncertainty-calibration factor "
+                                    "%.3f refused for the detection gate: "
+                                    "post-scaling 2-sigma coverage fails the "
+                                    "tail check (compressed-core/heavy-tail "
+                                    "mixture). Gate errors left unscaled.",
+                                    _kc,
+                                )
                     except Exception:
                         _snr_gate_factor = 1.0
 
@@ -3822,6 +3878,7 @@ class Limits:
                         else np.nan
                     ),
                     "image_zeropoint": image_zeropoint,
+                    "injection_psf": locals().get("injection_psf_kind", "unknown"),
                     # Objects needed for injection cutout inset panels
                     "epsf_model": epsf_model,
                     "cutout": cutout,
@@ -3864,6 +3921,7 @@ class Limits:
                     "recovery_method": None,
                     "snr_limit": None,
                     "image_zeropoint": image_zeropoint,
+                    "injection_psf": locals().get("injection_psf_kind", "unknown"),
                 }
             return np.nan
 
