@@ -2222,6 +2222,13 @@ class Catalog:
             if results.empty:
                 return pd.DataFrame()
 
+            # Positions stay at the Gaia reference epoch here: catalogs are
+            # cached on disk and reused across epochs, so propagation to the
+            # observation epoch must happen at the point of use (the RA/DEC
+            # -> pixel conversion), never at query time.  The pmra/pmdec/
+            # parallax columns fetched by the query travel with the catalog
+            # for exactly that purpose.
+
             # source_id is a 64-bit integer; if pandas stored it as float64 a
             # plain str() would print "1.23e+18" and silently break the join.
             source_ids = [
@@ -4011,6 +4018,46 @@ class Catalog:
                     dec_values = np.asarray(
                         selectedCatalog[catalog_keywords["DEC"]].values, dtype=float
                     )
+
+                    # Propagate reference-epoch positions to the observation
+                    # epoch at the point of use.  Catalogs are cached at the
+                    # Gaia DR3 reference epoch (J2016.0) and reused across
+                    # epochs, so this is the only place propagation is
+                    # correct.  Rows lacking proper motions (non-Gaia
+                    # catalogs, pm-less Gaia entries) are unchanged.
+                    cfg_cat_prop = self.input_yaml.get("catalog", {}) or {}
+                    if (
+                        bool(cfg_cat_prop.get("gaia_epoch_propagation", True))
+                        and {"pmra", "pmdec"}.issubset(selectedCatalog.columns)
+                    ):
+                        from .epoch_propagation import propagate_gaia_to_epoch
+
+                        _prop_in = pd.DataFrame(
+                            {
+                                "ra": ra_values,
+                                "dec": dec_values,
+                                "pmra": pd.to_numeric(
+                                    selectedCatalog["pmra"], errors="coerce"
+                                ).to_numpy(float),
+                                "pmdec": pd.to_numeric(
+                                    selectedCatalog["pmdec"], errors="coerce"
+                                ).to_numpy(float),
+                                "parallax": (
+                                    pd.to_numeric(
+                                        selectedCatalog["parallax"], errors="coerce"
+                                    ).to_numpy(float)
+                                    if "parallax" in selectedCatalog
+                                    else np.full(len(ra_values), np.nan)
+                                ),
+                            }
+                        )
+                        _prop_out = propagate_gaia_to_epoch(
+                            _prop_in,
+                            self.input_yaml.get("mjd"),
+                            logger=logger,
+                        )
+                        ra_values = np.asarray(_prop_out["ra"], dtype=float)
+                        dec_values = np.asarray(_prop_out["dec"], dtype=float)
 
                     # Angular pre-filter must match how the catalog was queried
                     # (usually within max_distance arcmin of the target). A
