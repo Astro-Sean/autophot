@@ -2972,7 +2972,8 @@ class WCSSolver:
             from astroquery.gaia import Gaia
 
             query = (
-                "SELECT ra, dec, phot_g_mean_mag FROM gaiadr3.gaia_source "
+                "SELECT ra, dec, pmra, pmdec, parallax, phot_g_mean_mag "
+                "FROM gaiadr3.gaia_source "
                 "WHERE CONTAINS(POINT('ICRS', ra, dec), "
                 f"CIRCLE('ICRS', {ra0:.6f}, {dec0:.6f}, {radius_deg:.6f})) = 1 "
                 f"AND phot_g_mean_mag <= {gmag:.2f}"
@@ -2985,8 +2986,41 @@ class WCSSolver:
                     "proceeding to solve."
                 )
                 return None
-            ra_cat = np.asarray(tbl["ra"], dtype=float)
-            dec_cat = np.asarray(tbl["dec"], dtype=float)
+
+            # Propagate positions from the Gaia DR3 reference epoch
+            # (J2016.0) to the observation epoch: high-proper-motion stars
+            # otherwise sit at stale positions and corrupt the verification
+            # residuals.  Observation epoch comes from the image header
+            # (MJD keywords first, then DATE-OBS conversion).
+            import pandas as pd
+
+            from ..calibration.epoch_propagation import propagate_gaia_to_epoch
+            from ..core.functions import convert_to_mjd_astropy
+
+            obs_mjd = np.nan
+            for _mk in ("MJD-OBS", "MJD", "OBSMJD", "MJDSTART", "MJD_OBS"):
+                try:
+                    _v = float(self.header.get(_mk, np.nan))
+                    if np.isfinite(_v) and _v != 0:
+                        obs_mjd = _v
+                        break
+                except (TypeError, ValueError):
+                    continue
+            if not np.isfinite(obs_mjd):
+                try:
+                    _dobs = self.header.get("DATE-OBS")
+                    if _dobs:
+                        obs_mjd = float(convert_to_mjd_astropy(_dobs))
+                except Exception:
+                    obs_mjd = np.nan
+            if np.isfinite(obs_mjd):
+                tbl_df = tbl.to_pandas()
+                tbl_df = propagate_gaia_to_epoch(tbl_df, obs_mjd, logger=logger)
+                ra_cat = np.asarray(tbl_df["ra"], dtype=float)
+                dec_cat = np.asarray(tbl_df["dec"], dtype=float)
+            else:
+                ra_cat = np.asarray(tbl["ra"], dtype=float)
+                dec_cat = np.asarray(tbl["dec"], dtype=float)
             finite = np.isfinite(ra_cat) & np.isfinite(dec_cat)
             ra_cat, dec_cat = ra_cat[finite], dec_cat[finite]
             if ra_cat.size == 0:
