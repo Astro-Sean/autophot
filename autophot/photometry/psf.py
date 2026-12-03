@@ -1823,8 +1823,13 @@ def _fit_moffat_composite_full(
             if sq.success and np.isfinite(sq.x).all():
                 polished.append(tuple(float(vv) for vv in sq.x))
                 continue
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__.rsplit(".", 1)[-1]).debug(
+                "Moffat composite polish failed for component %d (%s); "
+                "keeping the unpolished fit.",
+                i,
+                exc,
+            )
         polished.append(sfits[i])
     sfits = polished
     logger.debug(
