@@ -116,3 +116,6 @@ dist/
 !.github/PULL_REQUEST_TEMPLATE.md
 conda/
 build/
+
+# Adversarial review remediation tracking (local only)
+checklist.md
