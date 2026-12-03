@@ -85,6 +85,9 @@ class UncertaintyCalibrationResult:
     fraction_within_2sigma: float = np.nan
     coverage_1sigma_ok: bool = False
     coverage_2sigma_ok: bool = False
+    fraction_within_1sigma_scaled: float = np.nan
+    fraction_within_2sigma_scaled: float = np.nan
+    shrink_safe: bool = False
     errors_underestimated: bool = False
     errors_overestimated: bool = False
     passed: bool = False
@@ -102,6 +105,9 @@ class UncertaintyCalibrationResult:
             "uncal_frac_2sigma": self.fraction_within_2sigma,
             "uncal_coverage_1sigma_ok": self.coverage_1sigma_ok,
             "uncal_coverage_2sigma_ok": self.coverage_2sigma_ok,
+            "uncal_frac_1sigma_scaled": self.fraction_within_1sigma_scaled,
+            "uncal_frac_2sigma_scaled": self.fraction_within_2sigma_scaled,
+            "uncal_shrink_safe": self.shrink_safe,
             "uncal_errors_underestimated": self.errors_underestimated,
             "uncal_errors_overestimated": self.errors_overestimated,
             "uncal_passed": self.passed,
@@ -204,6 +210,27 @@ def calibrate_uncertainties(
     result.coverage_2sigma_ok = (
         coverage_2sigma_range[0] <= result.fraction_within_2sigma <= coverage_2sigma_range[1]
     )
+
+    # Post-scaling coverage: applying the calibration factor k rescales
+    # z -> z/k, so the 2-sigma coverage of the SCALED errors is the
+    # fraction of raw z within +/- 2k.  When k < 1 (shrinking) this is the
+    # decisive test: a uniform overestimate shrinks cleanly and coverage
+    # stays high, but a compressed-core/heavy-tail mixture (structured-
+    # background injection sites) fails - the core tightens while the
+    # tails fall further outside the smaller errors.  Shrinking under
+    # heavy tails is the harmful direction and must be refused.
+    k = result.calibration_factor
+    if np.isfinite(k) and k > 0:
+        result.fraction_within_1sigma_scaled = float(np.mean(np.abs(z) < k))
+        result.fraction_within_2sigma_scaled = float(np.mean(np.abs(z) < 2.0 * k))
+    if k < 1.0:
+        result.shrink_safe = bool(
+            np.isfinite(result.fraction_within_2sigma_scaled)
+            and result.fraction_within_2sigma_scaled >= coverage_2sigma_range[0]
+        )
+    else:
+        # Inflating errors is the conservative direction; no tail gate needed.
+        result.shrink_safe = True
 
     result.errors_underestimated = result.z_mad_std > (1.0 + error_ratio_threshold)
     result.errors_overestimated = result.z_mad_std < (1.0 - error_ratio_threshold)
