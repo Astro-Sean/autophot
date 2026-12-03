@@ -610,10 +610,13 @@ def gaia_xp_source_query(
     :func:`sort_gaia_table_nearest_to_target` on the result.
     """
     extra = ", phot_bp_mean_mag, phot_rp_mean_mag" if include_bp_rp else ""
+    # pmra/pmdec/parallax are fetched unconditionally: proper-motion
+    # propagation of calibrator positions to the observation epoch needs
+    # them, and the extra columns cost nothing at these row counts.
     top = max(1, int(sql_top_n))
     return f"""
     SELECT TOP {top}
-           source_id, ra, dec, phot_g_mean_mag{extra}
+           source_id, ra, dec, pmra, pmdec, parallax, phot_g_mean_mag{extra}
     FROM gaiadr3.gaia_source AS gs
     WHERE has_xp_continuous = 'True'
       AND CONTAINS(
