@@ -560,6 +560,7 @@ default_input:
     blend_neighbor_radius_arcsec: 6.0 # float --- Drop catalog sources within this separation of a much brighter catalog neighbour (see blend_neighbor_dmag). Targets spurious faint entries near bright stars (e.g. Pan-STARRS artifacts) and genuinely contaminated faint companions. Set <= 0 to disable.
     blend_neighbor_dmag: 3.0 # float --- Minimum magnitude difference (image band) that marks the fainter member of a close pair as blend-contaminated. Set <= 0 to disable.
     gaia_xp_radius_deg: 0.1667 # float --- Search radius (degrees) for Gaia XP query (if used).
+    gaia_epoch_propagation: True # bool --- Propagate Gaia positions from the DR3 reference epoch (J2016.0) to the observation epoch using pmra/pmdec/parallax before cross-matching. Disabling restores reference-epoch positions and reintroduces a kinematically selected bias against high-proper-motion calibrators.
     # Sparse fields may hold too few XP-spectra sources inside gaia_xp_radius_deg; the cone is then grown by gaia_xp_grow_factor until gaia_xp_min_sources are found or gaia_xp_max_radius_deg is reached. Set gaia_xp_min_sources <= 0 (or the cap <= radius) to disable.
     gaia_xp_min_sources: 25 # int --- Desired minimum XP-spectra sources; the cone grows when a query returns fewer.
     gaia_xp_max_radius_deg: 1.0 # float --- Hard cap (degrees) on cone growth.
