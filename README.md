@@ -105,7 +105,7 @@ output_file = AutomatedPhotometry.run_photometry(default_input=config)
 
 | Command | Purpose |
 |---------|---------|
-| `autophot <sub>` | Unified CLI: `run`, `driver`, `batch`, `inspect-telescope`, `gaia-curves` |
+| `autophot <sub>` | Unified CLI: `run`, `driver`, `batch`, `inspect-telescope`, `gaia-curves`, `color-image`, `periodogram` |
 | `autophot-main` | Run the full photometry pipeline |
 | `autophot-driver` | Interactive driver with template setup |
 | `autophot-batch` | Batch driver over many images |
