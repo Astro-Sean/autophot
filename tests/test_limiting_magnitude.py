@@ -166,7 +166,7 @@ class TestWorkerFluxScale:
         yaml = _lim_cfg()
         rms = np.full((60, 60), 10.0)
         F_amp = 5.0e3
-        det, beta, f_hat, f_err, err_str = _injection_worker(
+        det, beta, f_hat, f_err, err_str, gates = _injection_worker(
             (
                 30.0,
                 30.0,
@@ -323,6 +323,42 @@ class TestInjectedLimitEndToEnd:
         det = self._run(_lim_cfg(), image=img, mask=mask)
         assert np.isfinite(det["inject_lmag"])
 
+    def test_target_stream_reports_dual_depth(self):
+        # A non-detection is told it may inject at the target pixel: the
+        # target stream must run, produce a crossing, and be adopted as
+        # the reported limit (inject_prefer_target_depth default).  On a
+        # uniform-noise image field and target depths must agree loosely.
+        yaml = _lim_cfg(limiting_magnitude={"inject_target_n_reps": 12})
+        det = self._run(yaml, target_is_nondetection=True)
+        assert det["target_stream_on"]
+        assert np.isfinite(det["inject_lmag_target"])
+        assert np.isfinite(det["inject_lmag_field"])
+        assert det["inject_lmag"] == pytest.approx(det["inject_lmag_target"])
+        assert abs(det["inject_lmag_target"] - det["inject_lmag_field"]) < 0.6
+
+    def test_target_stream_off_for_detection(self):
+        # A detected target cannot host a clean injection at its own
+        # pixel: the stream must stay off and report only the field depth.
+        det = self._run(_lim_cfg(), target_is_nondetection=False)
+        assert not det["target_stream_on"]
+        assert not np.isfinite(det["inject_lmag_target"])
+        assert np.isfinite(det["inject_lmag"])
+
+    def test_prefer_field_depth_keeps_annulus_semantics(self):
+        # inject_prefer_target_depth=false: the target stream still runs
+        # and reports its diagnostic crossing, but inject_lmag keeps the
+        # annulus-median value.
+        yaml = _lim_cfg(
+            limiting_magnitude={
+                "inject_prefer_target_depth": False,
+                "inject_target_n_reps": 12,
+            }
+        )
+        det = self._run(yaml, target_is_nondetection=True)
+        assert det["target_stream_on"]
+        assert np.isfinite(det["inject_lmag_target"])
+        assert det["inject_lmag"] == pytest.approx(det["inject_lmag_field"])
+
 
 class TestOversampledRenderNormalization:
     """photutils ePSF data sums to prod(oversampling); the dense-grid render
@@ -394,11 +430,11 @@ class TestExpectedFluxGate:
     def test_gate_uses_expected_flux_not_amp(self):
         # recovered ~= 1e3; expected 10 -> 100x over-ratio -> rejected even
         # though it matches the injected amplitude itself.
-        det, _, f_hat, _, err_str = _injection_worker(self._worker_args(10.0))
+        det, _, f_hat, _, err_str, _ = _injection_worker(self._worker_args(10.0))
         assert err_str is None
         assert np.isfinite(f_hat) and f_hat > 0
         assert not det
-        det2, _, _, _, _ = _injection_worker(self._worker_args(1.0e3))
+        det2, _, _, _, _, _ = _injection_worker(self._worker_args(1.0e3))
         assert det2
 
 
@@ -422,7 +458,7 @@ class TestSystematicErrBudget:
     def test_kernel_err_frac_demotes_trial(self):
         # Bright source with S/N >> 3 on photon noise alone; a 50% kernel
         # model term pushes the effective S/N to ~2, below the gate.
-        det, _, f_hat, f_err, err_str = _injection_worker(
+        det, _, f_hat, f_err, err_str, _ = _injection_worker(
             self._worker_args(psf_kernel_model_err_frac=0.5)
         )
         assert err_str is None
@@ -431,7 +467,7 @@ class TestSystematicErrBudget:
         assert f_err == pytest.approx(abs(f_hat) * 0.5, rel=0.1)
 
     def test_flux_scale_frac_demotes_trial(self):
-        det, _, f_hat, _, err_str = _injection_worker(
+        det, _, f_hat, _, err_str, _ = _injection_worker(
             self._worker_args(flux_scale_discrep_frac=0.5)
         )
         assert err_str is None
@@ -439,7 +475,7 @@ class TestSystematicErrBudget:
         assert not det
 
     def test_lpi_floor_demotes_trial(self):
-        det, _, f_hat, f_err, err_str = _injection_worker(
+        det, _, f_hat, f_err, err_str, _ = _injection_worker(
             self._worker_args(_lpi_extra_flux_err_for_limits=3.0e4)
         )
         assert err_str is None
@@ -448,7 +484,7 @@ class TestSystematicErrBudget:
         assert f_err >= 3.0e4 - 1.0
 
     def test_zero_budget_detects(self):
-        det, _, _, _, err_str = _injection_worker(self._worker_args())
+        det, _, _, _, err_str, _ = _injection_worker(self._worker_args())
         assert err_str is None
         assert det
 
@@ -485,8 +521,8 @@ class TestSourcePoissonInjection:
         )
 
     def test_same_seed_reproducible(self):
-        _, _, f1, _, _ = self._run(123)
-        _, _, f2, _, _ = self._run(123)
+        _, _, f1, _, _, _ = self._run(123)
+        _, _, f2, _, _, _ = self._run(123)
         assert f1 == f2
 
     def test_seeds_scatter_around_amplitude(self):
