@@ -376,7 +376,7 @@ def timings_summary_lines(total_s: float):
     lines = [
         "",
         "  STAGE TIMINGS:",
-        table(("stage", "seconds", "%"), rows, max_width=LOG_WIDTH - 4),
+        table(("Stage", "Seconds", "%"), rows, max_width=LOG_WIDTH - 4),
     ]
     return lines
 
