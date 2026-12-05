@@ -269,13 +269,20 @@ class Zeropoint:
             catmag = np.asarray(catalog[use_filter].values, float)
 
             ok = np.isfinite(flux) & (flux > 0) & np.isfinite(catmag)
+            _ok_idx = np.flatnonzero(ok)
             n_d = int(ok.sum())
             mad_raw = np.nan
+            _fb_x = _fb_y = None
+            _se_sp = _n_eff = np.nan
+            _md_res = None
+            delta = np.asarray([], float)
             if n_d == 0:
                 median_zp = mad_zp = np.nan
             else:
-                delta = catmag[ok] - (-2.5 * np.log10(flux[ok]))
-                delta = delta[np.isfinite(delta)]
+                delta = catmag[_ok_idx] - (-2.5 * np.log10(flux[_ok_idx]))
+                _fin = np.isfinite(delta)
+                delta = delta[_fin]
+                _ok_idx = _ok_idx[_fin]
                 n_d = len(delta)
                 median_zp = np.nanmedian(delta) if n_d else np.nan
                 mad_raw = (
@@ -291,33 +298,73 @@ class Zeropoint:
                     mad_zp = max(
                         mad_zp, max(0.001, 0.02 * max(0, 5 - n_d) / 5.0)
                     )
+                # Spatial checks where the catalog carries positions -
+                # the same diagnostics the model-fit paths run, so the
+                # fallback is not a weaker verdict on a harder field.
+                _fb_pos = self._photometry_positions(catalog, flux_type)
+                if _fb_pos is not None and n_d:
+                    _x = np.asarray(_fb_pos[0], float)[_ok_idx]
+                    _y = np.asarray(_fb_pos[1], float)[_ok_idx]
+                    if np.isfinite(_x).any() and np.isfinite(_y).any():
+                        _fb_x, _fb_y = _x, _y
+                if _fb_x is not None and np.isfinite(median_zp):
+                    _se_sp, _n_eff = self._block_bootstrap_se(
+                        delta - median_zp, _fb_x, _fb_y
+                    )
+                    # Correlated residuals floor the statistical error
+                    # (same 1.5x-iid rule as fit_zeropoint).
+                    if np.isfinite(_se_sp) and np.isfinite(mad_raw):
+                        _se_iid = 1.4826 * mad_raw / np.sqrt(n_d)
+                        if _se_sp > 1.5 * _se_iid and (
+                            not np.isfinite(mad_zp) or mad_zp < _se_sp
+                        ):
+                            mad_zp = float(_se_sp)
 
             # Same field-level systematic term as fit_zeropoint.
             mad_stat = mad_zp
-            _sys_zp = float(
-                (self.input_yaml.get("zeropoint", {}) or {}).get(
-                    "systematic_err", 0.0
-                )
-                or 0.0
-            )
+            _fb_cfg = self.input_yaml.get("zeropoint", {}) or {}
+            _sys_zp = float(_fb_cfg.get("systematic_err", 0.0) or 0.0)
             if _sys_zp > 0 and np.isfinite(mad_zp):
                 mad_zp = float(np.hypot(mad_zp, _sys_zp))
 
-            _fb_flags = []
-            if not np.isfinite(median_zp):
-                _fb_flags.append("non-finite zeropoint")
-            # A zeropoint anchored on one or two stars is not a
-            # calibration: report it, but never as trustworthy.
-            _fb_min = int(
-                (self.input_yaml.get("zeropoint", {}) or {}).get(
-                    "min_source_no", 3
+            # Magnitude-trend check on the same deltas when enabled.
+            _md_cfg = _fb_cfg.get("magnitude_dependent_zp", {}) or {}
+            if (
+                bool(_md_cfg.get("enabled", True))
+                and np.isfinite(median_zp)
+                and n_d >= int(_md_cfg.get("min_per_bin", 3)) * 2
+            ):
+                _md_res = self._magnitude_dependent_zp_check(
+                    -2.5 * np.log10(flux[_ok_idx]),
+                    delta,
+                    np.ones(n_d, dtype=bool),
+                    delta_mag_err=None,
+                    n_bins=int(_md_cfg.get("n_bins", 5)),
+                    min_per_bin=int(_md_cfg.get("min_per_bin", 3)),
+                    max_zp_trend_mag=float(
+                        _md_cfg.get("max_zp_trend_mag", 0.05)
+                    ),
                 )
+
+            # Shared post-hoc assessment: identical gates to the model-
+            # fit paths, so a fallback ZP is held to the same standard.
+            _fb_flags, _fb_unassessed = self._assess_zp_reliability(
+                zp=median_zp,
+                zp_err=mad_zp,
+                n_inliers=n_d,
+                sigma_mad=(
+                    float(1.4826 * mad_raw)
+                    if np.isfinite(mad_raw)
+                    else np.nan
+                ),
+                n_pool=n_d,
+                resid=(delta - median_zp if n_d else None),
+                x=_fb_x,
+                y=_fb_y,
+                n_eff=_n_eff,
+                mag_trend=_md_res,
+                zp_cfg=_fb_cfg,
             )
-            if n_d < _fb_min:
-                _fb_flags.append(
-                    f"too few calibrators ({n_d} < {_fb_min}) for a "
-                    "trustworthy fallback zeropoint"
-                )
             zp_params[flux_type] = {
                 "zeropoint": median_zp,
                 "zeropoint_error": mad_zp,
@@ -327,8 +374,12 @@ class Zeropoint:
                     if np.isfinite(mad_raw)
                     else np.nan
                 ),
-                "bootstrap_se": np.nan,
-                "n_eff": np.nan,
+                "bootstrap_se": (
+                    float(_se_sp) if np.isfinite(_se_sp) else np.nan
+                ),
+                "n_eff": (
+                    float(_n_eff) if np.isfinite(_n_eff) else np.nan
+                ),
                 "n_sources": n_d,
                 "n_inliers": n_d,
                 "fit_method": "median_fallback",
@@ -337,6 +388,8 @@ class Zeropoint:
             }
             if _fb_flags:
                 zp_params[flux_type]["reliability_flags"] = _fb_flags
+            if _fb_unassessed:
+                zp_params[flux_type]["checks_unassessed"] = _fb_unassessed
         return zp_params
 
     @staticmethod
@@ -1542,6 +1595,182 @@ class Zeropoint:
         tilt_sigma = float(tilt / sig_tilt) if sig_tilt > 0 else np.inf
         return float(tilt), tilt_sigma
 
+    def _assess_zp_reliability(
+        self,
+        zp,
+        zp_err,
+        n_inliers,
+        sigma_mad,
+        n_pool,
+        resid=None,
+        x=None,
+        y=None,
+        n_eff=np.nan,
+        mag_trend=None,
+        mcmc_flags=(),
+        zp_cfg=None,
+    ):
+        """Shared post-hoc reliability assessment for every ZP estimator.
+
+        Applied identically by fit_zeropoint (model fitters),
+        estimate_zeropoint (sigma-clip) and _fallback_zeropoint (median) so
+        the ``reliable`` verdict cannot depend on which code path produced
+        the value.
+
+        A check that cannot run is *not* a pass: it is recorded in
+        ``unassessed`` (surfaced downstream as the ``zp_*_unassessed``
+        column) so the binary verdict only ever reflects checks that
+        actually executed.
+
+        Parameters
+        ----------
+        zp, zp_err : float
+            Zeropoint and its total reported error.
+        n_inliers : int
+            Calibrators anchoring the estimate.
+        sigma_mad : float
+            Robust inlier scatter (1.4826 * MAD), NaN when unavailable.
+        n_pool : int
+            Finite calibrators offered to the estimator (pre-clip).  0 or
+            None when the estimator keeps no separate inlier set.
+        resid, x, y : ndarray or None
+            Inlier residuals and detector positions (for the gradient
+            check).  None when positions/fit residuals are unavailable.
+        n_eff : float
+            Block-bootstrap effective calibrator count; NaN when not
+            estimated.
+        mag_trend : dict or None
+            Result of _magnitude_dependent_zp_check; None when the check
+            was not run.
+        mcmc_flags : iterable of str
+            Convergence warnings emitted by the MCMC fitter.
+        zp_cfg : dict
+            The ``zeropoint`` config block (thresholds).
+
+        Returns
+        -------
+        (flags, unassessed) : (list of str, list of str)
+            ``flags`` are detected defects - callers set
+            ``reliable = not flags``.  ``unassessed`` lists checks that
+            could not run, with a short reason in parentheses.
+        """
+        flags: list = []
+        unassessed: list = []
+        zp_cfg = zp_cfg or {}
+        n_inliers = int(n_inliers)
+        if not np.isfinite(zp):
+            flags.append("fit returned a non-finite zeropoint")
+            return flags, unassessed
+
+        _min_src = int(zp_cfg.get("min_source_no", 3) or 0)
+        if _min_src > 0 and n_inliers < _min_src:
+            flags.append(
+                f"too few calibrators ({n_inliers} < {_min_src}) "
+                "for a trustworthy zeropoint"
+            )
+
+        _max_mad = float(zp_cfg.get("max_inlier_mad", 0.3) or 0.0)
+        if _max_mad > 0:
+            if np.isfinite(sigma_mad):
+                if sigma_mad > _max_mad:
+                    flags.append(
+                        f"inlier scatter {sigma_mad:.3f} mag exceeds "
+                        f"max_inlier_mad {_max_mad:.3f}: no coherent "
+                        "1:1 calibration locus on this image"
+                    )
+            else:
+                unassessed.append("inlier scatter (MAD not finite)")
+
+        _min_frac = float(zp_cfg.get("min_inlier_fraction", 0.5) or 0.0)
+        if _min_frac > 0:
+            if n_pool and n_pool > 0:
+                if n_inliers < _min_frac * n_pool:
+                    flags.append(
+                        f"minority inlier locus: {n_inliers}/"
+                        f"{int(n_pool)} finite calibrators kept, below "
+                        f"min_inlier_fraction {_min_frac:.2f}; the "
+                        "fit did not find a dominant locus"
+                    )
+            else:
+                unassessed.append("inlier fraction (pool size unknown)")
+
+        _grad_min = float(
+            zp_cfg.get("spatial_gradient_min_mag", 0.1) or 0.0
+        )
+        if _grad_min > 0:
+            if (
+                resid is not None
+                and x is not None
+                and y is not None
+                and n_inliers >= 4
+            ):
+                _grad_mag, _grad_sig = self._spatial_gradient_check(
+                    resid, x, y
+                )
+                if np.isfinite(_grad_mag):
+                    _grad_signif = (
+                        not np.isfinite(_grad_sig) or _grad_sig > 3.0
+                    )
+                    if _grad_mag > _grad_min and _grad_signif:
+                        flags.append(
+                            f"spatial gradient: ZP residual tilt "
+                            f"{_grad_mag:.3f} mag across the "
+                            f"detector ({_grad_sig:.1f} sigma) "
+                            "exceeds spatial_gradient_min_mag "
+                            f"{_grad_min:.3f}"
+                        )
+                else:
+                    unassessed.append(
+                        "spatial gradient (tilt fit unusable)"
+                    )
+            else:
+                unassessed.append(
+                    "spatial gradient (<4 positioned inliers)"
+                )
+
+        _neff_frac = float(
+            zp_cfg.get("spatial_corr_min_neff_frac", 0.25) or 0.0
+        )
+        if _neff_frac > 0:
+            if np.isfinite(n_eff) and n_inliers > 0:
+                if n_eff < _neff_frac * n_inliers:
+                    flags.append(
+                        "calibrator residuals spatially correlated: "
+                        f"n_eff={n_eff:.0f} of {n_inliers} inliers is "
+                        "below spatial_corr_min_neff_frac "
+                        f"{_neff_frac:.2f}"
+                    )
+            else:
+                unassessed.append("spatial correlation (n_eff n/a)")
+
+        if mag_trend is None:
+            unassessed.append("magnitude trend (check not run)")
+        elif mag_trend.get("trend_significant"):
+            _mdz_slope = mag_trend.get("trend_slope", np.nan)
+            flags.append(
+                f"magnitude-dependent ZP: trend {_mdz_slope:+.4f} "
+                "mag/mag (slope=1 assumption fails; check "
+                "non-linearity, colour term, PSF model)"
+            )
+        elif mag_trend.get("flags"):
+            unassessed.append(
+                "magnitude trend ("
+                + "; ".join(str(f) for f in mag_trend["flags"])
+                + ")"
+            )
+
+        for _f in mcmc_flags or ():
+            flags.append(str(_f))
+
+        _max_err = float(zp_cfg.get("max_reliable_zp_err", 0.5) or 0.0)
+        if _max_err > 0 and np.isfinite(zp_err) and zp_err > _max_err:
+            flags.append(
+                f"formal ZP uncertainty {zp_err:.3f} mag exceeds "
+                f"max_reliable_zp_err {_max_err:.3f}"
+            )
+
+        return flags, unassessed
+
     @staticmethod
     def _spatial_zp_design(xn, yn, order):
         """Polynomial design matrix for the spatial ZP surface.
@@ -2254,6 +2483,7 @@ class Zeropoint:
         adaptive: bool = True,
         min_autocorr_N: int = 100,
         random_state: int | None = None,
+        diag: dict | None = None,
     ):
         """
         MCMC fit for y = x + ZP (slope=1 constraint) with proper X,Y errors.
@@ -2496,6 +2726,11 @@ class Zeropoint:
                 inlier_mask_fast = np.ones(len(delta), dtype=bool)
             full_mask_fast = np.zeros(n_input, dtype=bool)
             full_mask_fast[np.flatnonzero(finite)[inlier_mask_fast]] = True
+            if diag is not None:
+                diag["flags"] = []
+                diag["unassessed"] = [
+                    "MCMC convergence (weighted-mean fast path taken)"
+                ]
             return float(_weighted_mean), float(_weighted_err), full_mask_fast
 
         # Shared by both modes below.  BUG 145: data-adaptive walker
@@ -2503,6 +2738,9 @@ class Zeropoint:
         # with 0.1+ mag scatter and causes slow burn-in.
         zp_init_spread = max(0.01, 0.1 * mad_delta)
         rng = np.random.default_rng(random_state)
+        # Convergence problems collected here surface in zp_*_flags via
+        # the caller's diag dict, not only in the log.
+        _mcmc_flags: list = []
 
         if robust:
             # ================================================================
@@ -2706,6 +2944,10 @@ class Zeropoint:
                     f"[ZP MCMC] Reached max_steps ({max_steps}) without full convergence; "
                     f"results may be unreliable"
                 )
+                _mcmc_flags.append(
+                    f"ZP MCMC did not converge within max_steps "
+                    f"({max_steps}); posterior may be unreliable"
+                )
 
             # Thin by autocorrelation time when available (following PSF fitter)
             if tau_arr is not None and np.any(np.isfinite(tau_arr)):
@@ -2729,6 +2971,10 @@ class Zeropoint:
                 logger.warning(
                     f"ZP MCMC low ESS: n_eff ~ {n_eff:.0f} "
                     f"(chain {_n_raw}, tau ~ {tau_max:.1f})"
+                )
+                _mcmc_flags.append(
+                    f"ZP MCMC low effective sample size: n_eff ~ "
+                    f"{n_eff:.0f} (<200)"
                 )
 
             # Percentile-based error (16/50/84) to capture asymmetry
@@ -2883,6 +3129,10 @@ class Zeropoint:
                     f"MCMC did not converge within {total_steps} steps; "
                     f"results may be unreliable."
                 )
+                _mcmc_flags.append(
+                    f"ZP MCMC did not converge within {total_steps} "
+                    "steps; posterior may be unreliable"
+                )
 
             # Thin by autocorrelation time when available
             try:
@@ -2912,6 +3162,10 @@ class Zeropoint:
                 logger.warning(
                     f"ZP MCMC (standard) low ESS: n_eff ~ {n_eff:.0f} "
                     f"(chain {_n_raw}, tau ~ {tau_max:.1f})"
+                )
+                _mcmc_flags.append(
+                    f"ZP MCMC (standard) low effective sample size: "
+                    f"n_eff ~ {n_eff:.0f} (<200)"
                 )
             del samples, sampler
 
@@ -2946,6 +3200,9 @@ class Zeropoint:
         # Previously used len(x) which is the filtered length, not the original.
         full_mask = np.zeros(n_input, dtype=bool)
         full_mask[np.flatnonzero(finite)[final_mask]] = True
+
+        if diag is not None:
+            diag["flags"] = _mcmc_flags
 
         return zp, zp_err, full_mask
 
@@ -3361,6 +3618,9 @@ class Zeropoint:
                 yerr = np.sqrt(catmag_err_v**2 + color_corr_err**2)
                 n_sources = len(inst_mag)
                 fit_method_this = fit_method
+                # Filled by _mcmc_fit (diag= out-param); consumed by the
+                # shared reliability assessment below.
+                _mcmc_diag: dict = {}
 
                 # Auto-fallback to ODR for small source counts (MCMC unreliable with N < 15)
                 if fit_method_this.lower() == "mcmc" and n_sources < 15:
@@ -3383,6 +3643,7 @@ class Zeropoint:
                         max_steps=int(zp_mcmc_cfg.get("mcmc_max_steps", 10000)),
                         tau_factor=float(zp_mcmc_cfg.get("mcmc_tau_factor", 10.0)),
                         random_state=random_state,
+                        diag=_mcmc_diag,
                     )
                     # Build dummy cov matrix for compatibility
                     cov = (
@@ -3978,6 +4239,7 @@ class Zeropoint:
                 _md_max_trend = float(
                     _md_cfg.get("max_zp_trend_mag", 0.05)
                 )
+                _md_result = None
                 if (
                     _md_enabled
                     and np.isfinite(ZP)
@@ -4009,128 +4271,49 @@ class Zeropoint:
 
                 # ---- Per-image reliability gates -----------------------
                 # A finite ZP is not automatically a trustworthy ZP.
-                # These gates implement the reliability policy
-                # documented in default_input.yml (min_inlier_fraction,
-                # max_inlier_mad, spatial_gradient_min_mag,
-                # spatial_corr_min_neff_frac, magnitude_dependent_zp)
-                # and surface via the "reliable" column of the
-                # Zeropoint table and the ZP_<m>_OK header card.  They
-                # are pure reporting: the fitted ZP itself is not
-                # modified.
-                _rel_flags: list[str] = []
-                if not np.isfinite(ZP):
-                    _rel_flags.append(
-                        "fit returned a non-finite zeropoint"
-                    )
-                else:
-                    # A zeropoint anchored on fewer than min_source_no
-                    # calibrators is an estimate, not a calibration:
-                    # report it but never as trustworthy (same flag as
-                    # _fallback_zeropoint).
-                    _min_src = int(zp_cfg.get("min_source_no", 3))
-                    if _min_src > 0 and _n_inl < _min_src:
-                        _rel_flags.append(
-                            f"too few calibrators ({_n_inl} < {_min_src}) "
-                            "for a trustworthy zeropoint"
-                        )
-                    # No tight 1:1 locus: an inlier sigmaMAD above
-                    # max_inlier_mad means the deltas do not scatter
-                    # about a single calibration level.
-                    _sig_mad = (
+                # Shared post-hoc assessment (see _assess_zp_reliability):
+                # detected defects go in reliability_flags (reliable=False
+                # via the ZP_<m>_OK header card and zp_*_flags column);
+                # checks that could not run go in checks_unassessed - a
+                # skipped diagnostic is not a pass.  Pure reporting: the
+                # fitted ZP itself is not modified.
+                _grad_idx = (
+                    np.flatnonzero(vmask)[inlier_short]
+                    if _calibrator_xy is not None
+                    else None
+                )
+                _rel_flags, _unassessed = self._assess_zp_reliability(
+                    zp=ZP,
+                    zp_err=zp_std,
+                    n_inliers=_n_inl,
+                    sigma_mad=(
                         float(1.4826 * _mad_in)
                         if np.isfinite(_mad_in)
                         else np.nan
-                    )
-                    _max_mad = float(zp_cfg.get("max_inlier_mad", 0.3))
-                    if (
-                        np.isfinite(_sig_mad)
-                        and _max_mad > 0
-                        and _sig_mad > _max_mad
-                    ):
-                        _rel_flags.append(
-                            f"inlier scatter {_sig_mad:.3f} mag exceeds "
-                            f"max_inlier_mad {_max_mad:.3f}: no coherent "
-                            "1:1 calibration locus on this image"
-                        )
-                    # Minority locus: the fitter converged on a small
-                    # subset of the finite calibrators (e.g. locked on
-                    # a contaminating cluster).
-                    _min_frac = float(
-                        zp_cfg.get("min_inlier_fraction", 0.5)
-                    )
-                    if (
-                        _min_frac > 0
-                        and n_sources > 0
-                        and _n_inl < _min_frac * n_sources
-                    ):
-                        _rel_flags.append(
-                            f"minority inlier locus: {_n_inl}/{n_sources} "
-                            "finite calibrators kept, below "
-                            f"min_inlier_fraction {_min_frac:.2f}; the "
-                            "fit did not find a dominant locus"
-                        )
-                    # Spatial gradient: a >3-sigma ZP residual tilt
-                    # across the detector is the signature of
-                    # mis-stacking / mis-registration.
-                    _grad_mag, _grad_sig = np.nan, np.nan
-                    if _calibrator_xy is not None and _n_inl >= 4:
-                        _grad_idx = np.flatnonzero(vmask)[inlier_short]
-                        _grad_mag, _grad_sig = self._spatial_gradient_check(
-                            np.asarray(delta_mag)[inlier_short] - ZP,
-                            _calibrator_xy[0][_grad_idx],
-                            _calibrator_xy[1][_grad_idx],
-                        )
-                        _grad_min = float(
-                            zp_cfg.get("spatial_gradient_min_mag", 0.1)
-                        )
-                        if np.isfinite(_grad_mag) and _grad_min > 0:
-                            _grad_signif = (
-                                not np.isfinite(_grad_sig) or _grad_sig > 3.0
-                            )
-                            if _grad_mag > _grad_min and _grad_signif:
-                                _rel_flags.append(
-                                    f"spatial gradient: ZP residual tilt "
-                                    f"{_grad_mag:.3f} mag across the "
-                                    f"detector ({_grad_sig:.1f} sigma) "
-                                    "exceeds spatial_gradient_min_mag "
-                                    f"{_grad_min:.3f}"
-                                )
-                    # Spatially correlated calibrator residuals: the
-                    # block-bootstrap effective calibrator count far
-                    # below N means neighbouring stars share a
-                    # field-dependent deviation.
-                    _neff_frac = float(
-                        zp_cfg.get("spatial_corr_min_neff_frac", 0.25)
-                    )
-                    if (
-                        np.isfinite(_n_eff)
-                        and _neff_frac > 0
-                        and _n_inl > 0
-                        and _n_eff < _neff_frac * _n_inl
-                    ):
-                        _rel_flags.append(
-                            "calibrator residuals spatially correlated: "
-                            f"n_eff={_n_eff:.0f} of {_n_inl} inliers is "
-                            "below spatial_corr_min_neff_frac "
-                            f"{_neff_frac:.2f}"
-                        )
-                    # Magnitude-dependent ZP: the slope=1 assumption
-                    # fails at some magnitudes (non-linearity, an
-                    # unapplied colour term, PSF brightness
-                    # dependence).
-                    if fit_params[flux_type].get(
-                        "mag_dependent_zp_significant", False
-                    ):
-                        _mdz_slope = fit_params[flux_type].get(
-                            "mag_dependent_zp", np.nan
-                        )
-                        _rel_flags.append(
-                            "magnitude-dependent ZP: trend "
-                            f"{_mdz_slope:+.4f} mag/mag (slope=1 "
-                            "assumption fails; check non-linearity, "
-                            "colour term, PSF model)"
-                        )
-
+                    ),
+                    n_pool=int(n_sources),
+                    resid=(
+                        np.asarray(delta_mag)[inlier_short] - ZP
+                        if np.isfinite(ZP)
+                        else None
+                    ),
+                    x=(
+                        _calibrator_xy[0][_grad_idx]
+                        if _grad_idx is not None
+                        else None
+                    ),
+                    y=(
+                        _calibrator_xy[1][_grad_idx]
+                        if _grad_idx is not None
+                        else None
+                    ),
+                    n_eff=_n_eff,
+                    mag_trend=_md_result,
+                    mcmc_flags=_mcmc_diag.get("flags") or (),
+                    zp_cfg=zp_cfg,
+                )
+                for _mu in _mcmc_diag.get("unassessed") or ():
+                    _unassessed.append(_mu)
                 fit_params[flux_type]["reliable"] = not _rel_flags
                 if _rel_flags:
                     fit_params[flux_type]["reliability_flags"] = _rel_flags
@@ -4139,6 +4322,36 @@ class Zeropoint:
                         flux_type,
                         "; ".join(_rel_flags),
                     )
+                if _unassessed:
+                    fit_params[flux_type]["checks_unassessed"] = _unassessed
+                    logger.info(
+                        "[%s] ZP checks not assessed: %s",
+                        flux_type,
+                        "; ".join(_unassessed),
+                    )
+
+                # Inlier footprint: the detector region the fit actually
+                # constrains.  main.py compares the target position to
+                # this box - a target outside it gets a field-mean ZP
+                # extrapolated past its calibrators.
+                if (
+                    np.isfinite(ZP)
+                    and _calibrator_xy is not None
+                    and _n_inl >= 2
+                ):
+                    _fp_idx = np.flatnonzero(vmask)[inlier_short]
+                    _fpx = np.asarray(_calibrator_xy[0][_fp_idx], float)
+                    _fpy = np.asarray(_calibrator_xy[1][_fp_idx], float)
+                    _fp_ok = np.isfinite(_fpx) & np.isfinite(_fpy)
+                    if np.any(_fp_ok):
+                        fit_params[flux_type][
+                            "zp_calibrator_footprint"
+                        ] = [
+                            float(np.nanmin(_fpx[_fp_ok])),
+                            float(np.nanmax(_fpx[_fp_ok])),
+                            float(np.nanmin(_fpy[_fp_ok])),
+                            float(np.nanmax(_fpy[_fp_ok])),
+                        ]
 
                 global_xmins.append(xs[0])
                 global_xmaxs.append(xs[-1])
@@ -4956,50 +5169,70 @@ class Zeropoint:
                         mad_zp,
                     )
 
-                    # Per-image reliability gates (same policy as
-                    # fit_zeropoint): a finite ZP from a locus with no
+                    # Per-image reliability gates: the same shared
+                    # post-hoc assessment as fit_zeropoint, so the
+                    # sigma-clip estimate is held to the identical
+                    # standard (a finite ZP from a locus with no
                     # coherent 1:1 relation must not read as
-                    # trustworthy.
-                    _rel_flags: list[str] = []
-                    if not np.isfinite(zp_final):
-                        _rel_flags.append("zeropoint is not finite")
-                    _min_src = int(zp_cfg.get("min_source_no", 3))
-                    if _min_src > 0 and n_inl < _min_src:
-                        _rel_flags.append(
-                            f"too few calibrators ({n_inl} < {_min_src}) "
-                            "for a trustworthy zeropoint"
-                        )
-                    _sig_mad = (
-                        float(1.4826 * mad_zp)
-                        if np.isfinite(mad_zp)
-                        else np.nan
-                    )
-                    _max_mad = float(zp_cfg.get("max_inlier_mad", 0.3))
-                    if (
-                        np.isfinite(_sig_mad)
-                        and _max_mad > 0
-                        and _sig_mad > _max_mad
-                    ):
-                        _rel_flags.append(
-                            f"inlier scatter {_sig_mad:.3f} mag exceeds "
-                            f"max_inlier_mad {_max_mad:.3f}: no coherent "
-                            "1:1 calibration locus on this image"
-                        )
-                    _min_frac = float(
-                        zp_cfg.get("min_inlier_fraction", 0.5)
-                    )
+                    # trustworthy).
                     _n_finite_pre = len(delta_mag_full)
+                    _md_cfg = zp_cfg.get("magnitude_dependent_zp", {}) or {}
+                    _md_res = None
                     if (
-                        _min_frac > 0
-                        and _n_finite_pre > 0
-                        and n_inl < _min_frac * _n_finite_pre
+                        bool(_md_cfg.get("enabled", True))
+                        and np.isfinite(zp_final)
+                        and n_inl >= int(_md_cfg.get("min_per_bin", 3)) * 2
                     ):
-                        _rel_flags.append(
-                            f"minority inlier locus: {n_inl}/"
-                            f"{_n_finite_pre} finite calibrators survived "
-                            "clipping, below min_inlier_fraction "
-                            f"{_min_frac:.2f}"
+                        _inst_inl = -2.5 * np.log10(
+                            np.asarray(
+                                clean_catalog[f"flux_{flux_type}"].values,
+                                float,
+                            )[vmask_sigma_idx]
                         )
+                        _md_res = self._magnitude_dependent_zp_check(
+                            _inst_inl,
+                            inlier_deltas,
+                            np.ones(n_inl, dtype=bool),
+                            delta_mag_err=inlier_delta_err,
+                            n_bins=int(_md_cfg.get("n_bins", 5)),
+                            min_per_bin=int(_md_cfg.get("min_per_bin", 3)),
+                            max_zp_trend_mag=float(
+                                _md_cfg.get("max_zp_trend_mag", 0.05)
+                            ),
+                        )
+                    _rel_flags, _unassessed = self._assess_zp_reliability(
+                        zp=zp_final,
+                        zp_err=zp_err,
+                        n_inliers=n_inl,
+                        sigma_mad=(
+                            float(1.4826 * mad_zp)
+                            if np.isfinite(mad_zp)
+                            else np.nan
+                        ),
+                        n_pool=_n_finite_pre,
+                        resid=(
+                            inlier_deltas - zp_final
+                            if np.isfinite(zp_final)
+                            else None
+                        ),
+                        x=(
+                            np.asarray(_calibrator_xy[0], float)[
+                                vmask_sigma_idx
+                            ]
+                            if _calibrator_xy is not None
+                            else None
+                        ),
+                        y=(
+                            np.asarray(_calibrator_xy[1], float)[
+                                vmask_sigma_idx
+                            ]
+                            if _calibrator_xy is not None
+                            else None
+                        ),
+                        n_eff=_n_eff,
+                        mag_trend=_md_res,
+                        zp_cfg=zp_cfg,
+                    )
 
                     zp_params[flux_type].update(
                         {
@@ -5022,6 +5255,19 @@ class Zeropoint:
                             ),
                         }
                     )
+                    if _md_res is not None:
+                        zp_params[flux_type]["mag_dependent_zp"] = _md_res[
+                            "trend_slope"
+                        ]
+                        zp_params[flux_type][
+                            "mag_dependent_zp_err"
+                        ] = _md_res["trend_slope_err"]
+                        zp_params[flux_type][
+                            "mag_dependent_zp_significant"
+                        ] = _md_res["trend_significant"]
+                        zp_params[flux_type]["mag_dependent_zp_bins"] = (
+                            _md_res["zps_per_bin"]
+                        )
                     if _rel_flags:
                         zp_params[flux_type]["reliability_flags"] = (
                             _rel_flags
@@ -5030,6 +5276,15 @@ class Zeropoint:
                             "[%s] ZP flagged unreliable: %s",
                             flux_type,
                             "; ".join(_rel_flags),
+                        )
+                    if _unassessed:
+                        zp_params[flux_type]["checks_unassessed"] = (
+                            _unassessed
+                        )
+                        logger.info(
+                            "[%s] ZP checks not assessed: %s",
+                            flux_type,
+                            "; ".join(_unassessed),
                         )
                     if has_color_term and fixed_color_coeffs is not None:
                         # Extract slope for backwards compatibility (piecewise
