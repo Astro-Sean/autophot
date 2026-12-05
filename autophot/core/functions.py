@@ -543,7 +543,10 @@ class PlainFormatter(logging.Formatter):
         # line instead of dangling on a blank one.
         raw = scrub_secrets(record.getMessage())
         kind = _message_kind(raw)
-        leading_blank = str(raw).startswith("\n")
+        # A leading run of blank lines (even "  \n" whitespace-first) is
+        # spacing, not content: detach it so the level prefix never
+        # dangles on an empty first line.
+        leading_blank = bool(re.match(r"[ \t]*\n", str(raw)))
         # Columns the level prefix ("INFO - ", timestamps) will occupy on
         # line 1: reserve them from the wrap budget and reuse them to hang
         # continuation lines under the message body.
@@ -553,7 +556,9 @@ class PlainFormatter(logging.Formatter):
         old_msg, old_args = record.msg, record.args
         record.msg, record.args = (
             normalize_log_message(
-                str(raw).lstrip("\n") if leading_blank else str(raw),
+                re.sub(r"^(?:[ \t]*\n)+", "", str(raw))
+                if leading_blank
+                else str(raw),
                 width=max(40, self._max_width - prefix_len),
             ),
             (),
@@ -1100,12 +1105,14 @@ def cap_console_lines(
 
 def silence_noisy_loggers(level: int = logging.WARNING) -> None:
     """
-    Clamp third-party loggers whose DEBUG output floods the log file.
+    Clamp third-party loggers whose DEBUG/INFO output floods the log file.
 
     With the root logger at DEBUG (so the per-image log file keeps the
     complete diagnostic record), library internals propagate to the
     handlers.  matplotlib alone emits ~50k findfont/locator lines per
-    image; none of it is diagnostically useful.
+    image; none of it is diagnostically useful.  reproject/dask add a
+    handful of dask-array progress lines per alignment that duplicate
+    what the pipeline already reports around the call.
     """
     for name in (
         "matplotlib",
@@ -1114,6 +1121,10 @@ def silence_noisy_loggers(level: int = logging.WARNING) -> None:
         "requests",
         "filelock",
         "charset_normalizer",
+        "reproject",
+        "dask",
+        "zarr",
+        "arviz",
     ):
         logging.getLogger(name).setLevel(level)
 
@@ -4368,70 +4379,6 @@ def classify_sampling_regime(
         return SAMPLING_REGIME_WELL_SAMPLED
     else:
         return SAMPLING_REGIME_OVERSAMPLED
-
-
-def adaptive_aperture_radius(
-    fwhm_px: float,
-    input_yaml: dict = None,
-) -> float:
-    """Compute FWHM-regime-aware aperture radius in pixels.
-
-    Undersampled data needs larger fixed apertures (flux concentrated
-    in 1-2 pixels, aperture corrections are large and unstable for
-    small radii).  Well-sampled data uses the standard ~1.5*FWHM.
-
-    Parameters
-    ----------
-    fwhm_px : float
-        FWHM in pixels.
-    input_yaml : dict, optional
-        Configuration dict (for threshold lookup).
-
-    Returns
-    -------
-    float
-        Aperture radius in pixels.
-    """
-    if not np.isfinite(fwhm_px) or fwhm_px <= 0:
-        fwhm_px = 3.0  # safe default
-
-    regime = classify_sampling_regime(fwhm_px, input_yaml)
-    if regime == SAMPLING_REGIME_UNDERSAMPLED:
-        # Minimum 4 px; 2.5*FWHM captures most flux for undersampled PSFs
-        return max(4.0, 2.5 * fwhm_px)
-    elif regime == SAMPLING_REGIME_CRITICAL:
-        return 2.0 * fwhm_px
-    elif regime == SAMPLING_REGIME_OVERSAMPLED:
-        # Larger apertures proportional to FWHM
-        return 1.8 * fwhm_px
-    else:
-        # Well-sampled: standard
-        return 1.5 * fwhm_px
-
-
-def adaptive_annulus_radii(
-    fwhm_px: float,
-    input_yaml: dict = None,
-) -> tuple:
-    """Compute FWHM-regime-aware sky annulus (inner, outer) radii in pixels.
-
-    Returns
-    -------
-    tuple(float, float)
-        (inner_radius, outer_radius) in pixels.
-    """
-    if not np.isfinite(fwhm_px) or fwhm_px <= 0:
-        fwhm_px = 3.0
-
-    regime = classify_sampling_regime(fwhm_px, input_yaml)
-    if regime == SAMPLING_REGIME_UNDERSAMPLED:
-        return 6.0, 9.0  # fixed, wide annulus
-    elif regime == SAMPLING_REGIME_CRITICAL:
-        return 3.0 * fwhm_px, 4.0 * fwhm_px
-    elif regime == SAMPLING_REGIME_OVERSAMPLED:
-        return 2.5 * fwhm_px, 4.0 * fwhm_px
-    else:
-        return 2.5 * fwhm_px, 4.0 * fwhm_px
 
 
 def moffat_2d(image, x0, y0, sky, A, image_params):
