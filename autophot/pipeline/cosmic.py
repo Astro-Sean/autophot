@@ -407,6 +407,8 @@ class RemoveCosmicRays:
         defect_margin_px: float = 2.0,
         protect_positions: Optional[Sequence[Tuple[float, float]]] = None,
         protect_radius_px: float = 0.0,
+        protect_stars_positions: Optional[Sequence[Tuple[float, float]]] = None,
+        protect_stars_radius_px: float = 0.0,
         plot: bool = True,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
@@ -441,6 +443,16 @@ class RemoveCosmicRays:
             protect_radius_px: Radius (pixels) of the protective disk around
                 each ``protect_positions`` entry.  Non-positive falls back
                 to max(3, 2 * psf_fwhm).
+            protect_stars_positions: Detected field-star positions (x, y)
+                protected with a separate, typically smaller radius.  On
+                undersampled images a star's >5-sigma core is 1-3 px -
+                below the >=4 px bright-region floor in ``_create_mask`` -
+                so only the named targets were previously shielded while
+                calibrators and PSF stars could be flagged and median-
+                interpolated.
+            protect_stars_radius_px: Disk radius for
+                ``protect_stars_positions``.  Non-positive falls back to
+                max(2, 1.5 * psf_fwhm).
             plot: If True, plot a side-by-side comparison (default: True).
 
         Returns:
@@ -512,6 +524,21 @@ class RemoveCosmicRays:
         )
         if _protect is not None:
             mask = np.asarray(mask, dtype=bool) | _protect
+
+        # Detected field stars get a separate, tighter disk.  Trade-off is
+        # asymmetric: a genuine CR landing on a protected star survives
+        # (bounded, localized), while an unprotected star flagged as a CR
+        # loses its real core flux pipeline-wide - corrupting the ePSF
+        # pool, the calibrators, and the zeropoint silently.
+        _protect_stars = self._protect_positions_mask(
+            protect_stars_positions,
+            protect_stars_radius_px
+            if protect_stars_radius_px and protect_stars_radius_px > 0
+            else max(2.0, 1.5 * psf_fwhm),
+            psf_fwhm,
+        )
+        if _protect_stars is not None:
+            mask = np.asarray(mask, dtype=bool) | _protect_stars
 
         _n_protected = int(np.count_nonzero(mask))
         _frac_protected = _n_protected / mask.size
