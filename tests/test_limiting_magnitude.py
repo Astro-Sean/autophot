@@ -163,7 +163,11 @@ class TestWorkerFluxScale:
         model = _analytic_psf_for_injection(fwhm, oversampling=osamp)
         assert model is not None
         cutout = rng.normal(0.0, 10.0, size=(60, 60))
-        yaml = _lim_cfg()
+        # Poisson off: the round-trip check is about the flux scale, not
+        # the (now correctly propagated) source shot-noise scatter.
+        yaml = _lim_cfg(
+            limiting_magnitude={"inject_source_poisson_noise": False}
+        )
         rms = np.full((60, 60), 10.0)
         F_amp = 5.0e3
         det, beta, f_hat, f_err, err_str, gates = _injection_worker(
@@ -326,15 +330,20 @@ class TestInjectedLimitEndToEnd:
     def test_target_stream_reports_dual_depth(self):
         # A non-detection is told it may inject at the target pixel: the
         # target stream must run, produce a crossing, and be adopted as
-        # the reported limit (inject_prefer_target_depth default).  On a
-        # uniform-noise image field and target depths must agree loosely.
+        # the reported limit (inject_prefer_target_depth default).  The
+        # adopted value is the total-flux bound (conditional crossing +
+        # residual); on pure noise the residual is ~0 so bound ~=
+        # conditional crossing, and field and target depths agree loosely.
         yaml = _lim_cfg(limiting_magnitude={"inject_target_n_reps": 12})
         det = self._run(yaml, target_is_nondetection=True)
         assert det["target_stream_on"]
         assert np.isfinite(det["inject_lmag_target"])
         assert np.isfinite(det["inject_lmag_field"])
-        assert det["inject_lmag"] == pytest.approx(det["inject_lmag_target"])
-        assert abs(det["inject_lmag_target"] - det["inject_lmag_field"]) < 0.6
+        assert np.isfinite(det["inject_lmag_target_total"])
+        assert det["inject_lmag"] == pytest.approx(
+            det["inject_lmag_target_total"], abs=1e-6
+        )
+        assert abs(det["inject_lmag"] - det["inject_lmag_field"]) < 0.6
 
     def test_target_stream_off_for_detection(self):
         # A detected target cannot host a clean injection at its own
@@ -664,6 +673,10 @@ class TestRedoHonored:
         )
         assert counts, "injection worker was never called"
         for f_amp, n_calls in counts.items():
+            if f_amp == 0.0:
+                # Zero-flux controls measure the false-detection floor;
+                # they are single-shot per site, not jitter-repeated.
+                continue
             assert n_calls % 4 == 0, (
                 f"mag with F={f_amp} ran {n_calls} trials, "
                 "not a multiple of 4 repetitions"
@@ -961,3 +974,296 @@ class TestLogisticEmceeGuards:
         )
         assert np.isfinite(m50) and np.isfinite(m50_err)
         assert m50 == pytest.approx(m50_true, abs=0.4)
+
+
+class TestCleanRecoveryTemplate:
+    """Regression pin for the noisy-template defect: the WLS fit template
+    must be the CLEAN ePSF re-rendered at the injected position, never the
+    injected stamp.  inject_source_poisson_noise realizes the source's own
+    shot noise inside psf_img; a template cut from that stamp is
+    correlated with the data and absorbs the noise the trial measures,
+    inflating the recovered S/N (~5-25% near the gate) and making the
+    recovered-flux scatter insensitive to the injected Poisson term.
+    With the clean template the source-Poisson term must reach the
+    recovered-flux scatter."""
+
+    def _flux_scatter(self, poisson_on, n_seeds=40, F_amp=5.0e3):
+        model = _analytic_psf_for_injection(5.0, oversampling=2)
+        yaml = _lim_cfg(
+            limiting_magnitude={"inject_source_poisson_noise": poisson_on}
+        )
+        rms = np.full((60, 60), 10.0)
+        out = []
+        for s in range(n_seeds):
+            # Fresh sky realization per seed so the off-case also scatters.
+            rng_s = np.random.default_rng(2000 + s)
+            cutout = rng_s.normal(0.0, 10.0, size=(60, 60))
+            det, _, f_hat, _, err_str, _ = _injection_worker(
+                (
+                    30.0,
+                    30.0,
+                    F_amp,
+                    cutout,
+                    2,
+                    model,
+                    yaml,
+                    rms,
+                    3.0,
+                    3.0,
+                    "PSF",
+                    F_amp,
+                    s,
+                )
+            )
+            assert err_str is None
+            out.append(f_hat)
+        return np.asarray(out)
+
+    def test_source_poisson_reaches_flux_scatter(self):
+        f_on = self._flux_scatter(True)
+        f_off = self._flux_scatter(False)
+        assert np.isfinite(f_on).all() and np.isfinite(f_off).all()
+        # Clean template: poisson-on scatter = hypot(sky, source-shot) >
+        # sky-only scatter.  With the absorbed-noise bug the two were
+        # statistically indistinguishable (ratio ~1).
+        assert np.std(f_on) > 1.15 * np.std(f_off)
+        # The injected amplitude is still recovered on average.
+        assert np.mean(f_on) == pytest.approx(5.0e3, rel=0.15)
+
+
+class TestZeroFluxControls:
+    """F=0 control trials measure the gate's empirical false-detection
+    rate on this image -- the trial-level analogue of the production
+    empirical-FAP veto, which structurally cannot fire inside trials."""
+
+    def test_controls_reported_and_small_on_clean_noise(self):
+        yaml = _lim_cfg()
+        det = Limits(yaml).get_injected_limit(
+            full_image=_noise_image(),
+            position=(80.0, 80.0),
+            initialGuess=-3.5,
+            detection_limit=3.0,
+            plot=False,
+            background_rms=np.full((160, 160), 20.0),
+            n_jobs=1,
+            _return_details=True,
+        )
+        assert det["n_zero_flux_trials"] >= 6
+        # Pure Gaussian noise with a 3-sigma gate: essentially no false
+        # positives (P ~ 1e-3), so a large rate would mean the gate is
+        # broken, not that the image is contaminated.
+        assert np.isfinite(det["inject_fap"])
+        assert 0.0 <= det["inject_fap"] < 0.3
+
+    def test_controls_can_be_disabled(self):
+        yaml = _lim_cfg(
+            limiting_magnitude={"inject_zero_flux_controls": False}
+        )
+        det = Limits(yaml).get_injected_limit(
+            full_image=_noise_image(),
+            position=(80.0, 80.0),
+            initialGuess=-3.5,
+            detection_limit=3.0,
+            plot=False,
+            background_rms=np.full((160, 160), 20.0),
+            n_jobs=1,
+            _return_details=True,
+        )
+        assert det["n_zero_flux_trials"] == 0
+        assert np.isfinite(det["inject_lmag"])
+
+
+class TestAnalyticDepthCheck:
+    """The zero-Monte-Carlo noise depth must agree with the injection
+    result on a controlled frame; disagreement flags trial/production
+    mismatch, not real depth."""
+
+    def test_injection_matches_analytic_on_uniform_noise(self):
+        # Calibration off so the comparison is unscaled: injected m50 vs
+        # the analytic crossing of the same WLS gate on iid noise.
+        yaml = _lim_cfg(
+            limiting_magnitude={"recovery_calibrate_snr": False}
+        )
+        det = Limits(yaml).get_injected_limit(
+            full_image=_noise_image(),
+            position=(80.0, 80.0),
+            initialGuess=-3.5,
+            detection_limit=3.0,
+            plot=False,
+            background_rms=np.full((160, 160), 20.0),
+            n_jobs=1,
+            _return_details=True,
+        )
+        assert np.isfinite(det["inject_lmag"])
+        assert np.isfinite(det["inject_lmag_analytic"])
+        assert abs(det["inject_lmag"] - det["inject_lmag_analytic"]) < 0.35
+
+
+class TestTargetTotalFluxBound:
+    """A pre-existing residual at the target pixel makes the conditional
+    crossing measure `gate*sigma - F_resid`, which diverges as the
+    residual approaches the gate.  The adopted depth must be the
+    total-flux bound (crossing + residual), which stays near the noise
+    depth instead of running arbitrarily deep."""
+
+    def test_positive_residual_adopts_total_bound(self):
+        rng = np.random.default_rng(7)
+        sigma = 20.0
+        img = rng.normal(0.0, sigma, size=(160, 160))
+        model = _analytic_psf_for_injection(5.0)
+        # ~2-sigma PSF-shaped residual at the target pixel (total-flux
+        # units of the ePSF model): enough to inflate every conditional
+        # crossing, not enough to be a detection.
+        resid_amp = 200.0
+        img = img + _render_epsf_on_cutout(
+            model, 160, 160, 80.0, 80.0, resid_amp
+        )
+        yaml = _lim_cfg(limiting_magnitude={"inject_target_n_reps": 12})
+        det = Limits(yaml).get_injected_limit(
+            full_image=img,
+            position=(80.0, 80.0),
+            epsf_model=model,
+            initialGuess=-3.5,
+            detection_limit=3.0,
+            plot=False,
+            background_rms=np.full((160, 160), sigma),
+            n_jobs=1,
+            target_is_nondetection=True,
+            target_flux=resid_amp / 60.0,  # e-/s (gain=1, exptime=60)
+            target_snr=resid_amp / 95.0,   # ~2 sigma of the WLS statistic
+            _return_details=True,
+        )
+        assert det["target_stream_on"]
+        assert np.isfinite(det["inject_lmag_target_total"])
+        # The conditional crossing counts the residual toward detection,
+        # so it runs substantially deeper than the noise depth.
+        assert (
+            det["inject_lmag_target"] - det["inject_lmag_target_total"]
+            > 0.4
+        )
+        # The adopted limit is the total-flux bound, which reconstructs
+        # the gate*sigma noise depth at the pixel -- near the field depth
+        # on this uniform-noise frame.
+        assert det["inject_lmag"] == pytest.approx(
+            det["inject_lmag_target_total"], abs=1e-6
+        )
+        assert abs(det["inject_lmag"] - det["inject_lmag_field"]) < 0.6
+
+
+class TestPsfMismatchKnob:
+    """inject_psf_mismatch_fwhm_frac convolves the injected stamp with a
+    small Gaussian so the 'true' star differs from the ePSF the recovery
+    template assumes -- the completeness then measured is the
+    mismatched-PSF completeness, which is what real stars see."""
+
+    def _run_worker(self, frac, F_amp=5.0e4):
+        rng = np.random.default_rng(3)
+        model = _analytic_psf_for_injection(5.0, oversampling=2)
+        cutout = rng.normal(0.0, 10.0, size=(60, 60))
+        yaml = _lim_cfg(
+            limiting_magnitude={
+                "inject_source_poisson_noise": False,
+                "inject_psf_mismatch_fwhm_frac": frac,
+            }
+        )
+        rms = np.full((60, 60), 10.0)
+        return _injection_worker(
+            (
+                30.0,
+                30.0,
+                F_amp,
+                cutout,
+                2,
+                model,
+                yaml,
+                rms,
+                3.0,
+                3.0,
+                "PSF",
+                F_amp,
+                None,
+            )
+        )
+
+    def test_mismatch_preserves_flux_scale(self):
+        # The convolution renormalizes to conserve total flux; the
+        # recovered amplitude must stay near the injected value (the
+        # broadened star still carries the same total flux).
+        det, _, f_hat, _, err_str, _ = self._run_worker(0.1)
+        assert err_str is None
+        assert np.isfinite(f_hat)
+        assert f_hat == pytest.approx(5.0e4, rel=0.2)
+
+    def test_zero_frac_is_legacy(self):
+        det0, _, f0, _, _, _ = self._run_worker(0.0)
+        assert np.isfinite(f0)
+
+
+class TestAbsoluteDepthFalsification:
+    """The absolute-depth check the suite was missing: the reported m50
+    must match the 50% completeness crossing derived WITHOUT the
+    module's depth machinery.  On iid Gaussian noise with the source
+    Poisson term and gate calibration disabled, the fixed-centroid WLS
+    flux variance is the textbook two-parameter weighted-fit result
+        Var(F) = sigma^2 * N / (N*Sum(p^2) - (Sum p)^2)
+    over the worker's stamp window (half = ceil(scale*FWHM), +1px
+    trailing edge), so the true crossing is F* = t*sqrt(Var(F)).  This
+    test computes F* itself and compares mag(F*) with the reported
+    limit.  Tolerance is dominated by Monte-Carlo interpolation error
+    (~24 reps/mag) plus small residual terms the formula does not model
+    (jitter-shifted windows, occasional chi2-veto firings); 0.3 mag is
+    the honest bound, and it still kills order-unity bugs: a missing
+    background term, a broken gate scale, or a factor-of-two sigma_F
+    error all move m50 by more than that."""
+
+    def test_reported_m50_matches_independent_wls_crossing(self):
+        sigma = 20.0
+        fwhm = 5.0
+        model = _analytic_psf_for_injection(fwhm, oversampling=2)
+        yaml = _lim_cfg(
+            limiting_magnitude={
+                "inject_source_poisson_noise": False,
+                "recovery_calibrate_snr": False,
+                "uncal_apply": False,
+                "inject_target_n_reps": 24,
+            }
+        )
+        det = Limits(yaml).get_injected_limit(
+            full_image=_noise_image(),
+            position=(80.0, 80.0),
+            epsf_model=model,
+            initialGuess=-3.5,
+            detection_limit=3.0,
+            plot=False,
+            background_rms=np.full((160, 160), sigma),
+            n_jobs=1,
+            target_is_nondetection=True,
+            # Pin the residual to exactly zero so the adopted total-flux
+            # bound equals the conditional crossing the formula predicts.
+            target_flux=0.0,
+            target_flux_err=0.0,
+            _return_details=True,
+        )
+        assert np.isfinite(det["inject_lmag"])
+
+        # Independent crossing: textbook WLS variance on the worker's
+        # stamp window at the target pixel (interior, no clipping).
+        scale = float(
+            yaml["photometry"].get("psf_fit_shape_vfaint_scale_fwhm", 2.0)
+        )
+        half = int(np.ceil(scale * fwhm))
+        x1, x2 = 80 - half, 80 + half + 2
+        y1, y2 = 80 - half, 80 + half + 2
+        p = _render_epsf_on_cutout(
+            model, y2 - y1, x2 - x1, 80.0 - x1, 80.0 - y1, 1.0
+        )
+        n_pix = p.size
+        var_f = (
+            sigma * sigma * n_pix
+            / (n_pix * float(np.sum(p * p)) - float(np.sum(p)) ** 2)
+        )
+        f_star = 3.0 * float(np.sqrt(var_f))
+        # e-/s on the test config's scale (gain=1, exptime=60);
+        # mag() in the module is -2.5*log10 of the e-/s flux.
+        m50_true = -2.5 * np.log10(f_star / 60.0)
+        assert abs(det["inject_lmag"] - m50_true) < 0.3
