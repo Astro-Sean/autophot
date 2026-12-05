@@ -1024,3 +1024,32 @@ class TestBootstrapSE:
         zp = Zeropoint(y)
         _, params = zp.fit_zeropoint(_catalog())
         assert np.isnan(params["AP"]["bootstrap_se"])
+
+
+class TestCalibratorFootprint:
+    """zp_calibrator_footprint bounds the inlier calibrator box so the
+    scalar-ZP application in main.py can flag a target sitting outside
+    it (extrapolated field-mean ZP)."""
+
+    def _catalog_with_xy(self, n=30, seed=3):
+        df = _catalog(n=n, seed=seed)
+        rng = np.random.default_rng(seed + 100)
+        df["x_pix"] = rng.uniform(100.0, 900.0, n)
+        df["y_pix"] = rng.uniform(200.0, 800.0, n)
+        return df
+
+    def test_footprint_exported_over_inliers(self, tmp_path):
+        zp = Zeropoint(_yaml(tmp_path, fit_method="odr"))
+        _, params = zp.fit_zeropoint(self._catalog_with_xy())
+        for m in ("AP", "PSF"):
+            fp = params[m].get("zp_calibrator_footprint")
+            assert fp is not None, f"{m}: footprint missing"
+            x0, x1, y0, y1 = fp
+            assert x0 < x1 and y0 < y1
+            assert x0 >= 100.0 - 1e-6 and x1 <= 900.0 + 1e-6
+            assert y0 >= 200.0 - 1e-6 and y1 <= 800.0 + 1e-6
+
+    def test_no_footprint_without_positions(self, tmp_path):
+        zp = Zeropoint(_yaml(tmp_path, fit_method="odr"))
+        _, params = zp.fit_zeropoint(_catalog())
+        assert params["AP"].get("zp_calibrator_footprint") is None
