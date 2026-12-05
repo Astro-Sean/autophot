@@ -593,6 +593,203 @@ def _recovery_systematic_flux_err(input_yaml: dict, flux: float) -> float:
     return float(sys_err)
 
 
+def _analytic_depth_at_target(
+    cutout,
+    cx,
+    cy,
+    epsf_model,
+    background_rms,
+    input_yaml,
+    snr_limit,
+    recovery_method,
+    counts_ref,
+    exposure_time,
+    aperture_radius_pix=None,
+    err_scale: float = 1.0,
+):
+    """Analytic (noise-model) depth at the target position.
+
+    Solves ``F* = snr_limit * sigma(F*)`` with the same variance model the
+    injection recovery gate uses: ``background_rms`` + source Poisson
+    (gain) + the empirical noise factor + the systematic error budget
+    (``_recovery_systematic_flux_err``).  For PSF/EMCEE the statistic is
+    the fixed-centroid flux+background WLS estimator; for AP it is the
+    aperture sum with the measured ``flux_AP_err`` at this pixel.
+    ``err_scale`` multiplies the statistical terms so the bound describes
+    the calibrated S/N gate when the empirical uncertainty factor was
+    applied to trials.  This is the zero-Monte-Carlo bound the injection
+    experiment should reproduce when trials are faithful -- a large gap
+    flags trial/production mismatch rather than real depth.  Returns the
+    limiting instrumental magnitude (float) or NaN.
+    """
+    try:
+        method = (
+            str(recovery_method).strip().upper()
+            if recovery_method is not None
+            else "AP"
+        )
+        phot_cfg = input_yaml.get("photometry") or {}
+        fwhm_px = float(input_yaml.get("fwhm", 3.0))
+        t = float(snr_limit) if snr_limit is not None else 3.0
+        if not (np.isfinite(t) and t > 0):
+            return np.nan
+        try:
+            gain = float(resolve_gain_e_per_adu(None, input_yaml))
+        except (TypeError, ValueError):
+            gain = np.nan
+        gain = gain if np.isfinite(gain) and gain > 0 else np.nan
+        exptime = float(exposure_time) if exposure_time is not None else np.nan
+        if not (np.isfinite(exptime) and exptime > 0):
+            return np.nan
+        es = float(err_scale)
+        if not (np.isfinite(es) and es > 0):
+            es = 1.0
+
+        # Noise factor + aperture error at the target pixel, from the same
+        # Aperture.measure operator the trials use.
+        ap = Aperture(input_yaml=input_yaml, image=np.asarray(cutout, dtype=float))
+        mres = ap.measure(
+            sources=pd.DataFrame(
+                {"x_pix": [float(cx)], "y_pix": [float(cy)]}
+            ),
+            plot=False,
+            background_rms=background_rms,
+            verbose=0,
+        )
+        nf = (
+            float(mres["noise_factor"].iloc[0])
+            if "noise_factor" in mres.columns
+            else 1.0
+        )
+        if not (np.isfinite(nf) and nf > 1.0):
+            nf = 1.0
+
+        def _sig_sys(f):
+            try:
+                s = _recovery_systematic_flux_err(input_yaml, f)
+            except Exception:
+                s = np.nan
+            return s if np.isfinite(s) and s > 0 else 0.0
+
+        if method == "AP":
+            # Aperture statistic: measured sky+annulus error at F ~ 0, plus
+            # the source Poisson term F * EE / exptime (e-/s units) inflated
+            # by the empirical noise factor.
+            ap_err0 = float(mres["flux_AP_err"].iloc[0])
+            if not (np.isfinite(ap_err0) and ap_err0 > 0):
+                return np.nan
+            try:
+                _ar = (
+                    float(aperture_radius_pix)
+                    if aperture_radius_pix is not None
+                    else float(np.sqrt(float(mres["area"].iloc[0]) / np.pi))
+                )
+                psf_unit = _render_epsf_on_cutout(
+                    epsf_model,
+                    int(cutout.shape[0]),
+                    int(cutout.shape[1]),
+                    float(cx),
+                    float(cy),
+                    1.0,
+                )
+                yy, xx = np.indices(psf_unit.shape)
+                _ap_mask = (xx - float(cx)) ** 2 + (yy - float(cy)) ** 2 <= _ar * _ar
+                _tot = float(np.nansum(psf_unit))
+                ee = (
+                    float(np.nansum(psf_unit[_ap_mask])) / _tot
+                    if _tot > 0
+                    else 1.0
+                )
+                ee = float(np.clip(ee, 0.05, 1.0))
+            except Exception:
+                ee = 1.0
+            # Iterate F = t * sigma(F); the Poisson term is small for
+            # faint, sky-dominated sources so this converges in 2-3 steps.
+            f = t * ap_err0
+            for _ in range(8):
+                var = (
+                    (ap_err0 * es) ** 2
+                    + (f * ee / exptime) * (nf * es) ** 2
+                    + _sig_sys(f) ** 2
+                )
+                f_new = t * float(np.sqrt(var))
+                if not np.isfinite(f_new) or f_new <= 0:
+                    return np.nan
+                if abs(f_new - f) <= 1e-4 * f_new:
+                    f = f_new
+                    break
+                f = f_new
+            if not (np.isfinite(f) and f > 0):
+                return np.nan
+            return float(mag(f))
+
+        # PSF/EMCEE statistic: fixed-centroid WLS on the stamp the worker
+        # uses.  Var(flux) for the 2-param [psf, const] fit is
+        # (M^-1)_00 = Sum(w) / det(M), M = Sum w [[p^2, p], [p, 1]].
+        scale = float(phot_cfg.get("psf_fit_shape_vfaint_scale_fwhm", 2.0))
+        half = int(np.ceil(max(3.0, scale * fwhm_px)))
+        ny, nx = np.asarray(cutout).shape
+        x1 = max(0, int(np.floor(cx)) - half)
+        x2 = min(nx, int(np.floor(cx)) + half + 2)
+        y1 = max(0, int(np.floor(cy)) - half)
+        y2 = min(ny, int(np.floor(cy)) + half + 2)
+        if x2 - x1 < 4 or y2 - y1 < 4:
+            return np.nan
+        psf1 = _render_epsf_on_cutout(
+            epsf_model, y2 - y1, x2 - x1, float(cx - x1), float(cy - y1), 1.0
+        )
+        if background_rms is not None:
+            rms = np.asarray(background_rms[y1:y2, x1:x2], dtype=float)
+            var0 = np.maximum(rms * rms, 0.0)
+        else:
+            stamp_data = np.asarray(cutout[y1:y2, x1:x2], dtype=float)
+            sig = biweight_sky_sigma(stamp_data)
+            if not np.isfinite(sig) or sig <= 0:
+                sig = float(np.nanstd(stamp_data))
+            var0 = np.full_like(psf1, max(sig * sig, 0.0), dtype=float)
+
+        def _wls_sig(f):
+            var = var0.copy()
+            if np.isfinite(gain):
+                var = var + np.maximum(f * psf1, 0.0) / gain
+            ok = np.isfinite(var) & np.isfinite(psf1) & (var > 0)
+            if int(np.count_nonzero(ok)) < 10:
+                return np.nan
+            w = 1.0 / var[ok]
+            p = psf1[ok].ravel()
+            sw = float(np.sum(w))
+            swp = float(np.sum(w * p))
+            swpp = float(np.sum(w * p * p))
+            det = swpp * sw - swp * swp
+            if not (np.isfinite(det) and det > 0):
+                return np.nan
+            return float(np.sqrt(sw / det))
+
+        sig0 = _wls_sig(0.0)
+        f = t * sig0 if np.isfinite(sig0) else np.nan
+        if not np.isfinite(f) or f <= 0:
+            return np.nan
+        for _ in range(8):
+            sig_f = _wls_sig(f)
+            if not np.isfinite(sig_f):
+                return np.nan
+            f_new = t * float(np.hypot(sig_f * nf * es, _sig_sys(f)))
+            if not np.isfinite(f_new) or f_new <= 0:
+                return np.nan
+            if abs(f_new - f) <= 1e-4 * f_new:
+                f = f_new
+                break
+            f = f_new
+        # Model-amplitude units -> total flux rate (e-/s) for the
+        # instrumental-magnitude convention.
+        f_rate = f * float(counts_ref) / exptime
+        if not (np.isfinite(f_rate) and f_rate > 0):
+            return np.nan
+        return float(mag(f_rate))
+    except Exception:
+        return np.nan
+
+
 def _injection_worker(args):
     """
     Inject a scaled PSF at a jittered position and attempt recovery.
@@ -671,13 +868,42 @@ def _injection_worker(args):
             psf_img = np.asarray(psf_img, dtype=float)
             psf_img[invalid] = 0.0
 
+        lim_cfg_inj = input_yaml.get("limiting_magnitude") or {}
+
+        # Optional PSF-mismatch stress test: convolve the injected stamp
+        # with a Gaussian of sigma = frac * FWHM so the "true" star differs
+        # from the ePSF the recovery template assumes.  Matched-template
+        # injection/recovery cannot see the completeness loss real stars
+        # suffer from ePSF error (build scatter, spatial variation,
+        # regularization); a nonzero frac measures that loss instead of
+        # assuming it away.  Default 0 keeps the idealized matched-template
+        # semantics.
+        _mism_frac = float(
+            lim_cfg_inj.get("inject_psf_mismatch_fwhm_frac", 0.0) or 0.0
+        )
+        if (
+            np.isfinite(_mism_frac)
+            and _mism_frac > 0
+            and float(np.nansum(psf_img)) > 0
+        ):
+            from scipy.ndimage import gaussian_filter
+
+            _sig_m = _mism_frac * float(input_yaml.get("fwhm", 3.0))
+            _pre_sum = float(np.nansum(psf_img))
+            psf_img = gaussian_filter(psf_img, sigma=_sig_m, mode="constant")
+            _post_sum = float(np.nansum(psf_img))
+            if np.isfinite(_post_sum) and _post_sum > 0:
+                psf_img = psf_img * (_pre_sum / _post_sum)
+            if np.any(invalid):
+                psf_img = np.asarray(psf_img, dtype=float)
+                psf_img[invalid] = 0.0
+
         # Realize the injected source's own shot noise: without it the
         # completeness transition is artificially sharp because only the
         # sky noise fluctuates.  The increment keeps the expected value
         # (poisson(lam) - lam has zero mean), so the deterministic amp
         # calibration is preserved while bright-source trials scatter
         # correctly.  Seeded per task for reproducibility.
-        lim_cfg_inj = input_yaml.get("limiting_magnitude") or {}
         if bool(lim_cfg_inj.get("inject_source_poisson_noise", True)):
             try:
                 gain_inj = float(resolve_gain_e_per_adu(None, input_yaml))
@@ -763,19 +989,24 @@ def _injection_worker(args):
                 y2 = min(ny, int(np.floor(y0i)) + half + 2)
 
                 data = np.asarray(new_img[y1:y2, x1:x2], dtype=float)
-                # Same PSF rendering as injection (handles oversampling consistently).
-                psf_stamp = np.asarray(psf_img[y1:y2, x1:x2], dtype=float)
-                if np.isfinite(F_amp) and abs(float(F_amp)) > 1e-30:
-                    psf1 = psf_stamp / float(F_amp)
-                else:
-                    psf1 = _render_epsf_on_cutout(
-                        epsf_model,
-                        y2 - y1,
-                        x2 - x1,
-                        float(x0i - x1),
-                        float(y0i - y1),
-                        1.0,
-                    )
+                # The fit template is the CLEAN ePSF re-rendered at the
+                # injected position -- never the injected stamp itself.
+                # inject_source_poisson_noise realizes the source's own
+                # shot noise inside psf_img, so a template cut from that
+                # stamp is correlated with the data: the fit partially
+                # absorbs the very noise it is being tested against,
+                # inflating the recovered S/N by ~5-25% near the gate and
+                # reporting a deeper-than-real limit.  A real PSF fit never
+                # gets to fit the photon lumps.  The same clean render also
+                # serves the variance model below (model_adu).
+                psf1 = _render_epsf_on_cutout(
+                    epsf_model,
+                    y2 - y1,
+                    x2 - x1,
+                    float(x0i - x1),
+                    float(y0i - y1),
+                    1.0,
+                )
                 # Fit PSF flux plus a constant background: data ~= flux*psf1 + bkg.
                 # Absorbs any local mean shift (including a uniform bias) without
                 # forcing background=0 or trusting an annulus estimate.
@@ -1282,6 +1513,9 @@ class Limits:
         target_is_nondetection: bool | None = None,
         primed_trials: dict | None = None,
         primed_target: dict | None = None,
+        target_flux: float | None = None,
+        target_flux_err: float | None = None,
+        target_snr: float | None = None,
     ) -> float:
         """
         Bracket-and-bisect search for the limiting magnitude by injecting
@@ -1331,6 +1565,20 @@ class Limits:
                           so different thresholds share one site draw).
         primed_target   : same as ``primed_trials`` but for the
                           target-position trial stream.
+        target_flux     : optional measured flux already sitting at the
+                          target pixel (e-/s on the photometric scale --
+                          the pipeline's own flux_PSF or flux_AP).  When
+                          the target stream runs, its crossing measures
+                          *additional* flux needed to trip the gate
+                          (gate*sigma - residual); adding this residual
+                          back gives the total-flux bound the catalog
+                          wants.  None falls back to the zero-flux
+                          control median, then to the raw crossing.
+        target_flux_err : optional 1-sigma error on ``target_flux``
+                          propagated into the adopted error of the
+                          total-flux bound.
+        target_snr      : optional measured S/N at the target pixel used
+                          for the residual-dominated diagnostic flag.
 
         Returns
         -------
@@ -3527,6 +3775,118 @@ class Limits:
                 ),
             ) as pool:
 
+                # ---- Zero-flux controls ------------------------------------
+                # F=0 trials at the accepted sites measure the gate's
+                # empirical false-detection rate on THIS image -- the trial
+                # analogue of the production empirical-FAP diagnostic, which
+                # structurally cannot fire inside a trial.  A nonzero floor
+                # contaminates the measured completeness (the logistic faint
+                # end is forced to zero) and means part of the reported
+                # "recovered" population is this image's own noise/artifacts
+                # crossing the gate, which the production veto would reject.
+                # A few controls also run at the target pixel: their median
+                # recovered flux is the pre-existing residual on the
+                # recovery statistic's scale, used below to convert the
+                # conditional target-depth crossing into a total-flux bound.
+                _zero_flags = None
+                _zero_fe = None
+                _zero_target_flags = None
+                _zero_target_fluxes = None
+                if bool(lim_cfg.get("inject_zero_flux_controls", True)):
+                    _m_zero = 0x5A5A5A5A
+                    _n_field_ctrl = min(len(_x_inj_all), 24)
+                    _field_ctrl_idx = (
+                        np.unique(
+                            np.linspace(
+                                0, len(_x_inj_all) - 1, _n_field_ctrl
+                            ).astype(int)
+                        )
+                        if len(_x_inj_all)
+                        else np.array([], dtype=int)
+                    )
+                    _zero_specs = []
+                    for n in _field_ctrl_idx:
+                        _zs = int(
+                            np.random.SeedSequence(
+                                [_seed_base, _m_zero, int(n)]
+                            ).generate_state(1, dtype=np.uint64)[0]
+                        )
+                        _zero_specs.append(
+                            (
+                                float(_x_inj_all[n]),
+                                float(_y_inj_all[n]),
+                                0.0,
+                                0.0,
+                                _zs,
+                            )
+                        )
+                    _n_tctrl = 0
+                    if _target_stream_on:
+                        _n_tctrl = int(min(_target_n_reps, 12))
+                        for _zr in range(_n_tctrl):
+                            _zs = int(
+                                np.random.SeedSequence(
+                                    [_seed_base, _m_zero ^ 0x2AAAAAAA, _zr]
+                                ).generate_state(1, dtype=np.uint64)[0]
+                            )
+                            _zero_specs.append(
+                                (
+                                    float(cutout_cx),
+                                    float(cutout_cy),
+                                    0.0,
+                                    0.0,
+                                    _zs,
+                                )
+                            )
+                    if _zero_specs:
+                        if pool is not None:
+                            _zero_res = list(
+                                pool.map(_injection_worker_shared, _zero_specs)
+                            )
+                        else:
+                            _zero_res = [
+                                _injection_worker(
+                                    (
+                                        tx,
+                                        ty,
+                                        0.0,
+                                        cutout,
+                                        oversampling,
+                                        epsf_model,
+                                        local_input_yaml,
+                                        background_rms,
+                                        snr_limit,
+                                        beta_n,
+                                        recovery_method,
+                                        0.0,
+                                        seed,
+                                    )
+                                )
+                                for (tx, ty, _Fa, _exp, seed) in _zero_specs
+                            ]
+                        _zf_res = _zero_res[: len(_field_ctrl_idx)]
+                        _zero_flags = np.array(
+                            [r[0] for r in _zf_res], dtype=bool
+                        )
+                        _zero_fe = (
+                            np.array([r[2] for r in _zf_res], dtype=float),
+                            np.array([r[3] for r in _zf_res], dtype=float),
+                            [
+                                r[5]
+                                if len(r) > 5 and isinstance(r[5], dict)
+                                else None
+                                for r in _zf_res
+                            ],
+                        )
+                        if _n_tctrl:
+                            _zt_res = _zero_res[len(_field_ctrl_idx) :]
+                            _zero_target_flags = np.array(
+                                [r[0] for r in _zt_res], dtype=bool
+                            )
+                            _zero_target_fluxes = np.array(
+                                [r[2] for r in _zt_res], dtype=float
+                            )
+
                 # ---- Bracket phase ------------------------------------------
                 step = 0.5
                 max_steps = 30
@@ -4105,6 +4465,7 @@ class Limits:
                             image_zeropoint=image_zeropoint,
                             snr_limit=effective_snr_limit,
                             snr_gate_factor=_snr_gate_factor,
+                            inject_lmag_err=inject_lmag_err,
                         )
                     except Exception as exc:
                         logger.warning(
@@ -4132,7 +4493,14 @@ class Limits:
                             avoid_positions=_avoid_positions_cutout(),
                         )
                     except Exception:
-                        pass
+                        # Diagnostic figure only - never let it kill the
+                        # limit solve, but log why it failed: a bare pass
+                        # here hid a store_samples misconfiguration that
+                        # made this figure silently never appear.
+                        logger.warning(
+                            "EMCEE recovery diagnostic figure failed",
+                            exc_info=True,
+                        )
 
             # =================================================================
             # Log result
@@ -4167,7 +4535,11 @@ class Limits:
                     except (TypeError, ValueError):
                         pass
 
-                n_trials_total = len(_trial_cache)
+                # Total individual injection trials run (field + target
+                # stream), not the number of distinct magnitudes.
+                n_trials_total = sum(
+                    len(v) for v in _flag_cache.values()
+                ) + sum(len(v) for v in _target_flag_cache.values())
                 err_str = (
                     f"+/-{float(inject_lmag_err):.3f}"
                     if np.isfinite(inject_lmag_err)
@@ -4322,29 +4694,160 @@ class Limits:
                         if np.isfinite(inject_lmag)
                         else np.nan,
                     )
-                    if (
-                        np.isfinite(inject_lmag)
-                        and (inject_lmag - inject_lmag_target) > 0.25
-                    ):
-                        logger.warning(
-                            "Target-position depth is %.2f mag SHALLOWER "
-                            "than the annulus median: the local noise at "
-                            "the target pixel exceeds the typical site "
-                            "noise (host gradient or subtraction residual). "
-                            "The annulus value would overstate the depth a "
-                            "source at the requested position can reach.",
-                            inject_lmag - inject_lmag_target,
+
+            # Total-flux bound at the target pixel.  The conditional
+            # crossing inject_lmag_target measures the ADDITIONAL flux
+            # needed to trip the gate on top of whatever already sits at
+            # that pixel: F_min ~= gate*sigma - F_resid.  A pre-existing
+            # residual therefore pushes the conditional crossing to
+            # arbitrary depth (it diverges as F_resid -> gate*sigma), and
+            # with inject_prefer_target_depth that divergent number was
+            # previously adopted as the reported limit.  Adding the
+            # residual back yields the total-flux bound (~gate*sigma, the
+            # noise-depth convention the Limit_*S2N columns share), which
+            # is what gets adopted below.  The residual amplitude is the
+            # pipeline's own measured flux at the pixel when supplied via
+            # ``target_flux`` (e-/s on the photometric scale), else the
+            # median of the target-pixel zero-flux controls on the same
+            # recovery statistic, else NaN (conditional crossing adopted,
+            # legacy semantics).
+            _f_resid_tgt = np.nan
+            _f_resid_se = np.nan
+            try:
+                _f_resid_tgt = (
+                    float(target_flux) if target_flux is not None else np.nan
+                )
+            except (TypeError, ValueError):
+                _f_resid_tgt = np.nan
+            if np.isfinite(_f_resid_tgt):
+                try:
+                    _f_resid_se = (
+                        float(target_flux_err)
+                        if target_flux_err is not None
+                        else np.nan
+                    )
+                except (TypeError, ValueError):
+                    _f_resid_se = np.nan
+            if (
+                not np.isfinite(_f_resid_tgt)
+                and _zero_target_fluxes is not None
+                and np.count_nonzero(np.isfinite(_zero_target_fluxes))
+            ):
+                _n_resid = int(
+                    np.count_nonzero(np.isfinite(_zero_target_fluxes))
+                )
+                _f_resid_raw = float(np.nanmedian(_zero_target_fluxes))
+                _f_resid_raw_se = float(
+                    np.nanstd(_zero_target_fluxes)
+                ) / np.sqrt(_n_resid)
+                # Zero-control fluxes are on the trial-recovery scale:
+                # model amplitude for PSF/EMCEE, e-/s for AP.  Convert the
+                # PSF model amplitude to e-/s to match target_flux.
+                _resid_conv = (
+                    counts_ref / exposure_time
+                    if str(recovery_method).strip().upper() != "AP"
+                    else 1.0
+                )
+                _f_resid_tgt = _f_resid_raw * _resid_conv
+                _f_resid_se = _f_resid_raw_se * _resid_conv
+            inject_lmag_target_total = np.nan
+            _f_tot = np.nan
+            if np.isfinite(inject_lmag_target) and np.isfinite(_f_resid_tgt):
+                try:
+                    if str(recovery_method).strip().upper() == "AP":
+                        _f_cross_es = float(
+                            10.0 ** (-0.4 * float(inject_lmag_target))
                         )
-                    elif (
-                        np.isfinite(inject_lmag)
-                        and (inject_lmag_target - inject_lmag) > 0.25
-                    ):
-                        logger.info(
-                            "Target-position depth is %.2f mag DEEPER than "
-                            "the annulus median: the target pixel is "
-                            "quieter than the typical site.",
-                            inject_lmag_target - inject_lmag,
-                        )
+                    else:
+                        _f_cross_es = float(
+                            flux_for_mag(inject_lmag_target)
+                        ) * float(counts_ref) / float(exposure_time)
+                    _f_tot = _f_cross_es + _f_resid_tgt
+                    if np.isfinite(_f_tot) and _f_tot > 0:
+                        inject_lmag_target_total = float(mag(_f_tot))
+                except Exception:
+                    inject_lmag_target_total = np.nan
+                    _f_tot = np.nan
+            if (
+                np.isfinite(inject_lmag_target)
+                and np.isfinite(inject_lmag_target_total)
+                and (inject_lmag_target - inject_lmag_target_total) > 0.25
+            ):
+                logger.warning(
+                    "Conditional target-pixel crossing (%.3f) is %.2f mag "
+                    "DEEPER than the total-flux bound (%.3f): a "
+                    "pre-existing residual at the target pixel (flux "
+                    "%.3g e-/s) accounts for most of the measured "
+                    "crossing.  The adopted depth uses the total-flux "
+                    "bound; the conditional value stays in the details "
+                    "as a diagnostic.",
+                    inject_lmag_target,
+                    inject_lmag_target - inject_lmag_target_total,
+                    inject_lmag_target_total,
+                    _f_resid_tgt,
+                )
+            _target_snr_val = np.nan
+            try:
+                _target_snr_val = (
+                    float(target_snr) if target_snr is not None else np.nan
+                )
+            except (TypeError, ValueError):
+                _target_snr_val = np.nan
+            if (
+                np.isfinite(_target_snr_val)
+                and np.isfinite(effective_snr_limit)
+                and _target_snr_val >= effective_snr_limit - 1.0
+            ):
+                logger.warning(
+                    "Target-pixel residual S/N=%.2f is within 1.0 sigma of "
+                    "the detection gate (%.1f): the conditional "
+                    "completeness crossing is residual-dominated and "
+                    "unbounded; the reported depth relies on the "
+                    "total-flux bound.",
+                    _target_snr_val,
+                    effective_snr_limit,
+                )
+
+            # The depth adopted for the target-position stream: the
+            # total-flux bound when the residual amplitude is known, the
+            # conditional crossing otherwise (legacy semantics).
+            _adopt_target_depth = (
+                float(inject_lmag_target_total)
+                if np.isfinite(inject_lmag_target_total)
+                else (
+                    float(inject_lmag_target)
+                    if np.isfinite(inject_lmag_target)
+                    else np.nan
+                )
+            )
+
+            if np.isfinite(_adopt_target_depth):
+                if (
+                    np.isfinite(inject_lmag)
+                    and (inject_lmag - _adopt_target_depth) > 0.25
+                ):
+                    logger.warning(
+                        "Target-position depth is %.2f mag SHALLOWER "
+                        "than the annulus median: the local noise at "
+                        "the target pixel exceeds the typical site "
+                        "noise (host gradient or subtraction residual). "
+                        "The annulus value would overstate the depth a "
+                        "source at the requested position can reach.",
+                        inject_lmag - _adopt_target_depth,
+                    )
+                elif (
+                    np.isfinite(inject_lmag)
+                    and (_adopt_target_depth - inject_lmag) > 0.25
+                ):
+                    logger.warning(
+                        "Target-position depth is %.2f mag DEEPER than "
+                        "the annulus median.  If this is not simply a "
+                        "quieter target pixel, a sub-threshold residual "
+                        "at the pixel is inflating the measured "
+                        "completeness -- check the total-flux bound and "
+                        "the zero-flux controls before trusting it.",
+                        _adopt_target_depth - inject_lmag,
+                    )
 
             # Which depth the reported limit adopts.  For a non-detection
             # the science question is "how deep at the transient's pixel",
@@ -4357,24 +4860,158 @@ class Limits:
             )
             if (
                 _prefer_target
-                and np.isfinite(inject_lmag_target)
+                and np.isfinite(_adopt_target_depth)
                 and inject_lmag_target_n
                 >= int(lim_cfg.get("inject_target_min_trials", 8))
             ):
                 inject_lmag_field = float(inject_lmag)
                 inject_lmag_err_field = inject_lmag_err
-                inject_lmag = inject_lmag_target
+                inject_lmag = _adopt_target_depth
                 # The adopted error must come from the target stream's own
                 # binomial interpolation (fewer, correlated trials at one
-                # position), not the annulus estimate.
+                # position), not the annulus estimate.  When the adopted
+                # depth is the total-flux bound, the residual amplitude's
+                # own uncertainty (caller-supplied error or control-median
+                # SE) enters in quadrature: d(mag) = sigma_F/(0.4 ln10 F).
                 inject_lmag_err = (
                     inject_lmag_err_target
                     if np.isfinite(inject_lmag_err_target)
                     else np.nan
                 )
+                if (
+                    np.isfinite(_f_resid_se)
+                    and np.isfinite(_f_tot)
+                    and _f_tot > 0
+                ):
+                    _dm_resid = float(_f_resid_se) / (
+                        0.4 * np.log(10.0) * _f_tot
+                    )
+                    inject_lmag_err = float(
+                        np.hypot(
+                            inject_lmag_err
+                            if np.isfinite(inject_lmag_err)
+                            else 0.0,
+                            _dm_resid,
+                        )
+                    )
             else:
                 inject_lmag_field = np.nan
                 inject_lmag_err_field = np.nan
+
+            # ---- Zero-flux false-alarm rate --------------------------------
+            # Trial-level analogue of the production empirical-FAP veto:
+            # the fraction of zero-flux controls that still crossed the
+            # gate.  Re-gated under the calibrated error scale so it
+            # describes the adopted gate, not the raw one.
+            inject_fap = np.nan
+            inject_fap_target = np.nan
+            if _zero_flags is not None and len(_zero_flags):
+                try:
+                    if _gate_err_scale["k"] != 1.0 and _zero_fe is not None:
+                        _zf, _ze, _zg = _zero_fe
+                        _zflags = _recovered_detection_flags(
+                            _zf,
+                            _ze * _gate_err_scale["k"],
+                            0.0,
+                            snr_limit,
+                            lim_cfg,
+                            phot_cfg=local_input_yaml.get("photometry") or {},
+                            gates=_zg,
+                            do_aperture_only=(
+                                str(recovery_method).strip().upper() == "AP"
+                            ),
+                        )
+                        inject_fap = float(np.mean(_zflags))
+                    else:
+                        inject_fap = float(np.mean(_zero_flags))
+                except Exception:
+                    inject_fap = np.nan
+            if _zero_target_flags is not None and len(_zero_target_flags):
+                inject_fap_target = float(np.mean(_zero_target_flags))
+            if np.isfinite(inject_fap):
+                logger.info(
+                    "Zero-flux controls: empirical false-detection rate "
+                    "%.1f%% at %d sites (S/N>=%.1f gate)%s.",
+                    100.0 * inject_fap,
+                    len(_zero_flags),
+                    effective_snr_limit,
+                    (
+                        f"; {100.0 * inject_fap_target:.1f}% at the target pixel"
+                        if np.isfinite(inject_fap_target)
+                        else ""
+                    ),
+                )
+                _fap_warn = float(
+                    lim_cfg.get("inject_zero_flux_fap_warn", 0.10) or 0.10
+                )
+                if inject_fap > _fap_warn:
+                    logger.warning(
+                        "False-detection rate %.0f%% exceeds %.0f%%: a "
+                        "nonzero fraction of 'recovered' trials are this "
+                        "image's own noise/artifacts crossing the gate, so "
+                        "the reported limit is partially a false-positive "
+                        "floor -- and the production empirical-FAP veto "
+                        "(which cannot fire inside trials) would reject "
+                        "some of them.",
+                        100.0 * inject_fap,
+                        100.0 * _fap_warn,
+                    )
+
+            # ---- Analytic depth cross-check --------------------------------
+            # The zero-Monte-Carlo noise-model depth at the target pixel.
+            # The injection result should reproduce it when trials are
+            # faithful; a persistent offset means trial/production
+            # mismatch (matched template, missing vetoes, gate gaps), not
+            # real depth.
+            inject_lmag_analytic = np.nan
+            if bool(lim_cfg.get("inject_analytic_depth_check", True)):
+                try:
+                    inject_lmag_analytic = float(
+                        _analytic_depth_at_target(
+                            cutout,
+                            cutout_cx,
+                            cutout_cy,
+                            epsf_model,
+                            background_rms,
+                            local_input_yaml,
+                            effective_snr_limit,
+                            recovery_method,
+                            counts_ref,
+                            exposure_time,
+                            aperture_radius_pix=float(aperture_radius_local),
+                            err_scale=float(_gate_err_scale.get("k", 1.0)),
+                        )
+                    )
+                except Exception as _ad_exc:
+                    logger.debug(
+                        "Analytic depth check failed: %s", _ad_exc
+                    )
+                    inject_lmag_analytic = np.nan
+                if np.isfinite(inject_lmag_analytic) and np.isfinite(
+                    inject_lmag
+                ):
+                    _d_an = inject_lmag - inject_lmag_analytic
+                    logger.info(
+                        "Analytic noise depth at target pixel: %.3f "
+                        "(injection limit %.3f, offset %+.3f mag).",
+                        inject_lmag_analytic,
+                        float(inject_lmag),
+                        _d_an,
+                    )
+                    _an_warn = float(
+                        lim_cfg.get("inject_analytic_warn_mag", 0.5) or 0.5
+                    )
+                    if abs(_d_an) > _an_warn:
+                        logger.warning(
+                            "Injection limit differs from the analytic "
+                            "noise depth by %+.2f mag (> %.2f): "
+                            "trial/production mismatch (matched template, "
+                            "missing vetoes, or gate gaps) is inflating "
+                            "the reported depth -- investigate before "
+                            "trusting this limit.",
+                            _d_an,
+                            _an_warn,
+                        )
 
             # The limiting magnitude is already exposure-time-normalized via flux_for_mag
             result_mag = float(inject_lmag)
@@ -4408,6 +5045,50 @@ class Limits:
                     ),
                     "inject_lmag_target_n": int(inject_lmag_target_n),
                     "target_stream_on": bool(_target_stream_on),
+                    # Total-flux bound at the target pixel: the conditional
+                    # crossing plus the pre-existing residual flux.  This
+                    # is the adopted target depth when finite; it cannot
+                    # diverge the way the conditional crossing does as the
+                    # residual approaches the gate.
+                    "inject_lmag_target_total": (
+                        float(inject_lmag_target_total)
+                        if np.isfinite(inject_lmag_target_total)
+                        else np.nan
+                    ),
+                    # Pre-existing residual flux at the target pixel (e-/s,
+                    # photometric scale) used for the total-flux bound.
+                    "target_residual_flux": (
+                        float(_f_resid_tgt)
+                        if np.isfinite(_f_resid_tgt)
+                        else np.nan
+                    ),
+                    "target_residual_snr": (
+                        float(_target_snr_val)
+                        if np.isfinite(_target_snr_val)
+                        else np.nan
+                    ),
+                    # Empirical false-detection rate of the gate itself,
+                    # from zero-flux control trials (the trial-level
+                    # analogue of the production empirical-FAP veto).
+                    "inject_fap": (
+                        float(inject_fap) if np.isfinite(inject_fap) else np.nan
+                    ),
+                    "inject_fap_target": (
+                        float(inject_fap_target)
+                        if np.isfinite(inject_fap_target)
+                        else np.nan
+                    ),
+                    "n_zero_flux_trials": (
+                        int(len(_zero_flags)) if _zero_flags is not None else 0
+                    ),
+                    # Zero-Monte-Carlo noise-model depth at the target
+                    # pixel; large |inject_lmag - inject_lmag_analytic|
+                    # flags trial/production mismatch.
+                    "inject_lmag_analytic": (
+                        float(inject_lmag_analytic)
+                        if np.isfinite(inject_lmag_analytic)
+                        else np.nan
+                    ),
                     # Raw per-magnitude trial products so a later call on
                     # the same image/PSF can re-gate them under a different
                     # S/N threshold without rerunning photometry
@@ -4589,6 +5270,10 @@ class Limits:
             min_autocorr_N=int(phot_cfg.get("emcee_min_autocorr_N", 100)),
             batch_steps=int(phot_cfg.get("emcee_batch_steps", 100)),
             jitter_scale=float(phot_cfg.get("emcee_jitter_scale", 0.01)),
+            # Without store_samples the fitter releases the chain and
+            # fit_info["samples"] stays empty - this diagnostic exists to
+            # plot that chain, so it must be kept.
+            store_samples=True,
             use_nddata_uncertainty=True,
             gain=float(resolve_gain_e_per_adu(None, self.input_yaml)),
             readnoise=float(self.input_yaml.get("read_noise", 0.0)),
@@ -4600,8 +5285,20 @@ class Limits:
         if chain is None or np.asarray(chain).ndim != 2 or np.asarray(chain).shape[0] < 10:
             return
         chain = np.asarray(chain, dtype=float)
-        # Assume parameters are (flux, x_0, y_0) in that order for the ePSF model.
-        labels = ["flux", "x_0", "y_0"][: chain.shape[1]]
+        npar = chain.shape[1]
+        # Prefer the parameter names recorded with the fit; models whose
+        # param order is not (flux, x_0, y_0) would otherwise be mislabeled.
+        labels = None
+        per_src = fitter.fit_info.get("per_source")
+        if isinstance(per_src, (list, tuple)) and per_src:
+            rec = per_src[-1]
+            if isinstance(rec, dict):
+                labels = rec.get("param_names") or rec.get("paramnames")
+        if not labels or len(labels) != npar:
+            labels = getattr(fitter, "param_names", None) or [
+                f"p{i}" for i in range(npar)
+            ]
+        labels = [str(p) for p in labels]
 
         apply_autophot_mplstyle()
         fig, axes = plt.subplots(2, len(labels), figsize=(3.2 * len(labels), 4.6), constrained_layout=True)
@@ -4629,12 +5326,18 @@ class Limits:
 
         fpath = self.input_yaml.get("fpath", "frame")
         base = os.path.splitext(os.path.basename(str(fpath)))[0]
-        outdir = os.path.dirname(str(fpath)) if os.path.dirname(str(fpath)) else "."
+        outdir = (
+            str(self.input_yaml.get("write_dir"))
+            if self.input_yaml.get("write_dir") not in (None, "", "None")
+            else os.path.dirname(str(fpath))
+        )
+        if not outdir:
+            outdir = "."
         save_png = os.path.join(
             outdir, f"Injection_EMCEE_{base}{get_plot_ext(getattr(self, 'input_yaml', None))}"
         )
         fig.suptitle(f"EMCEE recovery diagnostic (m_inj={float(m_inj):.3f})", fontsize=10)
-        fig.savefig(save_png, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
+        fig.savefig(save_png, dpi=300, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
         plt.close(fig)
 
     def _solve_m50_logistic_emcee(
@@ -4855,31 +5558,62 @@ class Limits:
             apply_autophot_mplstyle()
             fig, ax = plt.subplots(figsize=set_size(340, 1))
             ax.errorbar(
-                mags, emp, yerr=emp_err,
+                mags, emp * 100.0, yerr=emp_err * 100.0,
                 fmt="o", ms=4, color=PLOT_COLORS.get('epsf_recovery', '#7A86B5'), ecolor="0.6",
-                capsize=4 / 4, elinewidth=0.5, label="empirical",
+                capsize=4 / 4, elinewidth=0.5, label="empirical", zorder=4,
             )
 
-            # median model curve
-            s_med = float(np.exp(np.nanmedian(flat[:, 1])))
+            # Posterior curves: the whole point of logistic_emcee over
+            # logistic_mle is the posterior, so draw its 16-84 percentile
+            # band rather than a lone median line.
             mm = np.linspace(np.nanmin(mags), np.nanmax(mags), 200)
-            p_med = 1.0 / (1.0 + np.exp(np.clip((mm - m50) / s_med, -60, 60)))
-            ax.plot(mm, p_med, "-", lw=0.5, color=PLOT_COLORS.get('fwhm_rejected', '#C97B74'), label="logistic (median)")
+            _s_all = np.exp(flat[:, 1])
+            _keep = min(400, flat.shape[0])
+            _idx = self._rng.choice(flat.shape[0], _keep, replace=False)
+            _m50_all = flat[:, 0]
+            _zz = np.clip(
+                (mm[None, :] - _m50_all[_idx, None]) / _s_all[_idx, None],
+                -60, 60,
+            )
+            _pp = 1.0 / (1.0 + np.exp(_zz)) * 100.0
+            ax.fill_between(
+                mm,
+                np.nanpercentile(_pp, 16, axis=0),
+                np.nanpercentile(_pp, 84, axis=0),
+                color=PLOT_COLORS.get('fwhm_rejected', '#C97B74'),
+                alpha=0.2, lw=0, zorder=2,
+                label="logistic 16-84%",
+            )
+            s_med = float(np.nanmedian(_s_all))
+            # The curve is the logistic in (m50_mid, s): for
+            # completeness_target != 0.5 the adopted ``m50`` is the p_t
+            # crossing, not the midpoint, and using it here would draw the
+            # curve crossing 50% at the p_t location.
+            m50_mid = float(np.nanmedian(_m50_all))
+            p_med = 1.0 / (1.0 + np.exp(np.clip((mm - m50_mid) / s_med, -60, 60))) * 100.0
+            ax.plot(mm, p_med, "-", lw=0.8, color=PLOT_COLORS.get('fwhm_rejected', '#C97B74'),
+                    label="logistic (median)", zorder=3)
 
-            ax.axhline(float(completeness_target), color="0.6", lw=0.5, ls="--")
-            ax.axvline(float(m50), color="k", lw=0.5, ls="--", label=f"m50={m50:.3f}")
+            ax.axhline(float(completeness_target) * 100.0, color="0.6", lw=0.5, ls="--")
+            ax.axvline(float(m50), color="k", lw=0.5, ls="--",
+                       label=f"m50 = {m50:.2f} $\\pm$ {m50_err:.2f}", zorder=3)
             ax.set_xlabel("Injected ePSF Instrumental Magnitude [mag]")
-            ax.set_ylabel("Recovery fraction")
+            ax.set_ylabel("Recovery fraction [%]")
+            ax.set_ylim(-3.0, 105.0)
 
-            ax.invert_xaxis()
-            # x is inverted (bright on the left): the completeness curve
-            # occupies the upper-left plateau, so put the legend lower-left.
+            # No x inversion: magnitude increases left-to-right (bright to
+            # faint), matching the main Completeness_ panel.  The p~0 end
+            # sits at the lower right, so lower-left is free for the legend.
             ax.legend(loc="lower left", fontsize=8, frameon=False)
             safe_tight_layout(fig)
-            fig.savefig(save_png, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
+            fig.savefig(save_png, dpi=300, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
             plt.close(fig)
         except Exception:
-            pass
+            # Diagnostic figure only - never let it kill the solve, but do
+            # not swallow the reason silently either.
+            logging.getLogger(__name__.rsplit(".", 1)[-1]).warning(
+                "logistic_emcee diagnostic figure failed", exc_info=True
+            )
 
         return m50, m50_err
 
@@ -5008,6 +5742,10 @@ class Limits:
         if "flux_AP" in sources.columns:
             # flux_AP is e-/s from Aperture.measure; mag() is instrumental in that system
             from ..core.functions import mag
+            # Copy before adding the analysis column -- mutating the
+            # caller's catalog DataFrame in place leaks apparent_mag into
+            # downstream code that reuses it.
+            sources = sources.copy()
             sources["apparent_mag"] = (
                 mag(sources["flux_AP"].values)
                 + zeropoint
@@ -5016,6 +5754,7 @@ class Limits:
             logger.info("Using pipeline convention: mag(flux_AP/s) + zeropoint")
         elif "mag" in sources.columns:
             # Use existing magnitude column (assuming it's apparent)
+            sources = sources.copy()
             sources["apparent_mag"] = sources["mag"]
         else:
             logger.error("Source catalog missing flux_AP or mag column")
@@ -5091,7 +5830,7 @@ class Limits:
             label="Sources",
         )
         
-        for bin_name, stats in results.items():
+        for _ib, (bin_name, stats) in enumerate(results.items()):
             ax.plot(
                 stats["snr_median"],
                 stats["mag_median"],
@@ -5100,7 +5839,7 @@ class Limits:
                 markersize=8,
                 markeredgecolor="black",
                 markeredgewidth=1.0,
-                label=f"Median ({bin_name})" if bin_name == "3-5" else "",
+                label="Bin median" if _ib == 0 else "",
             )
             ax.errorbar(
                 stats["snr_median"],
@@ -5124,9 +5863,9 @@ class Limits:
         save_loc = os.path.join(
             write_dir, f"SNR_vs_Mag_{base}{get_plot_ext(getattr(self, 'input_yaml', None))}"
         )
-        fig.savefig(save_loc, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
+        fig.savefig(save_loc, dpi=300, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
         plt.close(fig)
-        
+
         logger.info("S/N vs magnitude plot saved to %s", save_loc)
 
     # -----------------------------------------------------------------------
@@ -5152,6 +5891,7 @@ class Limits:
         snr_limit=None,
         snr_gate_factor=None,
         multi_snr_details=None,
+        inject_lmag_err=None,
     ) -> None:
         """
         Plot the completeness curve.
@@ -5207,7 +5947,13 @@ class Limits:
         # line makes the bisection look like it "jumps" across large intervals.
 
         if mags_sorted is not None:
-            widths = 0.15
+            # Bar width follows the actual magnitude spacing: a fixed 0.15
+            # leaves gaps on coarse grids and overlaps on fine ones.
+            if len(mags_sorted) > 1:
+                _sp = float(np.median(np.diff(mags_sorted)))
+                widths = float(np.clip(0.8 * abs(_sp), 0.02, 0.3))
+            else:
+                widths = 0.15
             n_trials = np.array([max(1, len(g)) for g in groups_sorted], dtype=float)
             p = np.clip(medians_sorted, 0.0, 1.0)
             p_percent = p * 100
@@ -5252,11 +5998,19 @@ class Limits:
 
         if multi_snr_details is not None and len(multi_snr_details) > 1:
             # --- Multi-SNR: draw all thresholds with distinct colours ---
+            # Colour encodes the S/N threshold; marker fill encodes the
+            # search role (filled = bracket, open = bisection).  Relying on
+            # light/dark shades of one hue alone was illegible at small
+            # marker sizes.
             for idx, detail in enumerate(multi_snr_details):
                 d_snr = detail.get("snr_limit")
                 d_bracket = detail.get("bracket_steps", [])
                 d_bisect = detail.get("bisect_steps", [])
                 d_lmag = detail.get("inject_lmag", np.nan)
+                try:
+                    d_lmag_err = float(detail.get("inject_lmag_err"))
+                except (TypeError, ValueError):
+                    d_lmag_err = np.nan
                 d_ctarget = detail.get("completeness_target", 0.5)
 
                 c_brk, c_bis = _palette[idx % len(_palette)]
@@ -5267,36 +6021,49 @@ class Limits:
                     bm, bc, _ = zip(*[(s[0], s[1], s[2]) for s in d_bracket])
                     bc_pct = np.asarray(bc, float) * 100.0
                     bm = np.asarray(bm, float)
-                    ax.scatter(bm, bc_pct, s=16, color=c_brk, alpha=0.85,
-                               edgecolors="none", marker=mk,
-                               label=f"Bracket ({tag})", zorder=4)
+                    ax.scatter(bm, bc_pct, s=26, color=c_brk, alpha=0.9,
+                               edgecolors="none", marker=mk, zorder=4)
                     for i in range(len(bm) - 1):
                         ax.annotate("", xy=(bm[i+1], bc_pct[i+1]),
                                     xytext=(bm[i], bc_pct[i]),
                                     arrowprops=dict(arrowstyle="->", color=c_brk,
-                                                    lw=0.5, alpha=0.6))
+                                                    lw=0.7, alpha=0.75))
 
                 if d_bisect:
                     bm, bc, _ = zip(*[(s[0], s[1], s[2]) for s in d_bisect])
                     bc_pct = np.asarray(bc, float) * 100.0
                     bm = np.asarray(bm, float)
-                    ax.scatter(bm, bc_pct, s=16, color=c_bis, alpha=0.85,
-                               edgecolors="none", marker=mk,
-                               label=f"Bisection ({tag})", zorder=5)
+                    ax.scatter(bm, bc_pct, s=26, facecolors="none",
+                               edgecolors=c_bis, linewidths=0.9, marker=mk,
+                               zorder=5)
                     for i in range(len(bm) - 1):
                         ax.annotate("", xy=(bm[i+1], bc_pct[i+1]),
                                     xytext=(bm[i], bc_pct[i]),
                                     arrowprops=dict(arrowstyle="->", color=c_bis,
-                                                    lw=0.5, alpha=0.6))
+                                                    lw=0.7, alpha=0.75))
 
                 d_adopted = float(d_lmag) if np.isfinite(d_lmag) else np.nan
                 if np.isfinite(d_adopted):
                     ax.axvline(d_adopted, color=c_brk, lw=0.8, ls="--",
-                               label=f"m50 = {d_adopted:.2f} ({tag})",
                                zorder=6, alpha=0.9)
                     ax.scatter([d_adopted], [float(d_ctarget) * 100.0],
                                s=32, marker="D", c=c_brk,
                                edgecolors="white", linewidth=0.4, zorder=7)
+                    # On-line m50 label instead of 6 legend rows: stagger the
+                    # height so labels on close lines do not collide.
+                    _ly = 0.97 - 0.07 * (idx % 3)
+                    _lm_txt = f"{d_adopted:.2f}"
+                    if np.isfinite(d_lmag_err):
+                        _lm_txt += f"$\\pm${float(d_lmag_err):.2f}"
+                    ax.text(
+                        d_adopted, _ly, _lm_txt,
+                        transform=ax.get_xaxis_transform(),
+                        rotation=90, va="top", ha="right", fontsize=7,
+                        color=c_brk,
+                        bbox=dict(boxstyle="round,pad=0.2", facecolor="white",
+                                  alpha=0.75, edgecolor="none"),
+                        zorder=8,
+                    )
         else:
             # --- Single-SNR: original behaviour ---
             snr_label = ""
@@ -5313,30 +6080,49 @@ class Limits:
                 bm, bc, _ = zip(*[(s[0], s[1], s[2]) for s in bracket_steps])
                 bc_percent = np.asarray(bc, float) * 100.0
                 bm = np.asarray(bm, float)
-                ax.scatter(bm, bc_percent, s=14, color=PLOT_COLORS.get('reference', '#0072B2'), alpha=0.8,
+                ax.scatter(bm, bc_percent, s=26, color=PLOT_COLORS.get('reference', '#0072B2'), alpha=0.9,
                            edgecolors="none", label=f"Bracket search{snr_label}", zorder=4)
                 for i in range(len(bm) - 1):
                     ax.annotate("", xy=(bm[i+1], bc_percent[i+1]),
                                 xytext=(bm[i], bc_percent[i]),
                                 arrowprops=dict(arrowstyle="->", color=PLOT_COLORS.get('reference', '#0072B2'),
-                                                lw=0.5, alpha=0.7))
+                                                lw=0.7, alpha=0.75))
 
             if bisect_steps:
                 bm, bc, _ = zip(*[(s[0], s[1], s[2]) for s in bisect_steps])
                 bc_percent = np.asarray(bc, float) * 100.0
                 bm = np.asarray(bm, float)
-                ax.scatter(bm, bc_percent, s=14, color=PLOT_COLORS.get('psf', '#00AA00'), alpha=0.8,
-                           edgecolors="none", label=f"Bisection{snr_label}", zorder=5)
+                ax.scatter(bm, bc_percent, s=26, facecolors="none",
+                           edgecolors=PLOT_COLORS.get('psf', '#00AA00'), linewidths=0.9,
+                           label=f"Bisection{snr_label}", zorder=5)
                 for i in range(len(bm) - 1):
                     ax.annotate("", xy=(bm[i+1], bc_percent[i+1]),
                                 xytext=(bm[i], bc_percent[i]),
                                 arrowprops=dict(arrowstyle="->", color=PLOT_COLORS.get('psf', '#00AA00'),
-                                                lw=0.5, alpha=0.7))
+                                                lw=0.7, alpha=0.75))
 
+            _adopted_err = (
+                float(inject_lmag_err)
+                if inject_lmag_err is not None and np.isfinite(inject_lmag_err)
+                else np.nan
+            )
             if np.isfinite(adopted_mag):
+                if np.isfinite(_adopted_err) and _adopted_err > 0:
+                    ax.axvspan(
+                        adopted_mag - _adopted_err,
+                        adopted_mag + _adopted_err,
+                        color="0.7", alpha=0.25, zorder=0, lw=0,
+                    )
+                    _m50_lab = (
+                        f"Adopted limit m50 = {adopted_mag:.2f} "
+                        f"$\\pm$ {_adopted_err:.2f}{snr_label}"
+                    )
+                else:
+                    _m50_lab = (
+                        f"Adopted limit m50 = {adopted_mag:.2f}{snr_label}"
+                    )
                 ax.axvline(adopted_mag, color="k", lw=0.6, ls="--",
-                           label=f"Adopted limit m50 = {adopted_mag:.2f}{snr_label}",
-                           zorder=6)
+                           label=_m50_lab, zorder=6)
                 try:
                     ax.scatter([adopted_mag], [float(completeness_target) * 100.0],
                                s=28, marker="D", c="k", edgecolors="white",
@@ -5378,13 +6164,19 @@ class Limits:
                 fontsize=9,
                 color="0.45",
             )
+            # Keep the empty panel honest: a default 0-1 axis with a bogus
+            # apparent-magnitude twin reads as if data were plotted.
+            ax.set_xlim(0.0, 1.0)
+            ax.set_ylim(0.0, 100.0)
+            ax.set_xticks([])
+            ax.set_yticks([0, 50, 100])
 
         ax.set_xlabel("Injected Instrumental Magnitude [mag]", fontsize=9)
         ax.set_ylabel("Recovery fraction [%]", fontsize=9)
-            
+
         # Apparent-magnitude secondary axis, if a zeropoint is available.
         secax = None
-        if selected_zeropoint is not None and np.isfinite(
+        if _drew_data and selected_zeropoint is not None and np.isfinite(
             float(selected_zeropoint)
         ):
             # A non-finite zeropoint (fit failed on this field) would
@@ -5402,28 +6194,90 @@ class Limits:
             # The monotonic transform already sets the direction;
             # secax.invert_xaxis() would double-invert it.
 
-        # Legend entries are reordered by role (bracket / bisection / m50)
-        # so that with ncol=3 column-major filling, each column holds one
-        # role and each row one S/N threshold.
-        _hh, _ll = ax.get_legend_handles_labels()
-        if _ll:
-            _role = {"Bracket": 0, "Bisection": 1, "m50": 2, "Adopted": 2}
-            _order = sorted(
-                range(len(_ll)),
-                key=lambda i: _role.get(_ll[i].split(" ")[0], 3),
-            )
+        if multi_snr_details is not None and len(multi_snr_details) > 1:
+            # Compact proxy legend below the axes: one column of threshold
+            # colours plus generic role entries.  Per-threshold m50 values
+            # are annotated on the vlines instead of occupying legend rows.
+            from matplotlib.lines import Line2D
+
+            _handles = []
+            for idx, detail in enumerate(multi_snr_details):
+                d_snr = detail.get("snr_limit")
+                c_brk, _ = _palette[idx % len(_palette)]
+                mk = _markers[idx % len(_markers)]
+                _handles.append(
+                    Line2D(
+                        [0], [0], marker=mk, color="none",
+                        markerfacecolor=c_brk, markeredgecolor="none",
+                        markersize=6,
+                        label=(
+                            f"S/N $\\geq$ {d_snr:.0f}"
+                            if d_snr is not None
+                            else f"#{idx+1}"
+                        ),
+                    )
+                )
+            _role_handles = [
+                Line2D([0], [0], marker="o", color="none",
+                       markerfacecolor="0.35", markeredgecolor="none",
+                       markersize=6, label="Bracket"),
+                Line2D([0], [0], marker="o", color="none",
+                       markerfacecolor="none", markeredgecolor="0.35",
+                       markeredgewidth=0.9, markersize=6, label="Bisection"),
+                Line2D([0], [0], color="0.35", lw=0.8, ls="--",
+                       label="Adopted m50"),
+            ]
+            # Matplotlib fills legends column-major: to get thresholds on
+            # the first row and roles on the second, interleave one role
+            # after each of the first three threshold handles.  Beyond four
+            # thresholds there is no clean 2-row grid, so fall back to
+            # thresholds-first ordering with roles in the last column.
+            _n_thr = len(_handles)
+            if _n_thr <= 4:
+                _ordered = []
+                for _i, _h in enumerate(_handles):
+                    _ordered.append(_h)
+                    if _i < len(_role_handles):
+                        _ordered.append(_role_handles[_i])
+                # Roles outnumber thresholds for n_thr < 3 - keep the rest.
+                _ordered.extend(_role_handles[_n_thr:])
+                _handles = _ordered
+                _ncol = 4 if _n_thr == 4 else 3
+            else:
+                _handles = _handles + _role_handles
+                _ncol = 3
             ax.legend(
-                [_hh[i] for i in _order], [_ll[i] for i in _order],
-                loc="lower left",
-                fontsize=8, frameon=False, ncol=3,
+                handles=_handles,
+                loc="upper center",
+                bbox_to_anchor=(0.5, -0.13),
+                fontsize=8, frameon=False,
+                ncol=_ncol,
                 handlelength=1.5, columnspacing=1.0,
             )
+        else:
+            # Single-threshold legend below the axes: the inside-axes
+            # position collided with the recovery-fraction bars.
+            _hh, _ll = ax.get_legend_handles_labels()
+            if _ll:
+                _role = {"Bracket": 0, "Bisection": 1, "m50": 2, "Adopted": 2}
+                _order = sorted(
+                    range(len(_ll)),
+                    key=lambda i: _role.get(_ll[i].split(" ")[0], 3),
+                )
+                ax.legend(
+                    [_hh[i] for i in _order], [_ll[i] for i in _order],
+                    loc="upper center",
+                    bbox_to_anchor=(0.5, -0.13),
+                    fontsize=8, frameon=False,
+                    ncol=min(3, len(_ll)),
+                    handlelength=1.5, columnspacing=1.0,
+                )
         
         safe_tight_layout(fig, pad=0.8, h_pad=0.6, w_pad=0.6)
         save_loc_png = os.path.join(
             write_dir, f"Completeness_{base}{get_plot_ext(getattr(self, 'input_yaml', None))}"
         )
-        fig.savefig(save_loc_png, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
+        fig.savefig(save_loc_png, dpi=300, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
         plt.close(fig)
 
         # ---- Plot injection recovery vs magnitude (apparent vs instrumental) ----
@@ -5721,7 +6575,7 @@ class Limits:
             )
             ax.text(
                 limit_apparent,
-                0.95,
+                0.97,
                 f"Limiting\n{limit_apparent:.2f}",
                 transform=ax.get_xaxis_transform(),
                 rotation=90,
@@ -5741,9 +6595,12 @@ class Limits:
                 lw=0.5,
                 zorder=20,
             )
+            # Staggered height vs the limiting-magnitude label: when the
+            # transient mag sits near the limit (the common marginal case)
+            # two labels at the same height overlap exactly.
             ax.text(
                 transient_apparent,
-                0.95,
+                0.68,
                 f"Transient\n{transient_apparent:.2f}",
                 transform=ax.get_xaxis_transform(),
                 rotation=90,
@@ -5769,15 +6626,28 @@ class Limits:
             margin = 0.5
             ax.set_xlim(mag_max + margin, mag_min - margin)
             ax.set_ylim(mag_max + margin, mag_min - margin)
-        ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.0),
-                  frameon=False, ncol=2, fontsize=8)
+        # Deterministic legend order (artist order interleaves scatter and
+        # errorbar containers unpredictably): injected populations first,
+        # then calibrators, then the reference locus.
+        _hh, _ll = ax.get_legend_handles_labels()
+        _role = {"Detected": 0, "Non-detected": 1, "Zeropoint": 2,
+                 "Transient": 3, "Expected": 4}
+        _order = sorted(
+            range(len(_ll)),
+            key=lambda i: _role.get(_ll[i].split(" ")[0], 5),
+        )
+        ax.legend(
+            [_hh[i] for i in _order], [_ll[i] for i in _order],
+            loc="lower center", bbox_to_anchor=(0.5, 1.0),
+            frameon=False, ncol=2, fontsize=8,
+        )
         ax.grid(True, linestyle="--", alpha=0.5, zorder=0, lw=0.5)
 
         safe_tight_layout(fig)
         save_path = os.path.join(
             write_dir, f"Injection_Recovery_{base}{get_plot_ext(getattr(self, 'input_yaml', None))}"
         )
-        fig.savefig(save_path, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
+        fig.savefig(save_path, dpi=300, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
         plt.close(fig)
 
         logger.debug("Saved injection recovery plot to %s", save_path)
@@ -5819,6 +6689,7 @@ class Limits:
             image_zeropoint=primary.get("image_zeropoint"),
             snr_limit=primary.get("snr_limit"),
             multi_snr_details=all_details,
+            inject_lmag_err=primary.get("inject_lmag_err"),
         )
         logger.debug("Combined completeness plot saved for %d threshold(s).", len(all_details))
 
@@ -5844,6 +6715,9 @@ class Limits:
         fitted_position=None,
         mask=None,
         target_is_nondetection=None,
+        target_flux=None,
+        target_flux_err=None,
+        target_snr=None,
     ) -> dict:
         """
         Calculate limiting magnitudes for multiple S/N thresholds using injection/recovery.
@@ -5873,6 +6747,13 @@ class Limits:
         target_is_nondetection : optional bool forwarded to
                           ``get_injected_limit``; enables the target-position
                           injection stream for non-detections.
+        target_flux     : optional measured flux (e-/s) at the target
+                          pixel, forwarded to ``get_injected_limit`` for the
+                          total-flux bound on the adopted target depth.
+        target_flux_err : optional 1-sigma error on ``target_flux``,
+                          forwarded for the total-flux bound's error.
+        target_snr      : optional measured S/N at the target pixel,
+                          forwarded for the residual-dominated diagnostic.
 
         Returns
         -------
@@ -5939,6 +6820,9 @@ class Limits:
                     target_is_nondetection=target_is_nondetection,
                     primed_trials=primed_field,
                     primed_target=primed_target,
+                    target_flux=target_flux,
+                    target_flux_err=target_flux_err,
+                    target_snr=target_snr,
                 )
                 if primed_field is None:
                     primed_field = detail.get("trial_products") or None
