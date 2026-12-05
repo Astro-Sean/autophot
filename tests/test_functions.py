@@ -1263,3 +1263,52 @@ def test_simbad_query_retries_once_on_alternate_mirror(monkeypatch):
         ("Vega", "simbad.harvard.edu"),
     ]
     assert Simbad.server == "simbad.harvard.edu"
+
+
+class TestContiguousZeroMask:
+    """Exact-zero pixels are padding only when they form sizeable blocks.
+
+    Scattered real zeros (integer-quantized sky) must not be invalidated,
+    while contiguous SWarp-style padding must be.
+    """
+
+    def test_padding_block_flagged_isolated_zeros_kept(self):
+        from autophot.core.functions import contiguous_zero_mask
+
+        data = np.full((40, 40), 10.0)
+        data[0:10, 0:10] = 0.0  # 100-px padding block
+        data[25, 25] = 0.0  # isolated real zero
+        data[30, 31:33] = 0.0  # 2-px cluster below threshold
+        out = contiguous_zero_mask(data)
+        assert np.all(out[0:10, 0:10])
+        assert not out[25, 25]
+        assert not out[30, 31]
+        assert int(out.sum()) == 100
+
+    def test_small_block_below_threshold_kept(self):
+        from autophot.core.functions import contiguous_zero_mask
+
+        data = np.full((20, 20), 5.0)
+        data[5:8, 5:8] = 0.0  # 9 px < default 25
+        out = contiguous_zero_mask(data)
+        assert not out.any()
+
+    def test_threshold_parameter_respected(self):
+        from autophot.core.functions import contiguous_zero_mask
+
+        data = np.full((20, 20), 5.0)
+        data[5:8, 5:8] = 0.0
+        out = contiguous_zero_mask(data, min_block_px=9)
+        assert int(out.sum()) == 9
+
+    def test_no_zeros_returns_false(self):
+        from autophot.core.functions import contiguous_zero_mask
+
+        data = np.ones((10, 10))
+        assert not contiguous_zero_mask(data).any()
+
+    def test_nans_not_treated_as_zeros(self):
+        from autophot.core.functions import contiguous_zero_mask
+
+        data = np.full((10, 10), np.nan)
+        assert not contiguous_zero_mask(data).any()
