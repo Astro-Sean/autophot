@@ -90,12 +90,14 @@ def _wls_psf_flux(data, psf1, var, min_pix: int = 10):
     """
     Weighted least-squares fit of ``data ~= flux * psf1 + bkg``.
 
-    Returns (flux, flux_err); (nan, nan) on failure or too few valid pixels.
+    Returns (flux, flux_err, reduced_chi2); (nan, nan, nan) on failure or
+    too few valid pixels.  The reduced chi2 lets the shared detection gate
+    apply the same fit-quality veto the production pipeline uses.
     """
     ok = np.isfinite(data) & np.isfinite(psf1) & np.isfinite(var) & (var > 0)
     n_ok = int(np.count_nonzero(ok))
     if n_ok < min_pix:
-        return np.nan, np.nan
+        return np.nan, np.nan, np.nan
     w = 1.0 / var[ok]
     a = np.vstack([psf1[ok].ravel(), np.ones(n_ok)])  # (2, N)
     aw = a * w
@@ -105,11 +107,16 @@ def _wls_psf_flux(data, psf1, var, min_pix: int = 10):
     try:
         cov = np.linalg.pinv(m)
     except Exception:
-        return np.nan, np.nan
+        return np.nan, np.nan, np.nan
     if not np.all(np.isfinite(cov)):
-        return np.nan, np.nan
+        return np.nan, np.nan, np.nan
     theta = cov @ b  # (flux, bkg)
-    return float(theta[0]), float(np.sqrt(max(cov[0, 0], 0.0)))
+    chi2 = np.nan
+    dof = n_ok - 2
+    if dof > 0:
+        resid = data[ok].ravel() - (theta[0] * psf1[ok].ravel() + theta[1])
+        chi2 = float(np.sum(w * resid * resid) / dof)
+    return float(theta[0]), float(np.sqrt(max(cov[0, 0], 0.0))), chi2
 
 
 def _logistic_completeness_mle(mags, detected, m_guess=None):
@@ -483,15 +490,32 @@ def _fake_aperture_worker(args):
     return np.nansum(cutout_e[includ_zip[idx, 0], includ_zip[idx, 1]], axis=1)
 
 
-def _recovered_detection_flags(flux, err, F_amp, snr_thresh, lim_cfg):
+def _recovered_detection_flags(
+    flux,
+    err,
+    F_amp,
+    snr_thresh,
+    lim_cfg,
+    *,
+    phot_cfg=None,
+    gates=None,
+    do_aperture_only=False,
+):
     """
     Recompute the ``_injection_worker`` detection gate for scaled errors.
 
-    The worker's gate is ``S/N >= snr_thresh`` plus positivity/error-validity
-    (and the optional flux-ratio) cuts.  Given the per-trial recovered fluxes
-    and errors, this rebuilds the flag under ``err * scale`` without rerunning
+    The worker's gate is ``decide_detection`` (the production selection
+    function) plus positivity/error-validity (and the optional flux-ratio)
+    cuts.  Given the per-trial recovered fluxes, errors, and gate extras,
+    this rebuilds the flag under ``err * scale`` without rerunning
     photometry -- e.g. err scaled by the empirical calibration factor so the
-    injection gate matches the calibrated S/N used by the real detection flag.
+    injection gate matches the calibrated S/N used by the real detection
+    flag.
+
+    ``gates`` is the per-trial list of gate extras returned by
+    ``_injection_worker`` (``snr``, ``snr_ap``, ``flux_psf``, ``flux_ap``,
+    ``chi2``).  When ``gates`` or ``phot_cfg`` is None the legacy S/N-only
+    gate is applied (kept for callers that never stored extras).
     """
     flux = np.asarray(flux, dtype=float)
     err = np.asarray(err, dtype=float)
@@ -511,11 +535,53 @@ def _recovered_detection_flags(flux, err, F_amp, snr_thresh, lim_cfg):
         ratio = 0.0
     if ratio > 0 and np.isfinite(F_amp) and float(F_amp) > 0:
         ok = ok & (np.abs(flux) <= ratio * abs(float(F_amp)))
-    if bool(lim_cfg.get("recovery_use_absolute_snr", False)):
-        snr_gate = np.abs(snr) >= float(snr_thresh)
-    else:
-        snr_gate = np.isfinite(snr) & (snr >= float(snr_thresh))
-    return np.asarray(ok & snr_gate, dtype=bool)
+    use_absolute_snr = bool(lim_cfg.get("recovery_use_absolute_snr", False))
+
+    if phot_cfg is None or gates is None:
+        # Legacy gate: S/N threshold only (no decide_detection fields).
+        if use_absolute_snr:
+            snr_gate = np.abs(snr) >= float(snr_thresh)
+        else:
+            snr_gate = np.isfinite(snr) & (snr >= float(snr_thresh))
+        return np.asarray(ok & snr_gate, dtype=bool)
+
+    # Full gate: mirror the worker's decide_detection call with the S/N
+    # recomputed under the scaled error.  The AP-rescue S/N uses the
+    # method-consistent scaling: for aperture recovery the aperture error
+    # carries the same scale factor; for PSF recovery the uncal factor
+    # applies only to the PSF columns, so the aperture S/N stays raw.
+    flags = np.zeros(len(flux), dtype=bool)
+    for i in range(len(flux)):
+        if not ok[i]:
+            continue
+        g = gates[i]
+        if not isinstance(g, dict):
+            continue
+        snr_i = snr[i]
+        if use_absolute_snr:
+            snr_i = np.abs(snr_i)
+        snr_ap_i = snr_i if do_aperture_only else g.get("snr_ap", np.nan)
+        det_out = {
+            "snr": snr_i,
+            "snr_ap": snr_ap_i,
+            "flux_psf": g.get("flux_psf", np.nan),
+            "flux_ap": g.get("flux_ap", np.nan),
+            "reduced_chi2": g.get("chi2", np.nan),
+        }
+        inverted = not bool(lim_cfg.get("recovery_require_positive_flux", True))
+        try:
+            flags[i] = bool(
+                decide_detection(
+                    det_out,
+                    phot_cfg,
+                    float(snr_thresh),
+                    bool(do_aperture_only),
+                    inverted,
+                )
+            )
+        except Exception:
+            flags[i] = False
+    return np.asarray(flags, dtype=bool)
 
 
 def _recovery_systematic_flux_err(input_yaml: dict, flux: float) -> float:
@@ -622,7 +688,7 @@ def _injection_worker(args):
             # Reject site if >10% of the PSF's significant support falls on
             # invalid pixels -- recovery would be biased by missing flux.
             if invalid_fraction > 0.1:
-                return False, 0.0, np.nan, np.nan, None
+                return False, 0.0, np.nan, np.nan, None, None
             psf_img = np.asarray(psf_img, dtype=float)
             psf_img[invalid] = 0.0
 
@@ -651,7 +717,7 @@ def _injection_worker(args):
         # All-NaN image: nothing to measure.
         n_finite = int(np.count_nonzero(np.isfinite(new_img)))
         if n_finite == 0:
-            return False, 0.0, np.nan, np.nan, None
+            return False, 0.0, np.nan, np.nan, None, None
 
         # Compute beta using the canonical aperture-based formalism (n=3) so
         # beta thresholds remain comparable across runs/methods.
@@ -668,7 +734,7 @@ def _injection_worker(args):
         area_px = float(mres["area"].iloc[0])
 
         if not (np.isfinite(noise_sky) and noise_sky > 0):
-            return False, 0.0, np.nan, np.nan, None
+            return False, 0.0, np.nan, np.nan, None, None
 
         beta_p = beta_aperture(
             n=beta_n,
@@ -688,6 +754,19 @@ def _injection_worker(args):
         snr_val = np.nan
         flux_hat = np.nan
         flux_err = np.nan
+        chi2_hat = np.nan
+        # Aperture S/N and the empirical correlated-noise factor from the
+        # same Aperture.measure call that gates AP recovery: the shared
+        # detection gate needs the real AP fields (not aliases of the PSF
+        # values) so its consistency/fallback checks can actually fire.
+        snr_ap = float(mres["SNR"].iloc[0]) if "SNR" in mres.columns else np.nan
+        noise_factor_ap = (
+            float(mres["noise_factor"].iloc[0])
+            if "noise_factor" in mres.columns
+            else 1.0
+        )
+        if not (np.isfinite(noise_factor_ap) and noise_factor_ap > 1.0):
+            noise_factor_ap = 1.0
         if method == "PSF":
             try:
                 # Fast PSF-flux estimate using weighted least squares on a local stamp.
@@ -756,7 +835,7 @@ def _injection_worker(args):
 
                 var = np.maximum(var, 1e-30)
 
-                flux_hat, flux_err = _wls_psf_flux(data, psf1, var)
+                flux_hat, flux_err, chi2_hat = _wls_psf_flux(data, psf1, var)
                 if np.isfinite(flux_err) and flux_err > 0:
                     # Use signed S/N: a negative flux_hat (source on sky hole)
                     # must NOT pass the detection threshold >= snr_limit > 0.
@@ -787,16 +866,26 @@ def _injection_worker(args):
                                         float(y0i + dy - y1),
                                         1.0, oversampling,
                                     )
-                                    fh, fe = _wls_psf_flux(data, psf1_d, var)
+                                    fh, fe, c2 = _wls_psf_flux(data, psf1_d, var)
                                     if np.isfinite(fe) and fe > 0 and np.isfinite(fh):
                                         s_d = fh / fe
                                         if s_d > best_snr:
                                             best_snr = s_d
                                             flux_hat, flux_err = fh, fe
+                                            chi2_hat = c2
                                 except Exception:
                                     continue
                         if np.isfinite(best_snr):
                             snr_val = best_snr
+                # Correlated-noise correction: the WLS variance assumes
+                # independent pixels.  The pipeline's empirical noise factor
+                # (measured from empty-aperture scatter on this image) already
+                # corrects the AP path via Aperture.measure; without it the
+                # PSF trial S/N is optimistic on resampled/subtracted images.
+                if np.isfinite(flux_err) and flux_err > 0 and noise_factor_ap > 1.0:
+                    flux_err = float(flux_err) * noise_factor_ap
+                    if np.isfinite(flux_hat):
+                        snr_val = float(flux_hat) / flux_err
             except Exception:
                 snr_val = np.nan
                 flux_err = np.nan
@@ -872,6 +961,14 @@ def _injection_worker(args):
                     i_flux = pnames.index("flux")
                     flux_hat = float(fitted.parameters[i_flux])
                     flux_err = float(getattr(fitted, "stds", np.full_like(fitted.parameters, np.nan))[i_flux])
+                    # Same correlated-noise correction as the PSF path: the
+                    # posterior width assumes independent pixel noise.
+                    if (
+                        np.isfinite(flux_err)
+                        and flux_err > 0
+                        and noise_factor_ap > 1.0
+                    ):
+                        flux_err = float(flux_err) * noise_factor_ap
                     if np.isfinite(flux_hat) and np.isfinite(flux_err) and flux_err > 0:
                         snr_val = float(flux_hat) / flux_err  # signed, consistent with PSF path
                 except Exception:
@@ -891,14 +988,14 @@ def _injection_worker(args):
                 # site near a chip gap where the PSF stamp is bigger than the
                 # aperture disk used for site filtering). Conservative
                 # non-detection; ideally such sites are rejected upstream.
-                return False, beta_p, recovered_flux, recovered_flux_err, None
+                return False, beta_p, recovered_flux, recovered_flux_err, None, None
         else:
             # AP recovery: aperture S/N is the method-consistent detection statistic.
             if not np.isfinite(snr_val):
                 try:
                     snr_val = float(mres["SNR"].iloc[0])
                 except Exception:
-                    return False, beta_p, np.nan, np.nan, None
+                    return False, beta_p, np.nan, np.nan, None, None
             recovered_flux = float(mres["flux_AP"].iloc[0])
             try:
                 recovered_flux_err = float(mres["flux_AP_err"].iloc[0])
@@ -935,6 +1032,29 @@ def _injection_worker(args):
             if np.isfinite(recovered_flux):
                 snr_val = float(recovered_flux) / recovered_flux_err
 
+        # The same budget applies to the aperture S/N used by the shared
+        # gate: production folds it into flux_AP_err, so the AP-rescue and
+        # flux-consistency branches inside decide_detection must see the
+        # systematic-inclusive S/N here too.  Skipping it would let trials
+        # rescue sources the real pipeline rejects (overly deep limit).
+        try:
+            _fae = (
+                float(mres["flux_AP_err"].iloc[0])
+                if "flux_AP_err" in mres.columns
+                else np.nan
+            )
+            _sys_ap = _recovery_systematic_flux_err(input_yaml, flux_ap)
+            if (
+                np.isfinite(flux_ap)
+                and np.isfinite(_fae)
+                and _fae > 0
+                and np.isfinite(_sys_ap)
+                and _sys_ap > 0
+            ):
+                snr_ap = float(flux_ap) / float(np.hypot(_fae, _sys_ap))
+        except Exception:
+            pass
+
         use_absolute_snr = bool(lim_cfg_det.get("recovery_use_absolute_snr", False))
         require_positive_flux = bool(
             lim_cfg_det.get("recovery_require_positive_flux", True)
@@ -944,25 +1064,35 @@ def _injection_worker(args):
         #    the production pipeline applies to the real target
         #    (autophot/core/detection.py), so the measured completeness
         #    answers the same question the light curve is subject to and
-        #    the two implementations cannot drift apart.  Trials do not
-        #    produce reduced_chi2 / mf_snr / prob_detect / empirical FAP /
-        #    centroid separation, so the rescue branches and vetoes inside
-        #    decide_detection cannot fire here; the net effect is that
-        #    production detects slightly deeper than the limit suggests
-        #    (conservative direction).  Negative-injection experiments
-        #    (recovery_require_positive_flux=false) map onto the inverted-
-        #    fit sign convention, which skips the positive-flux criterion.
+        #    the two implementations cannot drift apart.  The fields are the
+        #    REAL per-method measurements: the aperture S/N and aperture
+        #    flux come from the Aperture.measure call above, the PSF flux
+        #    from the WLS/MCMC fit, and the fit quality from the WLS
+        #    residuals - so the chi2 veto, the PSF/AP sign-consistency
+        #    check, and the AP-SNR rescue branch inside decide_detection
+        #    can actually fire in trials instead of being short-circuited
+        #    by aliased fields.  Branches that need image-level products a
+        #    trial cannot produce (mf_snr/prob_detect rescue, empirical
+        #    FAP, centroid separation) still cannot fire here; the net
+        #    direction of that residual gap is bounded, not guaranteed
+        #    conservative (the FAP veto removes marginal production
+        #    detections the trial would count).  Negative-injection
+        #    experiments (recovery_require_positive_flux=false) map onto
+        #    the inverted-fit sign convention, which skips the positive-
+        #    flux criterion.
+        _do_ap_only = method == "AP"
         det_output = {
             "snr": np.abs(snr_val) if use_absolute_snr else snr_val,
-            "snr_ap": np.abs(snr_val) if use_absolute_snr else snr_val,
-            "flux_psf": recovered_flux,
-            "flux_ap": recovered_flux,
+            "snr_ap": np.abs(snr_ap) if use_absolute_snr else snr_ap,
+            "flux_psf": flux_hat if method in ("PSF", "EMCEE") else np.nan,
+            "flux_ap": flux_ap,
+            "reduced_chi2": chi2_hat,
         }
         det_shared = decide_detection(
             det_output,
             input_yaml.get("photometry") or {},
             effective_snr_limit,
-            False,
+            _do_ap_only,
             not require_positive_flux,
         )
         # Explicit finite/positive flux requirement: the shared gate only
@@ -993,12 +1123,22 @@ def _injection_worker(args):
             det_flux_consistent = abs(recovered_flux) <= max_flux_ratio * abs(expected_flux)
 
         detected = det_shared and det_flux and det_flux_err and det_flux_consistent
-        return detected, beta_p, recovered_flux, recovered_flux_err, None
+        # Gate extras let callers rebuild this flag under a rescaled error
+        # (calibrated-S/N gate, alternate S/N thresholds) without rerunning
+        # photometry, via _recovered_detection_flags.
+        gate_extras = {
+            "snr": det_output["snr"],
+            "snr_ap": det_output["snr_ap"],
+            "flux_psf": det_output["flux_psf"],
+            "flux_ap": det_output["flux_ap"],
+            "chi2": det_output["reduced_chi2"],
+        }
+        return detected, beta_p, recovered_flux, recovered_flux_err, None, gate_extras
 
     except Exception as exc:
         # Surface the error instead of failing silently -- a systematic failure
         # (e.g. a photutils API change) otherwise reads as 0% completeness.
-        return False, 0.0, np.nan, np.nan, f"{type(exc).__name__}: {exc}"
+        return False, 0.0, np.nan, np.nan, f"{type(exc).__name__}: {exc}", None
 
 
 # ===========================================================================
@@ -1161,6 +1301,9 @@ class Limits:
         avoid_positions=None,
         fitted_position=None,
         mask=None,
+        target_is_nondetection: bool | None = None,
+        primed_trials: dict | None = None,
+        primed_target: dict | None = None,
     ) -> float:
         """
         Bracket-and-bisect search for the limiting magnitude by injecting
@@ -1193,6 +1336,23 @@ class Limits:
                           footprints).  Injection sites whose aperture disk
                           overlaps a masked pixel are rejected, so trials
                           are never placed on real bright flux.
+        target_is_nondetection : optional bool from the caller.  When the
+                          target's measured S/N is below the detection gate
+                          (a non-detection), the exact target position is a
+                          legitimate injection site: the pixel carries only
+                          sky and noise, so injecting there measures depth
+                          AT the requested position rather than only in the
+                          surrounding annulus.  None leaves the decision to
+                          ``limiting_magnitude.inject_at_target``; a True
+                          value also requires the config to allow it.
+        primed_trials   : optional {mag_key: (expected_flux, fluxes, errs,
+                          gates)} trial products from a previous call on the
+                          same image/PSF/config.  Cached magnitudes are
+                          re-gated under this call's S/N threshold without
+                          rerunning photometry (used by the multi-S/N path
+                          so different thresholds share one site draw).
+        primed_target   : same as ``primed_trials`` but for the
+                          target-position trial stream.
 
         Returns
         -------
@@ -2485,6 +2645,24 @@ class Limits:
             )
 
             if recovery_method in ("PSF", "EMCEE"):
+                if recovery_method == "PSF":
+                    # Estimator bound: the trial fits flux+background at a
+                    # FIXED centroid (2-param WLS); the production PSF fit
+                    # also fits the centroid, so at equal flux the
+                    # production error is larger and its S/N lower.  The
+                    # PSF-path limit is therefore a forced-photometry bound:
+                    # real blind-detection completeness is <= what is
+                    # reported.  recovery_fit_centroid=true approximates the
+                    # production fitter at some cost; EMCEE marginalises
+                    # over the centroid and needs no such caveat.
+                    logger.info(
+                        "PSF recovery uses a fixed-centroid WLS flux fit; "
+                        "the production PSF fitter also fits the centroid, "
+                        "so the reported limit is a forced-photometry bound "
+                        "(real detection completeness may be lower). "
+                        "recovery_fit_centroid or EMCEE recovery closes "
+                        "this gap."
+                    )
                 # Total-flux convention: inst_mag_psf and the PSF zeropoint are
                 # on the *total* PSF flux scale (model.flux integrates over the
                 # whole profile), so the unit-flux reference is the full
@@ -2949,25 +3127,69 @@ class Limits:
             # created a Pool() per magnitude evaluation.
             # =================================================================
 
-            def run_trials_at_mag(m: float, redo: int = None, pool=None, *, return_flags: bool = False):
+            def run_trials_at_mag(
+                m: float,
+                redo: int = None,
+                pool=None,
+                *,
+                return_flags: bool = False,
+                stream: str = "field",
+                piggyback: bool = True,
+            ):
                 """
-                Inject at *m* at all pre-jittered sites and return summary statistics.
+                Inject at *m* and return summary statistics.
 
-                Jittering is done during quiet-site selection, so the positions in
-                _x_inj_all/_y_inj_all are already the final trial positions.
+                ``stream="field"`` injects at the pre-jittered annulus sites
+                (_x_inj_all/_y_inj_all); ``stream="target"`` repeats the
+                trial at the target pixel itself (only meaningful for a
+                non-detection, where that pixel carries no real source).
+                The two streams keep separate caches: the field stream
+                measures completeness over the local site distribution,
+                the target stream measures it at the requested position.
 
                 Per-trial detection flags are retained in ``_flag_cache``
                 (n_sites x n_reps bools per magnitude -- negligible) so the
                 post-search logistic fit and site-bootstrap uncertainty need
-                no extra photometry trials.
+                no extra photometry trials.  Raw trial products
+                (fluxes/errs/gate extras) live in ``_fe_cache`` so the gate
+                can be re-evaluated under a rescaled error or a different
+                S/N threshold without rerunning photometry.
                 """
+                if stream == "target":
+                    _t_cache = _target_trial_cache
+                    _f_cache = _target_flag_cache
+                    _e_cache = _target_fe_cache
+                    x_inj_all = _target_x_arr
+                    y_inj_all = _target_y_arr
+                    reps_default = _target_n_reps
+                else:
+                    _t_cache = _trial_cache
+                    _f_cache = _flag_cache
+                    _e_cache = _fe_cache
+                    x_inj_all = _x_inj_all
+                    y_inj_all = _y_inj_all
+                    reps_default = int(redo_default)
+
+                # Field evaluations piggyback the target stream so every
+                # magnitude on the field search grid also gets a target-
+                # position completeness estimate (cheap: one position,
+                # n_reps draws).
+                if (
+                    stream == "field"
+                    and piggyback
+                    and _target_stream_on
+                ):
+                    run_trials_at_mag(
+                        m, pool=pool, stream="target", piggyback=False
+                    )
+
                 # Repetitions: rep 0 injects at the site position; later reps
                 # take a deterministic sub-pixel offset and an independent
                 # Poisson seed, so each rep is a fresh realization rather
                 # than an identical copy.  All draws are seeded from
                 # _seed_base, preserving rng_seed reproducibility.
                 n_reps = (
-                    max(1, int(redo)) if redo is not None else int(redo_default)
+                    max(1, int(redo)) if redo is not None else reps_default
                 )
 
                 # Full precision key: bisection evaluates nearby magnitudes.
@@ -2975,20 +3197,54 @@ class Limits:
                 # them as floats; a cached entry is only reused when its
                 # flag count matches the requested rep count.
                 cache_key = f"{m:.12f}"
-                if cache_key in _trial_cache:
-                    _cached_flags = _flag_cache.get(cache_key)
-                    _n_expect = len(_x_inj_all) * n_reps
+                if cache_key in _t_cache:
+                    _cached_flags = _f_cache.get(cache_key)
+                    _n_expect = len(x_inj_all) * n_reps
                     if (
                         _cached_flags is not None
                         and len(_cached_flags) == _n_expect
                     ):
                         if not return_flags:
-                            return _trial_cache[cache_key]
-                        return (*_trial_cache[cache_key], _cached_flags)
+                            return _t_cache[cache_key]
+                        return (*_t_cache[cache_key], _cached_flags)
+
+                # Raw-product fallback: entries already in the raw-product
+                # cache (primed by a previous call, or stored by a fresh
+                # run whose rep count no longer matches the request) are
+                # re-gated under this call's threshold/config instead of
+                # rerunning photometry.
+                _row = _e_cache.get(cache_key)
+                if _row is not None:
+                    _ef, _fl, _fe = _row[0], _row[1], _row[2]
+                    _gx = _row[3] if len(_row) > 3 else None
+                    det_flags = _recovered_detection_flags(
+                        _fl,
+                        _fe * _gate_err_scale["k"],
+                        _ef,
+                        snr_limit,
+                        lim_cfg,
+                        phot_cfg=local_input_yaml.get("photometry") or {},
+                        gates=_gx,
+                        do_aperture_only=(
+                            str(recovery_method).strip().upper() == "AP"
+                        ),
+                    )
+                    det_rate = (
+                        float(det_flags.mean()) if len(det_flags) else 0.0
+                    )
+                    _res = (
+                        det_rate,
+                        np.nan,
+                        float(np.nanmedian(_fl)) if len(_fl) else np.nan,
+                        float(np.nanmedian(_fe)) if len(_fe) else np.nan,
+                    )
+                    _t_cache[cache_key] = _res
+                    _f_cache[cache_key] = det_flags
+                    if not return_flags:
+                        return _res
+                    return (*_res, det_flags)
 
                 F = flux_for_mag(m)
-                x_inj_all = _x_inj_all
-                y_inj_all = _y_inj_all
 
                 # Recovered-quantity reference for the flux-ratio gate, on the
                 # same scale as what the method reports: the ePSF amplitude
@@ -3002,6 +3258,10 @@ class Limits:
                     lim_cfg.get("injection_jitter_pix", 0.5)
                 )
                 _m_key = int(round(float(m) * 1e6)) & 0x3FFFFFFF
+                if stream == "target":
+                    # Stream salt: target trials reuse task index 0..n_reps-1,
+                    # which collides with field site-0 draws at the same m.
+                    _m_key ^= 0x2AAAAAAA
                 task_specs = []
                 for n in range(len(x_inj_all)):
                     for r in range(n_reps):
@@ -3054,6 +3314,10 @@ class Limits:
                 betas = np.array([r[1] for r in results], dtype=float)
                 recovered_fluxes = np.array([r[2] for r in results], dtype=float)
                 recovered_flux_errs = np.array([r[3] for r in results], dtype=float)
+                gate_extras = [
+                    r[5] if len(r) > 5 and isinstance(r[5], dict) else None
+                    for r in results
+                ]
 
                 # Calibrated-gate mode: rebuild the detection flag under
                 # errors inflated by the empirical calibration factor so the
@@ -3067,6 +3331,9 @@ class Limits:
                         expected_flux,
                         snr_limit,
                         lim_cfg,
+                        phot_cfg=local_input_yaml.get("photometry") or {},
+                        gates=gate_extras,
+                        do_aperture_only=(str(recovery_method).strip().upper() == "AP"),
                     )
 
                 # Collect (true, measured, err) per trial for the empirical
@@ -3101,14 +3368,19 @@ class Limits:
                 _n_det = int(det_flags.sum())
                 _n_tot = len(det_flags)
                 logger.debug(
-                    "inject m=%+7.3f -> %5.1f%%  (%d/%d detected)",
+                    "inject m=%+7.3f -> %5.1f%%  (%d/%d detected)%s",
                     m,
                     100.0 * _rate,
                     _n_det,
                     _n_tot,
+                    "  [target]" if stream == "target" else "",
                 )
                 _inject_probe_rows.append(
-                    (f"{m:+.3f}", str(_n_tot), f"{100.0 * _rate:.1f}")
+                    (
+                        f"{m:+.3f}" + ("T" if stream == "target" else ""),
+                        str(_n_tot),
+                        f"{100.0 * _rate:.1f}",
+                    )
                 )
 
                 det_rate = float(det_flags.mean()) if len(det_flags) else 0.0
@@ -3116,12 +3388,13 @@ class Limits:
                 flux_med = float(np.nanmedian(recovered_fluxes)) if recovered_fluxes.size else np.nan
                 flux_err_med = float(np.nanmedian(recovered_flux_errs)) if recovered_flux_errs.size else np.nan
 
-                _trial_cache[cache_key] = (det_rate, beta_med, flux_med, flux_err_med)
-                _flag_cache[cache_key] = det_flags
-                _fe_cache[cache_key] = (
+                _t_cache[cache_key] = (det_rate, beta_med, flux_med, flux_err_med)
+                _f_cache[cache_key] = det_flags
+                _e_cache[cache_key] = (
                     float(expected_flux),
                     recovered_fluxes,
                     recovered_flux_errs,
+                    gate_extras,
                 )
                 if return_flags:
                     return det_rate, beta_med, flux_med, flux_err_med, det_flags
@@ -3151,6 +3424,107 @@ class Limits:
             # empirical uncertainty-calibration factor once the search has
             # collected enough trials to measure it.
             _gate_err_scale = {"k": 1.0}
+
+            # Target-position stream: when the target is a non-detection its
+            # pixel carries only sky+noise, so injecting there measures the
+            # depth at the requested position rather than only over the
+            # annulus (where host gradients / subtraction residuals make the
+            # median site noise a biased proxy for the target pixel).  The
+            # field stream stays the generic-depth measurement; both are
+            # reported separately downstream.
+            _target_trial_cache: dict[str, tuple] = {}
+            _target_flag_cache: dict[str, np.ndarray] = {}
+            _target_fe_cache: dict[str, tuple] = {}
+
+            _inj_at_tgt = lim_cfg.get("inject_at_target", "auto")
+            _tgt_allowed = str(_inj_at_tgt).strip().lower() not in (
+                "false", "0", "off", "no",
+            )
+            if target_is_nondetection is None:
+                # Caller did not classify the target: run the stream when
+                # the config does not explicitly disable it.
+                _target_stream_on = _tgt_allowed
+            else:
+                _target_stream_on = bool(target_is_nondetection) and _tgt_allowed
+
+            _target_x_arr = np.asarray([cutout_cx], dtype=float)
+            _target_y_arr = np.asarray([cutout_cy], dtype=float)
+            try:
+                _tnr = lim_cfg.get("inject_target_n_reps", None)
+                _target_n_reps = (
+                    4 * max(1, int(redo_default))
+                    if _tnr is None or int(_tnr) <= 0
+                    else int(_tnr)
+                )
+            except (TypeError, ValueError):
+                _target_n_reps = 4 * max(1, int(redo_default))
+            _target_n_reps = max(1, min(_target_n_reps, 200))
+            if _target_stream_on:
+                _t_margin = float(np.ceil(fwhm))
+                _t_ok = (
+                    cutout_cx >= _t_margin
+                    and cutout_cx <= W_final - 1 - _t_margin
+                    and cutout_cy >= _t_margin
+                    and cutout_cy <= H_final - 1 - _t_margin
+                )
+                if not _t_ok:
+                    _target_stream_on = False
+                    logger.warning(
+                        "Target-position injection disabled: target pixel "
+                        "lies within one FWHM of the cutout edge."
+                    )
+                else:
+                    logger.info(
+                        "Target-position injection stream enabled "
+                        "(%d reps/magnitude at %.1f, %.1f).",
+                        _target_n_reps, cutout_cx, cutout_cy,
+                    )
+
+            # Primed trial products from a previous call on the same
+            # image/PSF/config (multi-S/N driver): seed the raw-product
+            # caches so those magnitudes are re-gated under this call's
+            # S/N threshold instead of re-running photometry.  The site
+            # selection is deterministic for a fixed cutout/config, so the
+            # primed trials ran at the same positions this call would draw
+            # -- thresholds are compared on identical realizations.
+            def _prime_stream(_fe_dst, _t_dst, _f_dst, _src):
+                for _pk, _row in _src.items():
+                    if _pk in _fe_dst:
+                        continue
+                    _fe_dst[_pk] = _row
+                    _ef, _fl, _fe = _row[0], _row[1], _row[2]
+                    _gx = _row[3] if len(_row) > 3 else None
+                    _nf = _recovered_detection_flags(
+                        _fl,
+                        _fe,
+                        _ef,
+                        snr_limit,
+                        lim_cfg,
+                        phot_cfg=local_input_yaml.get("photometry") or {},
+                        gates=_gx,
+                        do_aperture_only=(
+                            str(recovery_method).strip().upper() == "AP"
+                        ),
+                    )
+                    _f_dst[_pk] = _nf
+                    _t_dst[_pk] = (
+                        float(_nf.mean()) if len(_nf) else 0.0,
+                        np.nan,
+                        float(np.nanmedian(_fl)) if len(_fl) else np.nan,
+                        float(np.nanmedian(_fe)) if len(_fe) else np.nan,
+                    )
+
+            if primed_trials:
+                _prime_stream(
+                    _fe_cache, _trial_cache, _flag_cache, primed_trials
+                )
+            if primed_target:
+                _prime_stream(
+                    _target_fe_cache,
+                    _target_trial_cache,
+                    _target_flag_cache,
+                    primed_target,
+                )
 
             # Per-trial (true_flux, measured_flux, measured_err) samples for the
             # empirical uncertainty calibration.  The true value lives on the
@@ -3443,18 +3817,42 @@ class Limits:
                         _trial_cache_raw = dict(_trial_cache)
                         _bisect_len_raw = len(bisect_steps)
                         _gate_err_scale["k"] = _snr_gate_factor
-                        for _key, (_F, _fl, _fe) in list(_fe_cache.items()):
+                        for _key, _row in list(_fe_cache.items()):
+                            _F, _fl, _fe = _row[0], _row[1], _row[2]
+                            _gx = _row[3] if len(_row) > 3 else None
                             _nf = _recovered_detection_flags(
                                 _fl,
                                 _fe * _snr_gate_factor,
                                 _F,
                                 snr_limit,
                                 lim_cfg,
+                                phot_cfg=local_input_yaml.get("photometry") or {},
+                                gates=_gx,
+                                do_aperture_only=(str(recovery_method).strip().upper() == "AP"),
                             )
                             _flag_cache[_key] = _nf
                             _r0 = _trial_cache.get(_key)
                             if _r0 is not None:
                                 _trial_cache[_key] = (
+                                    float(_nf.mean()), _r0[1], _r0[2], _r0[3],
+                                )
+                        for _key, _row in list(_target_fe_cache.items()):
+                            _F, _fl, _fe = _row[0], _row[1], _row[2]
+                            _gx = _row[3] if len(_row) > 3 else None
+                            _nf = _recovered_detection_flags(
+                                _fl,
+                                _fe * _snr_gate_factor,
+                                _F,
+                                snr_limit,
+                                lim_cfg,
+                                phot_cfg=local_input_yaml.get("photometry") or {},
+                                gates=_gx,
+                                do_aperture_only=(str(recovery_method).strip().upper() == "AP"),
+                            )
+                            _target_flag_cache[_key] = _nf
+                            _r0 = _target_trial_cache.get(_key)
+                            if _r0 is not None:
+                                _target_trial_cache[_key] = (
                                     float(_nf.mean()), _r0[1], _r0[2], _r0[3],
                                 )
 
@@ -3858,12 +4256,186 @@ class Limits:
                         "Uncertainty calibration skipped: %s", _uncal_exc
                     )
 
+            # ---- Target-position depth ------------------------------------
+            # The target stream ran at every field-search magnitude, so its
+            # flag cache holds a full completeness curve at the target pixel.
+            # Interpolate the completeness_target crossing the same way the
+            # field crossing is interpolated (linear in completeness between
+            # the straddling pair nearest the crossing).
+            inject_lmag_target = np.nan
+            inject_lmag_err_target = np.nan
+            inject_lmag_target_n = 0
+            if _target_stream_on and _target_flag_cache:
+                try:
+                    _tc = {
+                        float(kk): float(np.asarray(v, dtype=bool).mean())
+                        for kk, v in _target_flag_cache.items()
+                    }
+                    _tms = sorted(_tc)
+                    _tpairs = [
+                        (a, b)
+                        for a, b in zip(_tms, _tms[1:])
+                        if _tc[a] >= completeness_target > _tc[b]
+                    ]
+                    if _tpairs:
+                        lo_t, hi_t = min(
+                            _tpairs,
+                            key=lambda ab: abs(
+                                0.5 * (ab[0] + ab[1]) - inject_lmag
+                            )
+                            if np.isfinite(inject_lmag)
+                            else ab[1] - ab[0],
+                        )
+                        lo_c, hi_c = _tc[lo_t], _tc[hi_t]
+                        denom = hi_c - lo_c
+                        w_t = (
+                            float(
+                                np.clip(
+                                    (completeness_target - lo_c) / denom,
+                                    0.0,
+                                    1.0,
+                                )
+                            )
+                            if denom > 0
+                            else 0.5
+                        )
+                        inject_lmag_target = float(
+                            lo_t + w_t * (hi_t - lo_t)
+                        )
+                        inject_lmag_target_n = int(
+                            len(_target_flag_cache[f"{lo_t:.12f}"])
+                        )
+                        if inject_lmag_target_n > 0 and denom > 0:
+                            s_lo = np.sqrt(
+                                max(lo_c * (1 - lo_c) / inject_lmag_target_n, 0)
+                            )
+                            s_hi = np.sqrt(
+                                max(hi_c * (1 - hi_c) / inject_lmag_target_n, 0)
+                            )
+                            s_w = np.sqrt(
+                                ((1.0 - w_t) * s_lo / denom) ** 2
+                                + (w_t * s_hi / denom) ** 2
+                            )
+                            inject_lmag_err_target = float(
+                                abs(hi_t - lo_t) * s_w
+                            )
+                    else:
+                        # No straddle: completeness at the faintest evaluated
+                        # magnitude is already below target, or the curve is
+                        # non-monotone at one position.  The bound is the
+                        # shallow end of the evaluated grid.
+                        if _tms:
+                            inject_lmag_target = float(_tms[-1])
+                            inject_lmag_target_n = int(
+                                len(_target_flag_cache[f"{_tms[-1]:.12f}"])
+                            )
+                except Exception:
+                    inject_lmag_target = np.nan
+                if np.isfinite(inject_lmag_target):
+                    _dmsg = (
+                        "Target-position depth: m50=%.4f over %d trials/mag "
+                        "(field-annulus m50=%.4f)."
+                    )
+                    logger.info(
+                        _dmsg,
+                        inject_lmag_target,
+                        inject_lmag_target_n,
+                        float(inject_lmag)
+                        if np.isfinite(inject_lmag)
+                        else np.nan,
+                    )
+                    if (
+                        np.isfinite(inject_lmag)
+                        and (inject_lmag - inject_lmag_target) > 0.25
+                    ):
+                        logger.warning(
+                            "Target-position depth is %.2f mag SHALLOWER "
+                            "than the annulus median: the local noise at "
+                            "the target pixel exceeds the typical site "
+                            "noise (host gradient or subtraction residual). "
+                            "The annulus value would overstate the depth a "
+                            "source at the requested position can reach.",
+                            inject_lmag - inject_lmag_target,
+                        )
+                    elif (
+                        np.isfinite(inject_lmag)
+                        and (inject_lmag_target - inject_lmag) > 0.25
+                    ):
+                        logger.info(
+                            "Target-position depth is %.2f mag DEEPER than "
+                            "the annulus median: the target pixel is "
+                            "quieter than the typical site.",
+                            inject_lmag_target - inject_lmag,
+                        )
+
+            # Which depth the reported limit adopts.  For a non-detection
+            # the science question is "how deep at the transient's pixel",
+            # so the target stream (when it produced a crossing) is the
+            # primary number; the annulus value stays in the details as the
+            # field depth.  inject_prefer_target_depth=false keeps the
+            # legacy annulus-median semantics.
+            _prefer_target = bool(
+                lim_cfg.get("inject_prefer_target_depth", True)
+            )
+            if (
+                _prefer_target
+                and np.isfinite(inject_lmag_target)
+                and inject_lmag_target_n
+                >= int(lim_cfg.get("inject_target_min_trials", 8))
+            ):
+                inject_lmag_field = float(inject_lmag)
+                inject_lmag_err_field = inject_lmag_err
+                inject_lmag = inject_lmag_target
+                # The adopted error must come from the target stream's own
+                # binomial interpolation (fewer, correlated trials at one
+                # position), not the annulus estimate.
+                inject_lmag_err = (
+                    inject_lmag_err_target
+                    if np.isfinite(inject_lmag_err_target)
+                    else np.nan
+                )
+            else:
+                inject_lmag_field = np.nan
+                inject_lmag_err_field = np.nan
+
             # The limiting magnitude is already exposure-time-normalized via flux_for_mag
             result_mag = float(inject_lmag)
             if _return_details:
                 return {
                     "inject_lmag": result_mag,
                     "inject_lmag_err": float(inject_lmag_err) if np.isfinite(inject_lmag_err) else np.nan,
+                    # Dual-depth reporting: the annulus median (field depth)
+                    # vs the completeness crossing at the target pixel.
+                    # inject_lmag adopts the target depth when the target
+                    # stream ran and produced enough trials.
+                    "inject_lmag_field": (
+                        float(inject_lmag)
+                        if not np.isfinite(inject_lmag_field)
+                        else float(inject_lmag_field)
+                    ),
+                    "inject_lmag_target": (
+                        float(inject_lmag_target)
+                        if np.isfinite(inject_lmag_target)
+                        else np.nan
+                    ),
+                    "inject_lmag_err_target": (
+                        float(inject_lmag_err_target)
+                        if np.isfinite(inject_lmag_err_target)
+                        else np.nan
+                    ),
+                    "inject_lmag_err_field": (
+                        float(inject_lmag_err_field)
+                        if np.isfinite(inject_lmag_err_field)
+                        else np.nan
+                    ),
+                    "inject_lmag_target_n": int(inject_lmag_target_n),
+                    "target_stream_on": bool(_target_stream_on),
+                    # Raw per-magnitude trial products so a later call on
+                    # the same image/PSF can re-gate them under a different
+                    # S/N threshold without rerunning photometry
+                    # (multi-S/N driver).
+                    "trial_products": dict(_fe_cache),
+                    "target_trial_products": dict(_target_fe_cache),
                     "bracket_steps": bracket_steps,
                     "bisect_steps": bisect_steps,
                     "completeness_target": completeness_target,
@@ -5300,6 +5872,7 @@ class Limits:
         avoid_positions=None,
         fitted_position=None,
         mask=None,
+        target_is_nondetection=None,
     ) -> dict:
         """
         Calculate limiting magnitudes for multiple S/N thresholds using injection/recovery.
@@ -5326,6 +5899,9 @@ class Limits:
                           target position; diagnostic-plot marker only
         mask            : optional full-frame boolean exclusion mask forwarded
                           to ``get_injected_limit`` (True = contaminated pixel)
+        target_is_nondetection : optional bool forwarded to
+                          ``get_injected_limit``; enables the target-position
+                          injection stream for non-detections.
 
         Returns
         -------
@@ -5358,7 +5934,15 @@ class Limits:
         results = {}
         # Collect per-threshold details for the combined completeness plot
         all_details = []
-        
+        # Reuse the first call's raw trial products for later thresholds:
+        # site selection is deterministic for a fixed cutout/config, so
+        # priming re-gates the SAME injected realizations under each new
+        # S/N threshold instead of drawing fresh sites.  Comparisons
+        # between thresholds then reflect the gate difference, not a
+        # different Monte-Carlo draw, and repeated photometry is skipped.
+        primed_field = None
+        primed_target = None
+
         # One limiting magnitude per S/N threshold; individual plots are
         # suppressed because a single combined plot is drawn at the end.
         for snr in snr_thresholds:
@@ -5381,7 +5965,13 @@ class Limits:
                     avoid_positions=avoid_positions,
                     fitted_position=fitted_position,
                     mask=mask,
+                    target_is_nondetection=target_is_nondetection,
+                    primed_trials=primed_field,
+                    primed_target=primed_target,
                 )
+                if primed_field is None:
+                    primed_field = detail.get("trial_products") or None
+                    primed_target = detail.get("target_trial_products") or None
                 limit = detail["inject_lmag"]
                 all_details.append(detail)
                 # Normalize the key to float so [3, 5] and [3.0, 5.0] produce
