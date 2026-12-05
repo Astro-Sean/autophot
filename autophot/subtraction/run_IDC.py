@@ -4567,9 +4567,36 @@ class ImageDistortionCorrector:
                                 "the minimum SCAMP distortion degree; retaining SCAMP+SWarp "
                                 "instead of switching alignment methods."
                             )
+                            # The aligned products still live inside the
+                            # aligned_sci_*/aligned_ref_* working dirs, which the
+                            # function-level finally removes on return.  Move
+                            # them onto the stable in-place paths first - same
+                            # convention as the normal success path (aligned
+                            # image overwrites the input paths atomically).
+                            for _lbl, _src, _dst in (
+                                ("reference", aligned_ref, reference_image),
+                                ("science", aligned_sci, science_image),
+                            ):
+                                _tmp = f"{_dst}.part-{os.getpid()}"
+                                try:
+                                    shutil.copy2(str(_src), _tmp)
+                                    os.replace(_tmp, str(_dst))
+                                except Exception as _mv_e:
+                                    try:
+                                        if os.path.isfile(_tmp):
+                                            os.remove(_tmp)
+                                    except OSError:
+                                        pass
+                                    self.logger.error(
+                                        "Could not move retained SCAMP+SWarp %s "
+                                        "product to %s: %s",
+                                        _lbl, _dst, _mv_e,
+                                    )
+                                    raise
+                                invalidate_fits_cache(str(_dst))
                             return {
-                                "science_aligned": str(aligned_sci),
-                                "reference_aligned": str(aligned_ref),
+                                "science_aligned": str(science_image),
+                                "reference_aligned": str(reference_image),
                                 "science_resampling_method": sci_resampling_method,
                                 "reference_resampling_method": ref_resampling_method,
                                 "science_undersampled": sci_is_undersampled,
