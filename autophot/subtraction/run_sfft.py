@@ -49,6 +49,7 @@ from ..core.functions import (
     set_size,
     safe_fits_write,
     border_msg,
+    contiguous_zero_mask,
 )
 
 import numpy as np
@@ -211,6 +212,68 @@ def _remask_diff_fits(fits_path: str, invalid_mask: np.ndarray) -> Tuple[int, in
         hdul[0].data = work.astype(out_dtype, copy=False)
         hdul.flush()
     return n_new, int(np.count_nonzero(~np.isfinite(work)))
+
+
+def _achievable_finite_floor(frac_invalid_input: float) -> float:
+    """Lowest finite fraction a healthy difference image may reach.
+
+    A diff can be finite on at most ``1 - frac_invalid_input`` of the
+    frame.  The tolerance below that bound scales with coverage: a fixed
+    5-percentage-point margin would tolerate ~20% relative loss at 23%
+    achievable coverage but only ~5% near full coverage.  The 5% absolute
+    floor remains as a sanity bound for near-empty diffs.
+    """
+    achievable = 1.0 - float(frac_invalid_input)
+    return max(0.05, achievable - min(0.05, 0.2 * achievable))
+
+
+def _validate_diff_product(
+    path: Optional[str],
+    expected_shape: Tuple[int, int],
+    frac_invalid_input: float,
+) -> float:
+    """Raise when a produced difference image is absent or degenerate.
+
+    The difference may legitimately be NaN where the inputs were invalid,
+    so the finite-fraction floor is derived from the input invalid
+    fraction rather than a hard 100%.  ``frac_invalid_input`` should be
+    the union of the invalid fractions over all inputs (no-data pixels
+    plus any mask the diff will be blanked by), since a diff can be
+    finite on at most ``1 - frac_invalid_input`` of the frame.
+
+    The floor must stay below that achievable coverage with a small
+    margin for pixels SFFT itself leaves NaN - a fixed minimum such as
+    25% is unreachable once the inputs are more than ~70% invalid and
+    would reject a perfect subtraction.
+    """
+    if not path or not os.path.isfile(path):
+        raise RuntimeError("SFFT returned without writing the difference image.")
+    with fits.open(path, memmap=False) as _hdl:
+        _d = np.asarray(_hdl[0].data, dtype=float)
+    if _d.shape != expected_shape:
+        raise RuntimeError(
+            f"Difference image shape {_d.shape} does not match the input "
+            f"grid {expected_shape}."
+        )
+    _fin = np.isfinite(_d)
+    _n_fin = int(_fin.sum())
+    if _n_fin < 100:
+        raise RuntimeError(
+            "Difference image has fewer than 100 finite pixels; subtraction failed."
+        )
+    _fin_frac = float(_n_fin) / float(_d.size)
+    _floor = _achievable_finite_floor(frac_invalid_input)
+    if _fin_frac < _floor:
+        raise RuntimeError(
+            f"Difference image is only {_fin_frac * 100:.1f}% finite "
+            f"(floor {_floor * 100:.1f}%); subtraction failed."
+        )
+    _std = float(np.std(_d[_fin]))
+    if not (np.isfinite(_std) and _std > 0.0):
+        raise RuntimeError(
+            "Difference image is constant or all-NaN; subtraction failed."
+        )
+    return _fin_frac
 
 
 def _resolve_kernel_regularization(
@@ -1173,14 +1236,21 @@ def run_sfft() -> Optional[int]:
             f"Ensure both images are resampled to a common grid (SWarp) before SFFT."
         )
 
+    # Build a combined invalid-pixel mask from both inputs so that no-data regions
+    # (NaN or contiguous exact-zero blocks, e.g. from SWarp padding) in either
+    # image are masked in BOTH images before passing to SFFT.  This prevents
+    # SFFT from fitting the convolution kernel across image-boundary padding or
+    # chip gaps where only one image has valid data.  Isolated exact-zero pixels
+    # are kept: on integer-quantized data they are legitimate measurements, not
+    # padding.
+    invalid_sci = ~np.isfinite(data_sci) | contiguous_zero_mask(data_sci)
+    invalid_ref = ~np.isfinite(data_ref) | contiguous_zero_mask(data_ref)
+    combined_invalid_mask = invalid_sci | invalid_ref
+
     # --- Per-image NaN/invalid fraction warning ---
     _n_pixels = float(data_sci.size)
-    _frac_invalid_sci = (
-        float(np.count_nonzero(~np.isfinite(data_sci) | (data_sci == 0))) / _n_pixels
-    )
-    _frac_invalid_ref = (
-        float(np.count_nonzero(~np.isfinite(data_ref) | (data_ref == 0))) / _n_pixels
-    )
+    _frac_invalid_sci = float(np.count_nonzero(invalid_sci)) / _n_pixels
+    _frac_invalid_ref = float(np.count_nonzero(invalid_ref)) / _n_pixels
     _frac_invalid_max = max(_frac_invalid_sci, _frac_invalid_ref)
     if _frac_invalid_max > 0.50:
         log_warning(
@@ -1193,60 +1263,75 @@ def run_sfft() -> Optional[int]:
             f"Moderate invalid-pixel fraction: sci={_frac_invalid_sci * 100:.1f}%, "
             f"ref={_frac_invalid_ref * 100:.1f}%."
         )
-
-    def _validate_diff_product(
-        path: Optional[str],
-        expected_shape: Tuple[int, int],
-        frac_invalid_input: float,
-    ) -> float:
-        """Raise when a produced difference image is absent or degenerate.
-
-        The difference may legitimately be NaN where the inputs were invalid,
-        so the finite-fraction floor is derived from the input invalid
-        fraction rather than a hard 100%.
-        """
-        if not path or not os.path.isfile(path):
-            raise RuntimeError("SFFT returned without writing the difference image.")
-        with fits.open(path, memmap=False) as _hdl:
-            _d = np.asarray(_hdl[0].data, dtype=float)
-        if _d.shape != expected_shape:
-            raise RuntimeError(
-                f"Difference image shape {_d.shape} does not match the input "
-                f"grid {expected_shape}."
-            )
-        _fin = np.isfinite(_d)
-        _n_fin = int(_fin.sum())
-        if _n_fin < 100:
-            raise RuntimeError(
-                "Difference image has fewer than 100 finite pixels; subtraction failed."
-            )
-        _fin_frac = float(_n_fin) / float(_d.size)
-        _floor = max(0.25, 1.0 - frac_invalid_input - 0.05)
-        if _fin_frac < _floor:
-            raise RuntimeError(
-                f"Difference image is only {_fin_frac * 100:.1f}% finite "
-                f"(floor {_floor * 100:.1f}%); subtraction failed."
-            )
-        _std = float(np.std(_d[_fin]))
-        if not (np.isfinite(_std) and _std > 0.0):
-            raise RuntimeError(
-                "Difference image is constant or all-NaN; subtraction failed."
-            )
-        return _fin_frac
-
-    # Build a combined invalid-pixel mask from both inputs so that no-data regions
-    # (NaN or exactly zero, e.g. from SWarp padding) in either image are masked in
-    # BOTH images before passing to SFFT.  This prevents SFFT from fitting the
-    # convolution kernel across image-boundary padding or chip gaps where only one
-    # image has valid data.
-    invalid_sci = ~np.isfinite(data_sci) | (data_sci == 0)
-    invalid_ref = ~np.isfinite(data_ref) | (data_ref == 0)
-    combined_invalid_mask = invalid_sci | invalid_ref
     if np.any(combined_invalid_mask):
         log_info(
             f"Combined invalid mask: {int(np.count_nonzero(combined_invalid_mask))} pixels "
             f"({float(np.count_nonzero(combined_invalid_mask)) / _n_pixels * 100:.1f}%) "
             "will be forced to NaN in both images before SFFT."
+        )
+
+    # --- Load Mask (Optional) ---
+    # Loaded before the input NaN-sync so the union mask can reach the fit:
+    # ESP has no pixel-mask argument, so NaN-ing the union into the synced
+    # inputs is the only way to keep these pixels out of the kernel solve
+    # (SFFT's NaNmask -> ProZone removes them from ActiveMask).
+    prior_ban_mask = None
+    if args.mask:
+        try:
+            mask_raw = fits.getdata(args.mask)
+            if mask_raw.dtype != bool:
+                mask_raw = mask_raw.astype(bool)
+
+            # FITS and numpy both use row-major (row=y, col=x) storage, so the
+            # mask written by the pipeline should already be in the correct
+            # orientation and no transposition is needed.  The previous heuristic
+            # (pick the orientation whose unmasked science median is closest to 0)
+            # was unreliable on background-subtracted images because both
+            # orientations give median ~ 0, making the choice effectively random.
+            if mask_raw.shape == data_sci.shape:
+                prior_ban_mask = mask_raw
+                log_info(
+                    f"Loaded mask: shape {mask_raw.shape}, "
+                    f"{int(np.count_nonzero(mask_raw))} masked pixels."
+                )
+                _mask_frac = float(np.mean(prior_ban_mask))
+                if _mask_frac > 0.90:
+                    log_warning(
+                        f"Supplied mask flags {_mask_frac * 100:.1f}% of the "
+                        "frame; check the mask convention (expected 1 = masked)."
+                    )
+            else:
+                raise ValueError(
+                    f"Mask shape {mask_raw.shape} does not match science shape {data_sci.shape}. "
+                    "Ensure the universal_mask.fits was written with the same spatial grid as "
+                    "the science image (no transposition is applied)."
+                )
+        except Exception as e:
+            # The universal mask is the only saturation/defect defence when
+            # MaskSatContam is disabled.  Silently dropping an explicitly
+            # supplied mask reintroduces false transients, so make it fatal.
+            raise RuntimeError(
+                f"Could not load mask '{args.mask}': {e}.  Refusing to run "
+                "without an explicitly supplied mask."
+            ) from e
+
+    # Output invalid mask: no-data inputs plus the universal source mask
+    # (saturated footprints, defects).  SFFT only masks pixels it detects
+    # as unusable; a finite pixel inside our mask can keep raw science
+    # flux in the diff and read as a transient, so the full mask is
+    # re-imposed on every output product below.
+    output_invalid_mask = _combine_output_masks(combined_invalid_mask, prior_ban_mask)
+    # Union invalid fraction: the diff can be finite on at most
+    # 1 - _frac_output_invalid of the frame, so this - not the per-input
+    # maximum - sets the achievable coverage for the validation floors.
+    _frac_output_invalid = float(np.mean(output_invalid_mask))
+    n_src_only = int(np.count_nonzero(output_invalid_mask & ~combined_invalid_mask))
+    if n_src_only:
+        log_info(
+            f"Output invalid mask: {int(np.count_nonzero(output_invalid_mask))} pixels "
+            f"({_frac_output_invalid * 100:.1f}%) = invalid inputs "
+            f"({int(np.count_nonzero(combined_invalid_mask))}) + source-mask-only "
+            f"({n_src_only})."
         )
 
     # Create temporary FITS files for SFFT input.  We do NOT mutate the
@@ -1257,12 +1342,13 @@ def run_sfft() -> Optional[int]:
     _temp_ref_path = os.path.join(out_dir, f"._sfft_ref_sync_{os.getpid()}.fits")
     _temp_paths_created = []
     try:
-        if np.any(combined_invalid_mask):
+        if np.any(output_invalid_mask):
             # Fill in place on our private copies: the pixels being forced to
-            # NaN are exactly the ones SFFT must not see, and reusing the same
-            # arrays avoids a second pair of full-frame copies.
-            data_sci[combined_invalid_mask] = np.nan
-            data_ref[combined_invalid_mask] = np.nan
+            # NaN are exactly the ones SFFT must not see (no-data inputs and
+            # the saturated/defect source mask), and reusing the same arrays
+            # avoids a second pair of full-frame copies.
+            data_sci[output_invalid_mask] = np.nan
+            data_ref[output_invalid_mask] = np.nan
         safe_fits_write(_temp_sci_path, data_sci, hdr_sci, overwrite=True)
         safe_fits_write(_temp_ref_path, data_ref, hdr_ref, overwrite=True)
         _temp_paths_created = [_temp_sci_path, _temp_ref_path]
@@ -1344,7 +1430,7 @@ def run_sfft() -> Optional[int]:
 
     ny, nx = data_sci.shape
     matching_sources = _sanitize_xy_sources(
-        matching_sources, "Matching sources", nx, ny, invalid_mask=combined_invalid_mask
+        matching_sources, "Matching sources", nx, ny, invalid_mask=output_invalid_mask
     )
     # masked_sources arrive as 1-based FITS coordinates (SExtractor convention
     # from main.py). Convert to 0-based for sanitization (bounds check uses
@@ -1352,7 +1438,7 @@ def run_sfft() -> Optional[int]:
     if masked_sources is not None:
         masked_sources = masked_sources - 1.0
     masked_sources = _sanitize_xy_sources(
-        masked_sources, "Masked sources", nx, ny, invalid_mask=combined_invalid_mask
+        masked_sources, "Masked sources", nx, ny, invalid_mask=output_invalid_mask
     )
     if masked_sources is not None:
         masked_sources = masked_sources + 1.0
@@ -2009,56 +2095,6 @@ def run_sfft() -> Optional[int]:
     if decorrelate_noise:
         log_info("Noise decorrelation enabled for difference image")
 
-    # --- Load Mask (Optional) ---
-    prior_ban_mask = None
-    if args.mask:
-        try:
-            mask_raw = fits.getdata(args.mask)
-            if mask_raw.dtype != bool:
-                mask_raw = mask_raw.astype(bool)
-
-            # FITS and numpy both use row-major (row=y, col=x) storage, so the
-            # mask written by the pipeline should already be in the correct
-            # orientation and no transposition is needed.  The previous heuristic
-            # (pick the orientation whose unmasked science median is closest to 0)
-            # was unreliable on background-subtracted images because both
-            # orientations give median ~ 0, making the choice effectively random.
-            if mask_raw.shape == data_sci.shape:
-                prior_ban_mask = mask_raw
-                log_info(
-                    f"Loaded mask: shape {mask_raw.shape}, "
-                    f"{int(np.count_nonzero(mask_raw))} masked pixels."
-                )
-            else:
-                raise ValueError(
-                    f"Mask shape {mask_raw.shape} does not match science shape {data_sci.shape}. "
-                    "Ensure the universal_mask.fits was written with the same spatial grid as "
-                    "the science image (no transposition is applied)."
-                )
-        except Exception as e:
-            # The universal mask is the only saturation/defect defence when
-            # MaskSatContam is disabled.  Silently dropping an explicitly
-            # supplied mask reintroduces false transients, so make it fatal.
-            raise RuntimeError(
-                f"Could not load mask '{args.mask}': {e}.  Refusing to run "
-                "without an explicitly supplied mask."
-            ) from e
-
-    # Output invalid mask: no-data inputs plus the universal source mask
-    # (saturated footprints, defects).  SFFT only masks pixels it detects
-    # as unusable; a finite pixel inside our mask can keep raw science
-    # flux in the diff and read as a transient, so the full mask is
-    # re-imposed on every output product below.
-    output_invalid_mask = _combine_output_masks(combined_invalid_mask, prior_ban_mask)
-    n_src_only = int(np.count_nonzero(output_invalid_mask & ~combined_invalid_mask))
-    if n_src_only:
-        log_info(
-            f"Output invalid mask: {int(np.count_nonzero(output_invalid_mask))} pixels "
-            f"({np.mean(output_invalid_mask) * 100:.1f}%) = invalid inputs "
-            f"({int(np.count_nonzero(combined_invalid_mask))}) + source-mask-only "
-            f"({n_src_only})."
-        )
-
     # Release the full-frame working buffers before the SFFT call: SFFT's own
     # FFT/convolution phase is the memory peak of this script, and these arrays
     # are needed again only for the post-run variance estimate, which reloads
@@ -2153,7 +2189,7 @@ def run_sfft() -> Optional[int]:
                 except Exception as e:
                     log_warning(f"Could not write ECP diff to {FITS_DIFF}: {e}")
             # A missing/constant/NaN diff must not be reported as success.
-            _validate_diff_product(FITS_DIFF, (ny, nx), _frac_invalid_max)
+            _validate_diff_product(FITS_DIFF, (ny, nx), _frac_output_invalid)
             # ECP catalogs expose the matched list under "SExCatalog-SubSource".
             cat_key = "SExCatalog-SubSource"
             if isinstance(prep_data, dict) and cat_key in prep_data:
@@ -2332,7 +2368,7 @@ def run_sfft() -> Optional[int]:
             diff_image, prep_data = result[0], result[1]
 
             # A missing/constant/NaN diff must not be reported as success.
-            _validate_diff_product(FITS_DIFF, (ny, nx), _frac_invalid_max)
+            _validate_diff_product(FITS_DIFF, (ny, nx), _frac_output_invalid)
 
             # --- Extract matched-source catalog and gate on source count ---
             # Do this BEFORE the B-Spline refinement so an under-constrained
@@ -2348,6 +2384,25 @@ def run_sfft() -> Optional[int]:
 
             matched_sources = _extract_matched_df(prep_data)
             _n_matched = len(matched_sources)
+
+            # Prior-ban positions take effect through SFFT's detected
+            # SubSource segments: a ban position landing off any segment is
+            # silently dropped from the ban list, so count the segments that
+            # were actually banned and surface a shortfall.
+            if (
+                masked_sources is not None
+                and "MASK_PriorBan" in matched_sources.columns
+            ):
+                _n_ban_sub = int(
+                    np.count_nonzero(matched_sources["MASK_PriorBan"])
+                )
+                if _n_ban_sub < len(masked_sources):
+                    log_warning(
+                        f"SFFT mapped {_n_ban_sub} of "
+                        f"{len(masked_sources)} prior-ban positions to "
+                        "detected SubSources; positions without a detected "
+                        "segment stay active in the kernel fit."
+                    )
 
             # If the vetted priors yielded too few matched sources, SFFT's own
             # SExtractor detection may still find enough -- compare one prior-free
@@ -3811,10 +3866,12 @@ def run_sfft() -> Optional[int]:
             f"invalid_input_frac={_frac_invalid_max * 100:.1f}%"
         )
         # A diff that is nearly all NaN is not a successful subtraction even
-        # when some finite pixels remain.
+        # when some finite pixels remain.  The floor is derived from the
+        # achievable coverage - after the output mask is re-imposed the diff
+        # can be finite on at most 1 - _frac_output_invalid of the frame.
         if not np.isfinite(_diff_finite_frac):
             _diff_finite_frac = 0.0
-        _fin_floor = max(0.25, 1.0 - _frac_invalid_max - 0.05)
+        _fin_floor = _achievable_finite_floor(_frac_output_invalid)
         if _diff_finite_frac < _fin_floor:
             raise RuntimeError(
                 f"Difference image is only {_diff_finite_frac * 100:.1f}% "
