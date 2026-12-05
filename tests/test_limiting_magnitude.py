@@ -360,26 +360,54 @@ class TestInjectedLimitEndToEnd:
         assert det["inject_lmag"] == pytest.approx(det["inject_lmag_field"])
 
 
-class TestOversampledRenderNormalization:
-    """photutils ePSF data sums to prod(oversampling); the dense-grid render
-    must divide that back out or every injected source carries osamp^2 too
-    much flux."""
+class TestRenderPointSampleConvention:
+    """Injected pixels must be the model evaluated at detector-pixel
+    centres.  An ePSF is the effective PSF: e(pixel centre) equals the
+    observed pixel value, so the pixel response is already inside the
+    model.  Integrating the model over each pixel applies the response a
+    second time and makes injected stars measurably broader than the model
+    the fitter uses (peak ~14% low at effective FWHM 1.5 px) - every
+    production fit path point-samples the model, so the trial must too."""
+
+    def test_render_equals_center_evaluation(self):
+        model = _analytic_psf_for_injection(1.5, oversampling=4)
+        assert model is not None
+        img = _render_epsf_on_cutout(model, 41, 41, 20.0, 20.0, 1.0)
+        gy, gx = np.indices(img.shape)
+        ref = np.asarray(
+            model.evaluate(x=gx, y=gy, flux=1.0, x_0=20.0, y_0=20.0),
+            dtype=float,
+        )
+        np.testing.assert_allclose(img, ref, rtol=1e-10, atol=1e-12)
+
+    def test_render_not_pixel_integrated(self):
+        # Regression pin for the review finding: a render that integrates
+        # the effective PSF over each pixel depresses the core peak ~14%
+        # at FWHM 1.5.  The integrated render must NOT silently come back.
+        model = _analytic_psf_for_injection(1.5, oversampling=4)
+        img = _render_epsf_on_cutout(model, 41, 41, 20.0, 20.0, 1.0)
+        peak = float(np.nanmax(img))
+        assert peak > 0.22, (
+            f"render peak {peak:.3f} is pixel-integrated-level low "
+            "(~0.21 for the integrated convention at FWHM 1.5); "
+            "the point-sample ePSF convention regressed"
+        )
 
     def test_detector_flux_conserved(self):
         model = _analytic_psf_for_injection(5.0, oversampling=4)
         assert model is not None
-        img = _render_epsf_on_cutout(model, 41, 41, 20.0, 20.0, 1.0, 4)
+        img = _render_epsf_on_cutout(model, 41, 41, 20.0, 20.0, 1.0)
         assert np.nansum(img) == pytest.approx(1.0, rel=1e-3)
 
     def test_flux_scales_linearly(self):
         model = _analytic_psf_for_injection(5.0, oversampling=4)
-        img = _render_epsf_on_cutout(model, 41, 41, 20.0, 20.0, 2.5, 4)
+        img = _render_epsf_on_cutout(model, 41, 41, 20.0, 20.0, 2.5)
         assert np.nansum(img) == pytest.approx(2.5, rel=1e-3)
 
     def test_subpixel_phase_preserved(self):
         model = _analytic_psf_for_injection(5.0, oversampling=4)
         x0, y0 = 20.37, 19.62
-        img = _render_epsf_on_cutout(model, 41, 41, x0, y0, 1.0, 4)
+        img = _render_epsf_on_cutout(model, 41, 41, x0, y0, 1.0)
         yy, xx = np.indices(img.shape)
         w = np.clip(img, 0.0, None)
         cx = np.sum(xx * w) / np.sum(w)
@@ -390,8 +418,8 @@ class TestOversampledRenderNormalization:
     def test_matches_native_render(self):
         m1 = _analytic_psf_for_injection(5.0, oversampling=1)
         m4 = _analytic_psf_for_injection(5.0, oversampling=4)
-        a = _render_epsf_on_cutout(m1, 41, 41, 20.0, 20.0, 1.0, 1)
-        b = _render_epsf_on_cutout(m4, 41, 41, 20.0, 20.0, 1.0, 4)
+        a = _render_epsf_on_cutout(m1, 41, 41, 20.0, 20.0, 1.0)
+        b = _render_epsf_on_cutout(m4, 41, 41, 20.0, 20.0, 1.0)
         assert np.nansum(a) == pytest.approx(np.nansum(b), rel=0.05)
         np.testing.assert_allclose(a, b, rtol=0.05, atol=2e-3)
 
