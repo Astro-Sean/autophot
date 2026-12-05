@@ -1242,10 +1242,28 @@ class TestSubtractZogyWrapper:
         sc_path = tmp_path / "zogy_scorr_diff.fits"
         assert s_path.exists() and sc_path.exists()
         assert hdr["DIFFS"] == str(s_path)
-        # Scorr should peak at the transient position well above noise
         scorr = np.asarray(fits.getdata(sc_path))
         x, y, _ = TRANSIENT
-        assert scorr[y, x] > 10
+        # The preconvolved path writes the DIRECT difference, so the
+        # companion significance is per-pixel noise-normalised, not the
+        # ZOGY matched-filter Scorr (which does not describe the written
+        # product).  Per-pixel significance of the central pixel saturates
+        # near sqrt(peak counts) because the variance includes the
+        # transient's own Poisson noise - a 1000-count transient over a
+        # 4.7 px PSF peaks ~6 sigma, not the >10 the inconsistent Fourier
+        # Scorr used to report.
+        assert scorr[y, x] > 4.0
+        # The decisive validation of the propagated variance: blank-sky
+        # pixels of a correct significance map are ~unit normal.
+        yy, xx = np.mgrid[0 : scorr.shape[0], 0 : scorr.shape[1]]
+        srcmask = np.zeros(scorr.shape, bool)
+        for sx, sy, _f in COMMON + [TRANSIENT]:
+            srcmask |= (xx - sx) ** 2 + (yy - sy) ** 2 < 15**2
+        inner = np.zeros_like(srcmask)
+        inner[12:-12, 12:-12] = True
+        blank = scorr[~srcmask & inner & np.isfinite(scorr)]
+        assert abs(blank.mean()) < 0.3
+        assert 0.5 < blank.std() < 1.5
 
     def test_matched_aperture_flux_scale(self, tmp_path, monkeypatch, caplog):
         """With matched positions, the flux scale comes from aperture
