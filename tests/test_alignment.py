@@ -230,6 +230,90 @@ class TestComputeAlignmentRMS:
             is None
         )
 
+    def test_depth_mismatched_pairs_not_regional_misalignment(
+        self, monkeypatch
+    ):
+        """Template-only sources false-pairing at the footprint edge must
+        not masquerade as regional misregistration.
+
+        Regression: on a shallow science epoch against a deep template,
+        ~40% of mutual pairs were different-star matches clustered at the
+        aligned-footprint boundary; the neighbourhood-median gate read
+        them as a regional warp failure and rejected a good alignment.
+        The photometric-consistency filter drops pairs whose
+        instrumental-mag offset disagrees with the offset anchored by
+        close same-source pairs.
+        """
+        rng = np.random.default_rng(7)
+        gx, gy = np.meshgrid(np.linspace(60, 452, 5), np.linspace(60, 452, 5))
+        core = np.column_stack([gx.ravel(), gy.ravel()])
+        ref_core = core + rng.normal(0.0, 0.15, core.shape)
+
+        # Cluster of sci sources whose true ref counterpart lies outside
+        # the template footprint; each sits ~5.4 px from a template-only
+        # source, which becomes its mutual nearest neighbour.
+        corner = np.array(
+            [[200.0 + 22.0 * i, 400.0 + 8.0 * (i % 2)] for i in range(6)]
+        )
+        ref_only = corner + np.array([5.0, -2.0])
+        sci_xy = np.vstack([core, corner])
+        ref_xy = np.vstack([ref_core, ref_only])
+
+        # Shared sources keep a fixed instrumental-mag offset; the
+        # template-only sources are ~4 mag fainter than the sci sources
+        # they falsely pair with.
+        zp = 1.5
+        sci_flux = np.full(len(sci_xy), 1.0e4)
+        ref_flux = np.concatenate(
+            [
+                np.full(len(core), 1.0e4 * 10.0 ** (zp / 2.5)),
+                np.full(len(ref_only), 1.0e4 * 10.0 ** ((zp - 4.0) / 2.5)),
+            ]
+        )
+
+        def _det(data, *a, **k):
+            if float(np.nanmean(np.asarray(data))) > 0.5:
+                return (
+                    ref_xy,
+                    ref_flux,
+                    np.full(len(ref_xy), 4.0),
+                    np.full(len(ref_xy), 0.05),
+                    np.full(len(ref_xy), 0.05),
+                )
+            return (
+                sci_xy,
+                sci_flux,
+                np.full(len(sci_xy), 4.0),
+                np.full(len(sci_xy), 0.05),
+                np.full(len(sci_xy), 0.05),
+            )
+
+        monkeypatch.setattr(templates, "_detect_sextractor_sources", _det)
+        sci_img = np.zeros((512, 512))
+        ref_img = np.full((512, 512), 1.0)
+
+        res = compute_alignment_rms(
+            sci_img, ref_img, 4.0, input_yaml={}, return_per_quadrant=True
+        )
+        assert res is not None
+        med, rms, p90, quad = res
+        assert med < 0.5 and rms < 0.5
+        assert quad["max_local_med"] < 1.0
+
+        # Control: with the filter disabled the clustered wrong pairs
+        # must still read as regional misregistration (test stays live).
+        res0 = compute_alignment_rms(
+            sci_img,
+            ref_img,
+            4.0,
+            input_yaml={
+                "template_subtraction": {"alignment_match_mag_tol": 0}
+            },
+            return_per_quadrant=True,
+        )
+        assert res0 is not None
+        assert res0[3]["max_local_med"] > 3.0
+
 
 # ---------------------------------------------------------------------------
 # _wcs_footprints_overlap
