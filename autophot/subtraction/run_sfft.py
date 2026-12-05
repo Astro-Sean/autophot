@@ -60,6 +60,14 @@ from sfft.EasyCrowdedPacket import Easy_CrowdedPacket
 from sfft.utils.SkyLevelEstimator import SkyLevel_Estimator
 from typing import Optional, Tuple
 
+from ._kernel_size import (
+    auto_kernel_half_width,
+    kernel_edge_metrics,
+    resolve_forceconv,
+)
+
+_SFFT_VERSION = str(getattr(sfft, "__version__", "unknown"))
+
 
 # Simple logging function for early use (before main logger setup)
 def _early_log(msg: str) -> None:
@@ -705,9 +713,11 @@ def run_sfft() -> Optional[int]:
     parser.add_argument(
         "-kernel_hw_fwhm_multiplier",
         type=float,
-        default=2.0,
-        help="Multiplier for physics-based kernel sizing: kernel_hw = ceil(mult * sqrt(FWHM_broad^2 - FWHM_narrow^2)). "
-        "Higher values give larger kernels (more fitting freedom, slower). Default 2.0.",
+        default=2.5,
+        help="Multiplier applied to the PSF-difference FWHM in kernel sizing: "
+        "kernel_hw = max(ceil(mult * FWHM_conv), ceil(1.5 * FWHM_broad)) where "
+        "FWHM_conv = sqrt(FWHM_broad^2 - FWHM_narrow^2). "
+        "Higher values give larger kernels (more fitting freedom, slower). Default 2.5.",
     )
     parser.add_argument(
         "-masked_sources",
@@ -871,7 +881,7 @@ def run_sfft() -> Optional[int]:
     parser.add_argument(
         "-kernel_noise_thresh",
         type=float,
-        default=0.10,
+        default=0.12,
         help="Warn when the realized kernel's wing noise (outer-annulus MAD / peak) exceeds this level; marks an under-constrained solve.",
     )
     parser.add_argument(
@@ -934,14 +944,13 @@ def run_sfft() -> Optional[int]:
     parser.add_argument(
         "-match_tol_factor",
         type=float,
-        default=2.0,
+        default=3.0,
         help=(
-            "Divisor on SFFT's auto-computed cross-match tolerance "
-            "(default 2.0 = half of auto). Auto tolerance is "
-            "~1.6*max(FWHM_REF, FWHM_SCI) ~ 12px; factor=2.0 -> ~6px. "
-            "Higher values enforce stricter positional overlap between "
-            "sci and ref sources, preventing misaligned sources from "
-            "biasing the kernel fit."
+            "Divisor on SFFT's auto-computed cross-match tolerance: "
+            "UMatchTol = sqrt((FWHM_REF/mtf)^2 + (FWHM_SCI/mtf)^2). "
+            "LARGER values give a TIGHTER tolerance (SFFT default 3.0 "
+            "-> ~0.47*FWHM).  Smaller values relax it (2.0 -> ~0.7*FWHM), "
+            "which admits more positional mismatches into the kernel fit."
         ),
     )
     parser.add_argument(
@@ -1143,8 +1152,8 @@ def run_sfft() -> Optional[int]:
                     f"(CRPIX maps {_off_px:.2f} px away); align them before SFFT."
                 )
             log_info(
-                f"WCS grid check passed: scale ratio={_sc_ratio:.5f}, "
-                f"CRPIX offset={_off_px:.3f} px."
+                f"WCS grid check passed: scale ratios={_ratio[0]:.5f}/"
+                f"{_ratio[1]:.5f}, CRPIX offset={_off_px:.3f} px."
             )
         else:
             log_warning(
@@ -1536,56 +1545,32 @@ def run_sfft() -> Optional[int]:
     FWHM = max(np.ceil(template_fwhm), np.ceil(science_fwhm))
 
     psf_area_min = np.pi * (fwhm_min) ** 2
-    # SFFT defaults use DETECT_MINAREA=5; keep at least that to avoid spurious
-    # source selection that can bias the scale/background fit.
-    # Guard against bad FWHM producing unreasonable detect_minarea.
-    detect_minarea = max(3, int(np.ceil(psf_area_min * 0.5)))
+    # DETECT_MINAREA ~ the area inside the half-max isophote of the
+    # narrower PSF (pi * (FWHM/2)^2 = 0.25 * pi * FWHM^2) keeps real
+    # point sources while rejecting single-pixel noise; the SFFT default
+    # (5) is kept as the floor.  Larger coefficients (the former 0.5)
+    # demand a >~4-sigma peak above the 2-sigma threshold and starve the
+    # matched-source pool the kernel budget depends on.
+    detect_minarea = max(5, int(np.ceil(psf_area_min * 0.25)))
     detect_minarea = min(detect_minarea, 200)  # cap for very large FWHM
     detect_maxarea = 0
 
     # ---------------------------------------------------------------------------
-    # Kernel half-width sizing
+    # Kernel half-width sizing (shared with templates.py via _kernel_size.py)
     # ---------------------------------------------------------------------------
-    # Literature basis:
-    #
-    #   SFFT (Hu et al. 2022, ApJ 936):
-    #       KerHW = int(KerHWRatio * max(FWHM_REF, FWHM_SCI)), KerHWRatio in [1.5, 2.5].
-    #       The kernel must enclose the broader PSF, not just the difference kernel.
-    #       SFFT source comment: "Ratio of kernel half-width to FWHM (typically 1.5-2.5)."
-    #
-    #   Alard & Lupton 1998 / Astier (private comm. cited in Miller et al. 2008):
-    #       sigma_kernel = 0.5 * |sigma_sci - sigma_ref|  (sigma = FWHM/2.355)
-    #       L = 8 * sigma_kernel + 5  =>  KerHW = (L-1)/2 = 4*sigma_kernel + 2
-    #       = 4*(FWHM_broad-FWHM_narrow)/(2*2.355) + 2  ~ 0.85*FWHM_diff + 2
-    #       This sets a *minimum* - the kernel must contain the PSF mismatch lobe.
-    #
-    #   ip_diffim (PsfMatchConfigAL):
-    #       kernel_size = kernelSizeFwhmScaling * sigma_largest_Gaussian_basis
-    #       kernelSizeFwhmScaling = 6.0 (default); sigma_basis ~ FWHM_broad/2.355
-    #       => kernel_size ~ 6 * FWHM_broad/2.355 ~ 2.55 * FWHM_broad
-    #       KerHW = (kernel_size - 1)/2 ~ 1.28 * FWHM_broad  (min 10, max 17)
-    #
-    #   Israel 2007 (Astron. Nachr.):
-    #       Kernel half-width must be >= 3*sigma_conv to enclose 99.7% of the
-    #       matching Gaussian; undersizing causes structured residuals.
-    #       sigma_conv = sqrt(sigma_broad^2 - sigma_narrow^2) = fwhm_conv/2.355
-    #       => minimum contribution: ceil(3 * fwhm_conv / 2.355)
-    #
-    # Design decision - two independent lower bounds, take the larger:
-    #
-    #   hw_broad:  multiplier * FWHM_broad
-    #              The kernel must contain the broader PSF's support. This is the
-    #              primary term from SFFT (ratio 2.0) and ip_diffim (effective ratio ~1.28).
-    #              We use a user-configurable multiplier (default 2.0) applied to FWHM_broad.
-    #
-    #   hw_conv:   ceil(3 * sigma_conv) = ceil(3 * fwhm_conv / 2.355)
-    #              Ensures the PSF-difference lobe is fully enclosed (Israel 2007).
-    #              Active only when PSF sizes differ substantially; for identical PSFs
-    #              fwhm_conv -> 0 so this term vanishes.
-    #
-    # Undersampled images (FWHM_broad < 2 px): PSF wings extend far relative to
-    # pixel size. Boost the broad-PSF multiplier (not the difference term) by 1.5x
-    # to capture ringing artefacts, capped at 4.0.
+    # The matching kernel maps the narrower PSF onto the broader one, so its
+    # support is the PSF-difference width fwhm_conv =
+    # sqrt(fwhm_broad^2 - fwhm_narrow^2) (Miller et al. 2008; Israel et al.
+    # 2007: >= 3 sigma_conv to enclose 99.7% of a Gaussian transform), plus
+    # margin for non-Gaussian PSF wings and residual misregistration lobes.
+    # The unified rule shared with the pipeline is:
+    #   hw = max(ceil(mult * fwhm_conv), ceil(1.5 * fwhm_broad))
+    # The second term is an empirical wing/shape floor, NOT a claim that the
+    # kernel must contain the whole broad PSF (the transform is only that
+    # wide in the fwhm_narrow -> 0 limit).  SFFT's own default (KerHWRatio
+    # 2.0 on max FWHM, KerHWLimit 2-20) is broader still; the delta-basis is
+    # prone to overfitting (Hu et al. 2022), so the constraint-budget cap
+    # applied in the pipeline matters more than extra wing margin.
     # ---------------------------------------------------------------------------
     KER_HW_LIMIT_MIN = int(getattr(args, "kernel_hw_min", 3) or 3)
     KER_HW_LIMIT_MAX = int(getattr(args, "kernel_hw_max", 50) or 50)
@@ -1594,44 +1579,27 @@ def run_sfft() -> Optional[int]:
     if float(args.kernel_half_width) == 0:
         fwhm_broad = max(template_fwhm, science_fwhm)
         fwhm_narrow = min(template_fwhm, science_fwhm)
-
-        # PSF-difference FWHM (quadrature subtraction of Gaussians).
         fwhm_conv = np.sqrt(max(fwhm_broad**2 - fwhm_narrow**2, 0.0))
 
-        # --- multiplier on fwhm_broad (primary sizing term) ---
-        _mult = float(getattr(args, "kernel_hw_fwhm_multiplier", 2.0) or 2.0)
-        if not np.isfinite(_mult) or _mult <= 0:
-            _mult = 2.0
-        _mult = max(1.0, min(_mult, 5.0))
-
-        # Boost for undersampled images: wings extend beyond pixel grid.
-        # Apply to fwhm_broad term only (that's where the support deficit arises).
-        _mult_effective = _mult
-        if fwhm_broad < 2.0:
-            _mult_effective = min(_mult * 1.5, 4.0)
+        _mult = float(getattr(args, "kernel_hw_fwhm_multiplier", 2.5) or 2.5)
+        _us_thr = float(getattr(args, "undersampled_fwhm_threshold", 2.5) or 2.5)
+        kernel_half_width, _khw_info = auto_kernel_half_width(
+            science_fwhm,
+            template_fwhm,
+            multiplier=_mult,
+            undersampled_fwhm_threshold=_us_thr,
+            n_constraints=None,
+            align_rms=float(hdr_ref.get("ALIGRMS", 0.0) or 0.0),
+            align_rms_qmax=float(hdr_ref.get("ALIGQMAX", 0.0) or 0.0),
+            hw_min=KER_HW_LIMIT_MIN,
+            hw_max=KER_HW_LIMIT_MAX,
+        )
+        if _khw_info.get("undersampled_boost"):
             log_info(
                 f"Undersampled PSF (FWHM_broad={fwhm_broad:.2f}px): "
-                f"boosting broad-PSF multiplier {_mult:.2f} -> {_mult_effective:.2f}"
+                f"boosting multiplier {_mult:.2f} -> "
+                f"{_khw_info['multiplier_eff']:.2f}"
             )
-
-        # hw_broad: must contain the broader PSF support (SFFT / ip_diffim convention).
-        hw_broad = int(np.ceil(_mult_effective * fwhm_broad))
-
-        # hw_conv: must enclose the PSF-difference lobe to 3-sigma (Israel 2007).
-        # sigma_conv = fwhm_conv / 2.355; 3*sigma_conv = 3*fwhm_conv/2.355 ~ 1.274*fwhm_conv.
-        SIGMA_FWHM = 2.3548200450309493  # 2*sqrt(2*ln2)
-        hw_conv = int(np.ceil(3.0 * fwhm_conv / SIGMA_FWHM)) if fwhm_conv > 0 else 0
-
-        if fwhm_conv < 0.5:
-            # Near-identical PSFs: the matching kernel is essentially a delta
-            # function.  Anchoring its size to FWHM_broad (SFFT's default) then
-            # over-parameterises the fit and rings on sparse fields.
-            hw_broad = max(KER_HW_LIMIT_MIN, hw_conv + 2)
-            log_info(
-                f"Near-identical PSFs (FWHM_conv={fwhm_conv:.2f}px): "
-                f"reducing kernel half-width to {hw_broad} px."
-            )
-
         if fwhm_conv > 10.0:
             log_info(
                 f"WARNING: large PSF mismatch (FWHM_conv={fwhm_conv:.1f}px). "
@@ -1642,12 +1610,13 @@ def run_sfft() -> Optional[int]:
                 f"INFO: moderate PSF mismatch (FWHM_conv={fwhm_conv:.1f}px). "
                 "Kernel sizing will be adjusted accordingly."
             )
-
-        kernel_half_width = max(KER_HW_LIMIT_MIN, hw_broad, hw_conv)
         log_info(
-            f"Auto kernel half-width: mult={_mult:.2f} (eff={_mult_effective:.2f}) "
+            f"Auto kernel half-width: mult={_khw_info['multiplier']:.2f} "
+            f"(eff={_khw_info['multiplier_eff']:.2f}) "
             f"FWHM_broad={fwhm_broad:.2f}px FWHM_conv={fwhm_conv:.2f}px "
-            f"hw_broad={hw_broad} hw_conv={hw_conv} -> {kernel_half_width} px "
+            f"hw_primary={_khw_info['hw_primary']} "
+            f"hw_floor={_khw_info['hw_floor']} "
+            f"align_boost={_khw_info['align_boost']} -> {kernel_half_width} px "
             f"(limits: {KER_HW_LIMIT_MIN}-{KER_HW_LIMIT_MAX})"
         )
     else:
@@ -1666,8 +1635,9 @@ def run_sfft() -> Optional[int]:
         )
         kernel_half_width = k_hi
 
-    # Ensure integer type throughout (SFFT expects int for GKerHW)
-    kernel_half_width = int(_odd(kernel_half_width))
+    # Ensure integer type throughout (SFFT expects int for GKerHW);
+    # round up - a truncated width discards kernel support.
+    kernel_half_width = int(np.ceil(kernel_half_width))
     log_info(f"Using kernel half width: {kernel_half_width} px")
     # BoundarySIZE drops catalog sources within this many pixels of the edge
     # (kernel stamps need full support).  Cap it so a large kernel on a small
@@ -1729,6 +1699,17 @@ def run_sfft() -> Optional[int]:
         f" (CUDA device {CUDA_DEVICE_4SUBTRACT})" if BACKEND_4SUBTRACT == "Cupy" else ""
     )
     log_info(f"SFFT compute backend: {BACKEND_4SUBTRACT}{_dev_note}")
+    # The memory preflight model mirrors SFFT internals (ESS allocation
+    # layout) calibrated against sfft 1.7.x; flag drift so an estimate
+    # from a different upstream version is not silently trusted.
+    if not _SFFT_VERSION.startswith("1.7"):
+        log_warning(
+            f"sfft version {_SFFT_VERSION} detected; the memory-budget "
+            "estimate and source-selection defaults were calibrated for "
+            "sfft 1.7.x - verify before trusting them."
+        )
+    else:
+        log_info(f"sfft version: {_SFFT_VERSION}")
 
     # Threads for SFFT internals (pyFFTW plans + numba kernels in the Numpy
     # backend).  0/auto -> min(4, cpus); the caller passes the pipeline's
@@ -1740,34 +1721,19 @@ def run_sfft() -> Optional[int]:
     # ForceConv: which image to convolve.
     # REF  => DIFF = SCI - conv(REF): transients keep the science PSF.
     # SCI  => DIFF = conv(SCI) - REF: difference has reference PSF.
-    # AUTO => SFFT chooses based on measured FWHMs (NOT recommended: SWarp
-    #         resampling can flip PSF ordering, see BUG 122).
+    # AUTO => resolved from measured FWHMs here; the pipeline resolves it
+    #         upstream (BUG 122: SWarp resampling can flip header ordering).
     # Default is REF (standard convention, Bramich 2008, Hu et al. 2022).
-    _fc_arg = str(getattr(args, "forceconv", "REF")).upper().strip()
-    if _fc_arg in ("REF", "SCI", "AUTO"):
-        ForceConv = _fc_arg
-    else:
-        ForceConv = "REF"
-    # Resolve AUTO ourselves: SFFT's AUTO can pick the wrong side after SWarp
-    # resampling flips the PSF ordering (BUG 122).  REF is only valid when the
-    # reference is the narrower PSF; otherwise the kernel would deconvolve.
-    if ForceConv == "AUTO":
-        ForceConv = "REF" if template_fwhm >= science_fwhm else "SCI"
-        log_info(f"Resolved ForceConv=AUTO -> {ForceConv} from measured FWHMs.")
-    elif ForceConv == "REF" and template_fwhm > science_fwhm + 0.1:
-        log_warning(
-            f"ForceConv=REF would sharpen the broader template "
-            f"(template FWHM {template_fwhm:.2f} > science {science_fwhm:.2f}); "
-            "switching to SCI to avoid a deconvolution kernel."
-        )
-        ForceConv = "SCI"
-    elif ForceConv == "SCI" and science_fwhm > template_fwhm + 0.1:
-        log_warning(
-            f"ForceConv=SCI would sharpen the broader science image "
-            f"(science FWHM {science_fwhm:.2f} > template {template_fwhm:.2f}); "
-            "switching to REF to avoid a deconvolution kernel."
-        )
-        ForceConv = "REF"
+    # The convolved side must be the narrower PSF - convolving the broader
+    # one is a deconvolution kernel with negative sidelobes.
+    ForceConv, _fc_note = resolve_forceconv(
+        getattr(args, "forceconv", "REF"), science_fwhm, template_fwhm
+    )
+    if _fc_note:
+        if "would sharpen" in _fc_note:
+            log_warning(_fc_note)
+        else:
+            log_info(_fc_note)
     log_info(f"ForceConv={ForceConv}.")
     GAIN_KEY = "GAIN"
     SATUR_KEY = "SATURATE"
@@ -1792,12 +1758,13 @@ def run_sfft() -> Optional[int]:
             f"kernel_order={kernel_poly_order} is negative; use 0 for a "
             "constant kernel."
         )
-    if kernel_poly_order > 4:
+    if kernel_poly_order > 3:
         log_warning(
-            f"kernel_order={kernel_poly_order} is unusually high; clamping to 4 "
-            "to avoid an under-constrained kernel fit."
+            f"kernel_order={kernel_poly_order} is unusually high; clamping to 3 "
+            "to avoid an under-constrained kernel fit (templates.py uses the "
+            "same cap; SFFT's own default is 2)."
         )
-        kernel_poly_order = 4
+        kernel_poly_order = 3
     bg_poly_order = max(0, int(args.bg_order))
     allow_crowded_bg_order_override = _parse_bool_str(
         "allow_crowded_bg_order_override",
@@ -2293,11 +2260,9 @@ def run_sfft() -> Optional[int]:
                 SATUR_KEY=SATUR_KEY,
                 XY_PriorBan=masked_sources,
                 MatchTol=None,
-                # Tighter cross-match: factor=2.0 halves the auto tolerance
-                # (~12px -> ~6px), ensuring only well-aligned sources are
-                # used for the kernel fit. Misaligned sources produce
-                # off-center stamps and dipole residuals.
-                MatchTolFactor=float(getattr(args, "match_tol_factor", 2.0)),
+                # Cross-match divisor (see -match_tol_factor help): larger
+                # is tighter; 3.0 matches SFFT's own default.
+                MatchTolFactor=float(getattr(args, "match_tol_factor", 3.0)),
                 BeltHW=0.2,
                 PointSource_MINELLIP=float(
                     getattr(args, "point_source_min_ellip", 0.3)
@@ -3132,7 +3097,7 @@ def run_sfft() -> Optional[int]:
                 # KERNOISE is read by templates.py to drive the small-kernel
                 # retry; KERNEG records the sidelobe mass for provenance.
                 _ker_noise_warn = float(
-                    getattr(args, "kernel_noise_thresh", 0.10) or 0.10
+                    getattr(args, "kernel_noise_thresh", 0.12) or 0.12
                 )
                 try:
                     if _ker_2d is not None:
@@ -3187,6 +3152,27 @@ def run_sfft() -> Optional[int]:
                             diff_hdr["KERCONC"] = (
                                 round(_ker_conc, 4),
                                 "Kernel core-mass concentration (uniform=1)",
+                            )
+                        # Truncation discriminators: KERNOISE alone cannot
+                        # separate an under-constrained solve (incoherent
+                        # wing noise) from a stamp too small for the true
+                        # kernel (coherent mass left at the stamp edge).
+                        # KEREDGE = |k| mass fraction in the outer annulus;
+                        # KERCOH  = |mean(wing)| / MAD(wing) sign coherence.
+                        # Both high -> the kernel is truncated, so a retry
+                        # must GROW the stamp, not shrink it.
+                        _kedge = kernel_edge_metrics(_ker_2d)
+                        if _kedge["keredge"] is not None:
+                            diff_hdr["KEREDGE"] = (
+                                round(_kedge["keredge"], 4),
+                                "Kernel |k| mass frac in outer annulus",
+                            )
+                        if _kedge["kercoh"] is not None and np.isfinite(
+                            _kedge["kercoh"]
+                        ):
+                            diff_hdr["KERCOH"] = (
+                                round(_kedge["kercoh"], 4),
+                                "Kernel wing |mean|/MAD (coherent=truncated)",
                             )
                         if _ker_noise is not None and np.isfinite(_ker_noise):
                             diff_hdr["KERNOISE"] = (
