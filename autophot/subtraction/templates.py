@@ -182,6 +182,7 @@ from ..core.functions import (
     STATUS,
     _sfft_post_anomaly_retry_viable,
     invalidate_fits_cache,
+    contiguous_zero_mask,
 )
 from ..pipeline.wcs import get_wcs
 
@@ -3058,9 +3059,10 @@ def compute_alignment_rms(
                 return_errors=True,
             )
             _xy = _d[0]
+            _fl = _d[1] if len(_d) >= 2 else None
             _ex = _d[3] if len(_d) >= 5 else None
             _ey = _d[4] if len(_d) >= 5 else None
-            return _xy, _ex, _ey
+            return _xy, _fl, _ex, _ey
 
         def _det_ladder(data):
             """Detect at progressively lower thresholds until the source
@@ -3070,24 +3072,25 @@ def compute_alignment_rms(
             (deepest) catalog is kept wholesale, so detection provenance is
             uniform per rung rather than mixing thresholds within a pool.
             """
-            xy = ex = ey = None
+            xy = fl = ex = ey = None
             for _thr in _thresh_ladder:
-                _cxy, _cex, _cey = _det_xy_err(data, _thr)
+                _cxy, _cfl, _cex, _cey = _det_xy_err(data, _thr)
                 if _cxy is not None and len(_cxy):
                     if xy is None or len(_cxy) >= len(xy):
-                        xy, ex, ey = _cxy, _cex, _cey
+                        xy, fl, ex, ey = _cxy, _cfl, _cex, _cey
                     if len(xy) >= _det_target:
                         break
-            return xy, ex, ey
+            return xy, fl, ex, ey
 
         sci_ex = sci_ey = ref_ex = ref_ey = None
+        sci_flux = ref_flux = None
         if sci_xy_override is not None:
             sci_xy = np.asarray(sci_xy_override, float)
             if sci_xy.ndim != 2 or sci_xy.shape[1] != 2 or len(sci_xy) < 5:
                 return None
         else:
-            sci_xy, sci_ex, sci_ey = _det_ladder(sci_data)
-        ref_xy, ref_ex, ref_ey = _det_ladder(ref_data)
+            sci_xy, sci_flux, sci_ex, sci_ey = _det_ladder(sci_data)
+        ref_xy, ref_flux, ref_ex, ref_ey = _det_ladder(ref_data)
 
         if sci_xy is None or ref_xy is None:
             return None
@@ -3105,6 +3108,80 @@ def compute_alignment_rms(
         mutual = (i_rs[i_sr] == idx_s) & np.isfinite(d_sr)
         if not np.any(mutual):
             return None
+
+        # Photometric pair-consistency filter.  Mutual nearest neighbours
+        # are used as anchors on the assumption they are the same source.
+        # When the catalogs have very different depths, sources absent
+        # from the shallower image falsely pair to their nearest detected
+        # neighbour; those different-star pairings cluster where detection
+        # drops out (the aligned-footprint boundary) and masquerade as
+        # regional misregistration in the neighbourhood-median metric.
+        # A same-source pair keeps its instrumental-mag offset even when
+        # genuinely misregistered, so a robust offset-tolerance cut
+        # removes different-star pairs without touching real residuals.
+        # Untestable pairs (non-positive flux) are kept: missing
+        # photometry is not evidence of a bad pair.
+        _mag_tol = float(_ts_cfg.get("alignment_match_mag_tol", 2.0) or 0.0)
+        if (
+            _mag_tol > 0
+            and sci_flux is not None
+            and ref_flux is not None
+            and len(sci_flux) == len(sci_xy)
+            and len(ref_flux) == len(ref_xy)
+        ):
+            _f_s = np.asarray(sci_flux, float)[mutual]
+            _f_r = np.asarray(ref_flux, float)[i_sr[mutual]]
+            _d_p = d_sr[mutual]
+            _fm = (
+                np.isfinite(_f_s) & np.isfinite(_f_r) & (_f_s > 0) & (_f_r > 0)
+            )
+            # The mag offset must be anchored on close pairs: at larger
+            # separations a wrong pairing is systematic (the nearest sci
+            # source to a faint ref star is a *brighter* star), so bad
+            # pairs dominate the dmag population and an all-pairs median
+            # would invert the cut, rejecting true anchors instead.
+            # In a well-aligned field close pairs are overwhelmingly
+            # same-source; when the field really is misregistered by more
+            # than the near radius this sample is thin or scattered and
+            # the filter stays inactive (global gates still catch it).
+            _near = _fm & (_d_p <= max(1.5, 0.75 * fwhm))
+            # Only filter when close pairs are a substantial fraction of
+            # the testable set.  On a genuinely misregistered field the
+            # near sample is a handful of coincidences whose biased
+            # offset could reject the true (widely separated) pairs and
+            # mask the misregistration the global gates exist to catch.
+            _near_min = max(5, int(np.ceil(0.25 * float(np.sum(_fm)))))
+            if int(np.sum(_near)) >= _near_min:
+                _dm_near = -2.5 * np.log10(_f_s[_near]) + 2.5 * np.log10(
+                    _f_r[_near]
+                )
+                _mag_zp = float(np.median(_dm_near))
+                _dm_mad = float(
+                    1.4826 * np.median(np.abs(_dm_near - _mag_zp))
+                )
+                # If the near-pair photometry itself is inconsistent
+                # (e.g. very different bands), the cut cannot separate
+                # good from bad pairs - leave the match list unchanged.
+                if np.isfinite(_dm_mad) and _dm_mad < _mag_tol:
+                    _dm = -2.5 * np.log10(_f_s[_fm]) + 2.5 * np.log10(
+                        _f_r[_fm]
+                    )
+                    _inco = np.abs(_dm - _mag_zp) > _mag_tol
+                    if np.any(_inco):
+                        _drop_idx = np.where(mutual)[0][
+                            np.where(_fm)[0][_inco]
+                        ]
+                        mutual[_drop_idx] = False
+                        logger.info(
+                            "Alignment RMS: dropped %d photometrically "
+                            "inconsistent mutual pairs (|dmag - med| > "
+                            "%.1f mag) - different sources, not "
+                            "misregistration.",
+                            int(np.sum(_inco)),
+                            _mag_tol,
+                        )
+                        if not np.any(mutual):
+                            return None
 
         d_mut = d_sr[mutual]
         _mut_mask = np.isfinite(d_mut) & (d_mut <= max_sep)
@@ -4510,6 +4587,116 @@ def _close_group_survivor_indices(xy, flux, min_sep):
         idxs = np.asarray(idxs)
         keep.append(int(idxs[np.argmax(flux[idxs])]))
     return np.sort(np.asarray(keep))
+
+
+def _filter_matched_pairs_photometric(
+    sci_flux, tpl_flux, sep, mag_tol, near_radius
+):
+    """Drop matched pairs whose instrumental-mag offset is inconsistent.
+
+    Positionally matched pairs can still be different sources (a
+    systematic nearest-neighbour chain, or a counterpart that fell off
+    the frame).  A same-source pair keeps its instrumental-mag offset
+    under any registration, so pairs whose dmag disagrees with the
+    anchored field offset are different stars, not misregistration.
+
+    The offset is anchored on the closest-separation pairs - those are
+    overwhelmingly same-source even under moderate misregistration - and
+    applied only when the anchored sample is coherent (MAD < ``mag_tol``):
+    an incoherent near sample (different bands, or a field where wrong
+    pairings dominate) cannot separate good from bad, so the list is
+    left unchanged rather than inverted.  Untestable pairs
+    (non-positive flux) are kept: missing photometry is not evidence of
+    a bad pair.
+
+    ``sep`` is the pair separation in the same units as ``near_radius``
+    (arcsec for sky matches, pixels for image matches).  Returns a
+    boolean keep-mask over the pair rows, or None when the filter cannot
+    run (too few flux-valid pairs, non-positive ``mag_tol``).
+    """
+    if mag_tol is None or float(mag_tol) <= 0:
+        return None
+    f_s = np.asarray(sci_flux, dtype=float)
+    f_r = np.asarray(tpl_flux, dtype=float)
+    d_p = np.asarray(sep, dtype=float)
+    if len(f_s) != len(f_r) or len(f_s) != len(d_p):
+        return None
+    fm = np.isfinite(f_s) & np.isfinite(f_r) & (f_s > 0) & (f_r > 0)
+    near = fm & (d_p <= float(near_radius))
+    near_min = max(5, int(np.ceil(0.25 * float(np.sum(fm)))))
+    if int(np.sum(near)) < near_min:
+        return None
+    dm_near = -2.5 * np.log10(f_s[near] / f_r[near])
+    mag_zp = float(np.median(dm_near))
+    dm_mad = float(1.4826 * np.median(np.abs(dm_near - mag_zp)))
+    if not np.isfinite(dm_mad) or dm_mad >= float(mag_tol):
+        return None
+    keep = np.ones(len(f_s), dtype=bool)
+    dm = -2.5 * np.log10(f_s[fm] / f_r[fm])
+    keep[np.where(fm)[0][np.abs(dm - mag_zp) > float(mag_tol)]] = False
+    return keep
+
+
+def _warp_psf_stretch(transform_xy, probe_xy, affine_scale, delta=1.0):
+    """Largest local PSF-width excursion a warp imposes on the product.
+
+    ``transform_xy`` maps output-grid coordinates to source coordinates
+    (the inverse mapping used by ``map_coordinates``).  It is called with
+    a (2, 1, n) coordinate array - the 3D convention spalipy's
+    ``full_transform`` requires - and must return the same shape.  The
+    local Jacobian ``J_T = d(src)/d(out)`` inverts to the forward map
+    ``J_F`` whose singular values are the PSF-width multipliers the warp
+    imposes at that point.  For a pure similarity transform of scale
+    ``s`` both singular values equal ``s``; a spline warp deviates from
+    that and broadens (or compresses) the PSF locally - the resampling
+    damage the position-based gates cannot see.  The metric is the
+    largest relative departure from the similarity prediction,
+    ``max(s1/s, s/s2)`` over probes: 1.0 for affine-only, >1 where the
+    spline stretches the PSF.
+
+    Returns the maximum excursion across ``probe_xy`` (n x 2 array of
+    output-grid ``x, y`` positions), or None when it cannot be computed
+    (too few probes, invalid scale, or a singular local transform).
+    """
+    pts = np.asarray(probe_xy, dtype=float).reshape(-1, 2)
+    if (
+        len(pts) < 3
+        or not np.isfinite(affine_scale)
+        or affine_scale <= 0
+        or float(delta) <= 0
+    ):
+        return None
+    coo = np.vstack([pts[:, 0], pts[:, 1]]).reshape(2, 1, -1)
+    try:
+        base = np.asarray(transform_xy(coo), dtype=float)
+        if base.shape != coo.shape:
+            return None
+        ex = np.zeros_like(coo)
+        ex[0] = float(delta)
+        ey = np.zeros_like(coo)
+        ey[1] = float(delta)
+        dx = np.asarray(transform_xy(coo + ex), dtype=float) - base
+        dy = np.asarray(transform_xy(coo + ey), dtype=float) - base
+    except Exception:
+        return None
+    dev_max = 0.0
+    for i in range(pts.shape[0]):
+        j_t = np.array(
+            [[dx[0, 0, i], dy[0, 0, i]], [dx[1, 0, i], dy[1, 0, i]]],
+            dtype=float,
+        ) / float(delta)
+        if not np.all(np.isfinite(j_t)):
+            continue
+        try:
+            sv = np.linalg.svd(np.linalg.inv(j_t), compute_uv=False)
+        except np.linalg.LinAlgError:
+            continue
+        if sv[-1] <= 0 or not np.all(np.isfinite(sv)):
+            continue
+        dev_max = max(
+            dev_max, sv[0] / affine_scale, affine_scale / sv[-1]
+        )
+    return dev_max if dev_max > 0 else None
 
 
 def _paired_detection_subsets(sci_det, tpl_det):
@@ -7855,7 +8042,9 @@ class Templates:
                 return mask, masked_centres
             elif nan_fraction > 0.5:
                 logger.warning(
-                    f"create_image_mask: image has {100 * nan_fraction:.1f}% NaNs; mask may be unreliable."
+                    f"create_image_mask: image has {100 * nan_fraction:.1f}% NaNs; "
+                    "source detection is limited to the finite footprint "
+                    "(the saturation layer is unaffected)."
                 )
 
             finite_data = data[np.isfinite(data)]
@@ -7897,13 +8086,40 @@ class Templates:
                     # Drop dilated components that contain an ignore position.
                     if ignore_xy and _nlab > 0:
                         _drop = np.zeros(_nlab + 1, dtype=bool)
+                        _areas = np.bincount(_lab.ravel(), minlength=_nlab + 1)
                         for _px, _py in ignore_xy:
                             _ix, _iy = int(round(_px)), int(round(_py))
                             if (
                                 0 <= _ix < sat_mask.shape[1]
                                 and 0 <= _iy < sat_mask.shape[0]
                             ):
-                                _drop[_lab[_iy, _ix]] = True
+                                _lab_at = _lab[_iy, _ix]
+                                _drop[_lab_at] = True
+                                if _lab_at > 0:
+                                    # The whole dilated component is unmasked
+                                    # to protect the target; make the rescued
+                                    # area visible since residual contamination
+                                    # there reaches the photometry with no
+                                    # other flag.
+                                    logger.warning(
+                                        "create_image_mask: position (%.1f, %.1f) "
+                                        "inside a dilated saturated component - "
+                                        "leaving its %d pixels unmasked; "
+                                        "measurement there may be contaminated.",
+                                        float(_px),
+                                        float(_py),
+                                        int(_areas[_lab_at]),
+                                    )
+                                    _rec = getattr(self, "_target_mask_drops", None)
+                                    if _rec is None:
+                                        _rec = self._target_mask_drops = []
+                                    _rec.append(
+                                        (
+                                            float(_px),
+                                            float(_py),
+                                            int(_areas[_lab_at]),
+                                        )
+                                    )
                         if np.any(_drop[1:]):
                             sat_mask[_drop[_lab]] = False
                             _lab, _nlab = _ndi_label(sat_mask)
@@ -9314,8 +9530,9 @@ class Templates:
                         column (1 = found only at the lowered threshold): they
                         are candidate anchors, not evidence -- a match list
                         dominated by them is weaker than its size suggests.
-                        Centroid errors (errx/erry) are kept for downstream
-                        uncertainty-aware weighting.
+                        Centroid errors (errx/erry) are kept for the
+                        downstream wrms_norm verification gate - spalipy's
+                        spline fit does not accept per-point weights.
                         """
                         _det = _detect_sextractor_sources(
                             data,
@@ -9622,6 +9839,58 @@ class Templates:
                         _tpl_det_all = tpl_det
                         _sci_matched = sci_det[_mutual]
                         _tpl_matched = tpl_det[_idx_tpl[_mutual]]
+
+                        # Photometric identity check on the trusted pair
+                        # list.  Mutual-NN cannot flag a coherent wrong
+                        # pairing (systematic nearest-neighbour chain, or
+                        # a lone in-radius neighbour in a sparse field) -
+                        # and the held-out anchors below are drawn from
+                        # this same population, so they cannot falsify
+                        # pair identity either.  This is the one upstream
+                        # check that can.
+                        _pk = (
+                            _filter_matched_pairs_photometric(
+                                _sci_matched["flux"],
+                                _tpl_matched["flux"],
+                                np.asarray(
+                                    _sep2d[_mutual].to_value(u.arcsec), float
+                                ),
+                                _ts_cfg.get("alignment_match_mag_tol", 2.0),
+                                max(
+                                    1.5,
+                                    0.75
+                                    * fwhm_pix
+                                    * float(
+                                        self.input_yaml.get(
+                                            "pixel_scale", 1.0
+                                        )
+                                        or 1.0
+                                    ),
+                                ),
+                            )
+                            if (
+                                "flux" in _sci_matched.colnames
+                                and "flux" in _tpl_matched.colnames
+                            )
+                            else None
+                        )
+                        if _pk is not None and not np.all(_pk):
+                            _n_drop = int(np.count_nonzero(~_pk))
+                            _sci_matched = _sci_matched[_pk]
+                            _tpl_matched = _tpl_matched[_pk]
+                            logger.info(
+                                "spalipy: dropped %d photometrically "
+                                "inconsistent RA/DEC pair(s) "
+                                "(|dmag - med| > %.1f mag) - different "
+                                "sources, not misregistration.",
+                                _n_drop,
+                                float(
+                                    _ts_cfg.get(
+                                        "alignment_match_mag_tol", 2.0
+                                    )
+                                    or 2.0
+                                ),
+                            )
 
                         logger.info(
                             "spalipy: RA/DEC matching sci %d + tpl %d -> %d matched pairs "
@@ -9935,6 +10204,7 @@ class Templates:
                     # circular because the spline minimises exactly those.
                     _holdout_src_xy = None
                     _holdout_tpl_xy = None
+                    _pair_src_xy_all = None
                     if _paired_catalog_match and bool(
                         _sp_cfg.get("spalipy_use_matched_pairs", True)
                     ):
@@ -10072,18 +10342,27 @@ class Templates:
                     # count suggests.
                     _sp_deep_frac = 0.0
                     try:
-                        if "det_tier" in _sp_template_det.colnames and len(
-                            _sp_template_det
-                        ):
-                            _sp_deep_frac = float(
-                                np.mean(np.asarray(_sp_template_det["det_tier"]) > 0)
-                            )
-                            if _sp_deep_frac > 0:
-                                logger.info(
-                                    "spalipy: %.0f%% of the matched pool comes "
-                                    "from the deep low-threshold pass.",
-                                    100.0 * _sp_deep_frac,
+                        for _det_side in (_sp_template_det, _sp_source_det):
+                            if "det_tier" in _det_side.colnames and len(
+                                _det_side
+                            ):
+                                _sp_deep_frac = max(
+                                    _sp_deep_frac,
+                                    float(
+                                        np.mean(
+                                            np.asarray(
+                                                _det_side["det_tier"]
+                                            )
+                                            > 0
+                                        )
+                                    ),
                                 )
+                        if _sp_deep_frac > 0:
+                            logger.info(
+                                "spalipy: %.0f%% of the matched pool comes "
+                                "from the deep low-threshold pass.",
+                                100.0 * _sp_deep_frac,
+                            )
                     except Exception:
                         _sp_deep_frac = 0.0
                     if len(sci_det) < _n_sci_dedup or len(_tpl_det) < _n_tpl_dedup:
@@ -10478,6 +10757,15 @@ class Templates:
                                 "interp_order": _interp_order,
                                 "sub_tile": _try_sub_tile,
                                 "spline_order": _try_order,
+                                # The full-grid coordinate map is
+                                # 2*shape*float64 - ~1 GB transient on an
+                                # 8k^2 frame.  spalipy cannot chunk that
+                                # map, but memmap spills the aligned
+                                # product+mask, cutting the resident
+                                # footprint past ~64 MP.
+                                "use_memmap": bool(
+                                    scienceImage.size > 64_000_000
+                                ),
                                 "cval": np.nan,
                                 # _tpl_fill is already float64 and is only
                                 # read downstream; copying is dead work.
@@ -10490,6 +10778,35 @@ class Templates:
                             }
                             with quiet_root_logger():
                                 sp = Spalipy(_tpl_fill, **_sp_kwargs)
+                            # Private-state contract probe: the paired
+                            # path writes underscored internals directly.
+                            # A drifted 3.x release would otherwise fail
+                            # deep inside the try with a bare
+                            # AttributeError; probe once and fall to quad
+                            # matching with an explicit reason.
+                            if _use_paired and not all(
+                                hasattr(sp, a)
+                                for a in (
+                                    "_affine_transform",
+                                    "_source_det_matched",
+                                    "_template_det_matched",
+                                    "_sbs_x",
+                                    "_sbs_y",
+                                    "_spline_transform",
+                                    "_aligned_data",
+                                    "_aligned_mask",
+                                    "_alignment_failed",
+                                    "affine_transform",
+                                    "full_transform",
+                                )
+                            ):
+                                logger.warning(
+                                    "spalipy: installed version lacks the "
+                                    "private-state contract the paired-"
+                                    "transform path writes - falling back "
+                                    "to quad matching."
+                                )
+                                _use_paired = False
                         else:
                             # Reuse the solved quad match and affine; only the
                             # spline stage is re-fit at the new order.  Clear
@@ -10725,6 +11042,7 @@ class Templates:
 
                     _postfit_anchor_xy = None
                     _postfit_dxy = None
+                    _tpl_coo = None
                     try:
                         _n_matched = 0
                         _sdm = getattr(sp, "_source_det_matched", None)
@@ -10914,22 +11232,17 @@ class Templates:
                     # footprint by |det(A)| (e.g. ~0.4x when mapping a
                     # 0.5"/px template onto a 0.79"/px science grid).
                     try:
-                        _aff_det = abs(
-                            float(np.linalg.det(sp.affine_transform.params[:2, :2]))
+                        # SimilarityTransform.scale is a scalar (area
+                        # s^2); AffineTransform.scale is (sx, sy)
+                        # (area sx*sy).  |prod| ^ (2/ndim) covers both.
+                        _s = np.asarray(sp.affine_transform.scale, dtype=float)
+                        _aff_det = float(np.abs(np.prod(_s))) ** (
+                            2.0 / max(_s.size, 1)
                         )
                         if not np.isfinite(_aff_det) or _aff_det <= 0:
                             _aff_det = 1.0
                     except Exception:
-                        try:
-                            # SimilarityTransform.scale is a scalar (area
-                            # s^2); AffineTransform.scale is (sx, sy)
-                            # (area sx*sy).  |prod| ^ (2/ndim) covers both.
-                            _s = np.asarray(sp.affine_transform.scale, dtype=float)
-                            _aff_det = float(np.abs(np.prod(_s))) ** (
-                                2.0 / max(_s.size, 1)
-                            )
-                        except Exception:
-                            _aff_det = 1.0
+                        _aff_det = 1.0
                     _min_ff, _attainable_ff = _finite_coverage_floor(
                         _ts_cfg.get("alignment_min_finite_fraction", 0.25),
                         float(np.count_nonzero(~_tpl_nan)),
@@ -11037,6 +11350,8 @@ class Templates:
                                 scienceImage.shape,
                             )
                             _verification_source = "holdout"
+                            if _quad_rms is not None:
+                                _quad_rms["n_holdout"] = len(_verify_dxy)
                             # Cross-check the resampled image product: the
                             # transform can be correct while interpolation
                             # degrades the data.  Re-detection is circular
@@ -11134,15 +11449,27 @@ class Templates:
                             _med_off,
                             _rms_off,
                         )
+                        # Held-out anchors are deliberately ~25% of the
+                        # pair pool: feeding that count into the field
+                        # gate would demote every scatter failure on
+                        # independent evidence to warn.  The holdouts are
+                        # a fair random sample of the pool, so the pool
+                        # size is the honest representativeness count.
+                        _n_for_gate = (
+                            _quad_rms.get("n_matched") if _quad_rms else None
+                        )
+                        if (
+                            _verification_source == "holdout"
+                            and _pair_src_xy_all is not None
+                        ):
+                            _n_for_gate = len(_pair_src_xy_all)
                         _sp_quality, _sp_reasons = _classify_alignment_quality(
                             _med_off,
                             _rms_off,
                             _p90_off,
                             _quad_rms.get("coverage_ok") if _quad_rms else None,
                             *_gates,
-                            n_matched=(
-                                _quad_rms.get("n_matched") if _quad_rms else None
-                            ),
+                            n_matched=_n_for_gate,
                             min_n_field_gate=_gate_min_n,
                             translation_only=bool(_quad_rms.get("coherent_cluster"))
                             if _quad_rms
@@ -11199,6 +11526,64 @@ class Templates:
                                 "available; transform accuracy between "
                                 "anchors is unverified" % _verification_source
                             )
+                        # Resampling-damage gate on the warp itself: the
+                        # local Jacobian of the fitted transform is the
+                        # PSF-width multiplier the aligned template
+                        # carries into the convolution.  Position-based
+                        # gates cannot see a 20% PSF stretch between
+                        # anchors; the Jacobian can - it is a property of
+                        # the transform, not of re-detection.  Probe at
+                        # the matched positions (where the product
+                        # matters) plus a coarse grid.  Affine-only fits
+                        # score ~1.0 and are skipped.
+                        _warp_stretch_tol = float(
+                            _sp_cfg.get("spalipy_max_psf_stretch", 1.15)
+                            or 1.15
+                        )
+                        if _warp_stretch_tol > 1 and getattr(
+                            sp, "_sbs_x", None
+                        ) is not None and sp._sbs_x[0] is not None:
+                            _stretch_pts = (
+                                _tpl_coo
+                                if _tpl_coo is not None
+                                else _verify_anchor_xy
+                            )
+                            if _stretch_pts is None:
+                                _stretch_pts = _postfit_anchor_xy
+                            if (
+                                _stretch_pts is not None
+                                and len(_stretch_pts) >= 3
+                            ):
+                                if len(_stretch_pts) > 64:
+                                    _stretch_pts = _stretch_pts[
+                                        np.linspace(
+                                            0, len(_stretch_pts) - 1, 64
+                                        ).astype(int)
+                                    ]
+                                _warp_dev = _warp_psf_stretch(
+                                    lambda c: sp.full_transform(c, 0),
+                                    _stretch_pts,
+                                    float(sp.affine_transform.scale),
+                                )
+                                if _warp_dev is not None:
+                                    _quad_rms = _quad_rms or {}
+                                    _quad_rms["warp_psf_stretch"] = float(
+                                        _warp_dev
+                                    )
+                                    if (
+                                        _warp_dev > _warp_stretch_tol
+                                        and _sp_quality == "pass"
+                                    ):
+                                        _sp_quality = "warn"
+                                        _sp_reasons.append(
+                                            "spline warp locally "
+                                            "stretches/compresses the PSF "
+                                            "by %.0f%% beyond the "
+                                            "similarity scale - resampling "
+                                            "damage the position gates "
+                                            "cannot see"
+                                            % (100.0 * (_warp_dev - 1.0))
+                                        )
                         if _quad_rms is not None:
                             _quad_rms["verification_source"] = _verification_source
                     except Exception:
@@ -15851,11 +16236,11 @@ class Templates:
             # so that true near-zero sentinel pixels (written by SWarp/SFFT in
             # no-coverage regions) are correctly marked as invalid.
             template_mask_nans = (
-                (np.abs(templateImage) < 1.1e-20) | (~np.isfinite(templateImage))
+                contiguous_zero_mask(templateImage) | (~np.isfinite(templateImage))
             ).astype(np.int32)
 
             science_mask_nans = (
-                (np.abs(scienceImage) < 1.1e-20) | (~np.isfinite(scienceImage))
+                contiguous_zero_mask(scienceImage) | (~np.isfinite(scienceImage))
             ).astype(np.int32)
 
             # Template mask is deliberately shallow: large sources, catalog
@@ -16018,6 +16403,47 @@ class Templates:
                 np.mean(mask_essential) * 100.0,
                 np.mean(mask_sources) * 100.0,
             )
+
+            # Warn early when a target lands on non-finite input pixels: the
+            # subtraction will still run to completion and downstream
+            # photometry degrades to a flagged non-detection, which reads as
+            # a pipeline failure rather than a coverage gap.
+            for _pos in target_location or []:
+                try:
+                    _cx, _cy = float(_pos[0]), float(_pos[1])
+                except (TypeError, ValueError, IndexError):
+                    continue
+                _ix, _iy = int(round(_cx)), int(round(_cy))
+                if not (
+                    0 <= _ix < scienceImage.shape[1]
+                    and 0 <= _iy < scienceImage.shape[0]
+                ):
+                    continue
+                _bad_inputs = []
+                if not np.isfinite(templateImage[_iy, _ix]):
+                    _bad_inputs.append("template")
+                if not np.isfinite(scienceImage[_iy, _ix]):
+                    _bad_inputs.append("science")
+                if _bad_inputs:
+                    logger.warning(
+                        "Target (%.1f, %.1f) has no data at its pixel in the "
+                        "%s image - the subtraction will run but the "
+                        "difference image is NaN at the target, so photometry "
+                        "yields a flagged non-detection rather than a "
+                        "measurement.",
+                        _cx,
+                        _cy,
+                        " and ".join(_bad_inputs),
+                    )
+
+            # Saturated components rescued to protect a target stay unmasked
+            # (see create_image_mask); record them so the photometry stage
+            # can flag those epochs as suspect rather than trusted.
+            _mask_drops = getattr(self, "_target_mask_drops", None)
+            if _mask_drops:
+                self.input_yaml["subtraction_target_mask_drops"] = list(
+                    _mask_drops
+                )
 
             visualization_mask = universal_mask.copy()
 
