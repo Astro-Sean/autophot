@@ -27,6 +27,7 @@ import pathlib
 import glob
 import shutil
 from ..core.functions import set_size, get_distance_modulus, border_msg
+from ..core.quality_flags import QualityFlag
 from ..core.plotting_utils import (
     apply_autophot_mplstyle,
     get_marker_size,
@@ -396,6 +397,170 @@ def _inverted_fit_series_to_bool(series: pd.Series) -> pd.Series:
     return pd.Series(out, index=idx)
 
 
+# Generic CSV-safe boolean parser shared by flag columns such as
+# zp_<method>_reliable.
+_series_to_bool = _inverted_fit_series_to_bool
+
+
+def _mask_implausible_limit(limiting_mag: pd.Series, col_label: str) -> pd.Series:
+    """NaN-out finite values outside the [15, 30] mag plausibility window.
+
+    The window drops garbage limits but was previously silent: shallow or
+    bright fields can produce genuine limits below 15 mag.  Masked epochs
+    are logged so a dropped value is never mistaken for a missing one.
+    """
+    oob = np.isfinite(limiting_mag) & (
+        (limiting_mag < 15) | (limiting_mag > 30)
+    )
+    if bool(np.any(oob)):
+        logging.warning(
+            "Limiting-mag plausibility window: %d value(s) outside "
+            "[15, 30] mag set to NaN (%s): %s",
+            int(np.sum(oob)),
+            col_label,
+            ", ".join(
+                f"{float(v):.2f}" for v in np.asarray(limiting_mag[oob])[:10]
+            ),
+        )
+    limiting_mag.loc[~np.isfinite(limiting_mag) | oob] = np.nan
+    return limiting_mag
+
+
+def _resolve_upper_limit(df: pd.DataFrame, upper_col: str) -> pd.Series:
+    """5-sigma upper limit, falling back to the 50% completeness limit.
+
+    Finite values outside the (10, 30) mag window previously swapped to
+    lmag silently; they are logged now, since the fallback changes which
+    detection threshold a non-detection row represents.
+    """
+    upper = pd.to_numeric(df[upper_col], errors="coerce")
+    in_window = np.isfinite(upper) & (upper > 10) & (upper < 30)
+    oob = np.isfinite(upper) & ~in_window
+    if bool(np.any(oob)):
+        logging.warning(
+            "Upper-limit window: %d value(s) outside (10, 30) mag in %s "
+            "replaced by the 50%% completeness limit: %s",
+            int(np.sum(oob)),
+            upper_col,
+            ", ".join(
+                f"{float(v):.2f}" for v in np.asarray(upper[oob])[:10]
+            ),
+        )
+    out = upper.copy()
+    out[~in_window] = df["lmag"]
+    return out
+
+
+def _epoch_flags(df: pd.DataFrame, method: str, zp_col: str) -> pd.Series:
+    """Per-epoch flag strings for the photometry table.
+
+    Assembles every quality verdict a row carries into one cell: the
+    decoded ``quality_flags`` bitmask names first (the canonical
+    verdict), then the pipeline ``photometry_flags`` tokens, the
+    matching-method ``zp_*_flags`` reasons, and the
+    ``limit_consistent``/``diff_quality`` outcomes.  Empty when clean.
+    """
+    m_low = str(method).strip().lower()
+    flag_col = next(
+        (c for c in (f"{zp_col}_flags", f"zp_{m_low}_flags") if c in df.columns),
+        None,
+    )
+    rel_col = next(
+        (
+            c
+            for c in (f"{zp_col}_reliable", f"zp_{m_low}_reliable")
+            if c in df.columns
+        ),
+        None,
+    )
+    n = len(df)
+    phot = (
+        df["photometry_flags"].fillna("").astype(str)
+        if "photometry_flags" in df.columns
+        else pd.Series([""] * n, index=df.index)
+    )
+    zpf = (
+        df[flag_col].fillna("").astype(str)
+        if flag_col
+        else pd.Series([""] * n, index=df.index)
+    )
+    rel_ok = (
+        _series_to_bool(df[rel_col])
+        if rel_col is not None
+        else None
+    )
+    if "quality_flags" in df.columns:
+        qfn = []
+        for v in df["quality_flags"]:
+            try:
+                qfn.append(
+                    "; ".join(QualityFlag(int(v)).flag_names())
+                    if np.isfinite(v)
+                    else ""
+                )
+            except (TypeError, ValueError):
+                qfn.append("")
+    else:
+        qfn = [""] * n
+    lc_bad = (
+        df["limit_consistent"].astype(str).str.strip().str.lower()
+        .isin(("false", "0", "0.0"))
+        if "limit_consistent" in df.columns
+        else pd.Series(False, index=df.index)
+    )
+    dq = (
+        df["diff_quality"].fillna("").astype(str).str.strip()
+        if "diff_quality" in df.columns
+        else pd.Series([""] * n, index=df.index)
+    )
+    un_col = next(
+        (
+            c
+            for c in (f"{zp_col}_unassessed", f"zp_{m_low}_unassessed")
+            if c in df.columns
+        ),
+        None,
+    )
+    unas = (
+        df[un_col].fillna("").astype(str)
+        if un_col
+        else pd.Series([""] * n, index=df.index)
+    )
+    out = []
+    for i, (p, z, q, lb, d, u) in enumerate(
+        zip(phot, zpf, qfn, lc_bad, dq, unas)
+    ):
+        toks = []
+        if q:
+            toks.append(q)
+        if p.strip():
+            toks.append(p.strip())
+        if z.strip():
+            toks.append(z.strip())
+        # Only synthesize a ZP verdict when neither the bitmask names nor
+        # a flag reason already say it.
+        if (
+            rel_ok is not None
+            and not rel_ok.iloc[i]
+            and not z.strip()
+            and not q
+        ):
+            toks.append("zp unreliable")
+        # ZP checks that could not run are an assessment gap, not a
+        # detected defect - recorded as coverage, not a failure verdict.
+        if u.strip():
+            _un = ", ".join(
+                s.split(" (")[0].strip() for s in u.split(";") if s.strip()
+            )
+            toks.append(f"zp unassessed: {_un}")
+        if lb:
+            toks.append("limit inconsistent")
+        if d in ("downgrade", "fail"):
+            toks.append(f"diff_quality {d}")
+        out.append("; ".join(toks))
+    return pd.Series(out, index=df.index)
+
+
 def _resolve_band_triplet(cols, band: str, method: str):
     """
     Resolve the (mag, err, zp) column names for a band/method.
@@ -437,11 +602,7 @@ def _lmag_to_apparent(df: pd.DataFrame, zp_col: str) -> pd.Series:
 
     limiting_mag = li + zp
 
-    # Mask non-finite and implausible limiting mags (<15 or >30).
-    invalid_mask = (~np.isfinite(limiting_mag)) | (limiting_mag < 15) | (limiting_mag > 30)
-    limiting_mag.loc[invalid_mask] = np.nan
-
-    return limiting_mag
+    return _mask_implausible_limit(limiting_mag, col)
 
 
 def _lmag_to_apparent_multi_snr(df: pd.DataFrame, zp_col: str, snr_thresholds: list = None, input_yaml: dict = None) -> dict:
@@ -523,9 +684,7 @@ def _lmag_to_apparent_multi_snr(df: pd.DataFrame, zp_col: str, snr_thresholds: l
         else:
             limiting_mag = li + zp
 
-        # Mask non-finite and implausible limiting mags (<15 or >30).
-        invalid_mask = (~np.isfinite(limiting_mag)) | (limiting_mag < 15) | (limiting_mag > 30)
-        limiting_mag.loc[invalid_mask] = np.nan
+        limiting_mag = _mask_implausible_limit(limiting_mag, col_name)
 
         result[col_name] = limiting_mag.round(3)
 
@@ -1021,6 +1180,7 @@ def plot_lightcurve(
     plotted_inverted_hatch = False
     plotted_positive_flux_marker = False
     plotted_marginal_chi2_marker = False
+    plotted_zp_flag_marker = False
     mid_idx = (
         len(bands_in_data) - 1
     ) // 2  # reference band (offset 0) is the middle one
@@ -1067,11 +1227,7 @@ def plot_lightcurve(
         upper_limit_snr = 5.0  # ZTF SNU default
         upper_limit_col = f"limiting_mag_{upper_limit_snr:.0f}s2n"
         if upper_limit_col in df.columns:
-            # main.py outputs apparent magnitude columns directly
-            df["lmag_upper"] = pd.to_numeric(df[upper_limit_col], errors="coerce")
-            # Use 5sigma limit where valid, otherwise fall back to 50% completeness limit
-            valid_upper = np.isfinite(df["lmag_upper"]) & (df["lmag_upper"] > 10) & (df["lmag_upper"] < 30)
-            df.loc[~valid_upper, "lmag_upper"] = df.loc[~valid_upper, "lmag"]
+            df["lmag_upper"] = _resolve_upper_limit(df, upper_limit_col)
         else:
             df["lmag_upper"] = df["lmag"]
 
@@ -1355,6 +1511,38 @@ def plot_lightcurve(
                     ax.scatter([], [], s=get_marker_size('medium'), c=c, marker='o', edgecolors='black',
                              linewidth=0.8, label=leg_label if leg_label else "")
 
+            # Flagged-zeropoint epochs keep their detection marker (the
+            # calibrated columns stay populated by design) but get an open
+            # red ring so they cannot read as clean points.
+            _rel_col = next(
+                (
+                    c2
+                    for c2 in (
+                        f"{zp_col}_reliable",
+                        f"zp_{str(method).strip().lower()}_reliable",
+                    )
+                    if c2 in all_detects.columns
+                ),
+                None,
+            )
+            _unrel = (
+                ~_series_to_bool(all_detects[_rel_col])
+                if _rel_col is not None
+                else pd.Series(False, index=all_detects.index)
+            )
+            if bool(_unrel.any()):
+                plotted_zp_flag_marker = True
+                ax.scatter(
+                    x_transform(all_detects[_unrel].mjd),
+                    all_detects[_unrel]["plot_mag"],
+                    s=get_marker_size('medium') * 2.5,
+                    facecolors='none',
+                    edgecolors='red',
+                    linewidth=1.0,
+                    marker='o',
+                    zorder=4,
+                )
+
         if show_limits and not nondetects.empty:
             has_limits_plotted = True
             # Use ZTF-style SNU (5sigma) upper limit for non-detections where available
@@ -1375,6 +1563,35 @@ def plot_lightcurve(
                 alpha=0.85,
                 zorder=1,
             )
+            # Flagged ZPs also compromise the upper limits they calibrate.
+            _nd_rel_col = next(
+                (
+                    c2
+                    for c2 in (
+                        f"{zp_col}_reliable",
+                        f"zp_{str(method).strip().lower()}_reliable",
+                    )
+                    if c2 in nondetects.columns
+                ),
+                None,
+            )
+            _nd_unrel = (
+                ~_series_to_bool(nondetects[_nd_rel_col])
+                if _nd_rel_col is not None
+                else pd.Series(False, index=nondetects.index)
+            )
+            if bool(_nd_unrel.any()):
+                plotted_zp_flag_marker = True
+                ax.scatter(
+                    x_transform(nondetects[_nd_unrel].mjd),
+                    nondetects[_nd_unrel][limit_col] + band_offset,
+                    s=get_marker_size('medium') * 2.5,
+                    facecolors='none',
+                    edgecolors='red',
+                    linewidth=1.0,
+                    marker='o',
+                    zorder=4,
+                )
             # If this filter has only non-detections, still include it in the legend
             # as a standard detection marker (circle) so users can see the filter list.
             if all_detects.empty and leg_label:
@@ -1493,6 +1710,21 @@ def plot_lightcurve(
         )
         handles.append(marginal_handle)
         labels.append(f"Marginal (high chi^2, >{chi2_marginal_threshold:g})")
+    if plotted_zp_flag_marker and "ZP flagged unreliable" not in labels:
+        zp_flag_handle = Line2D(
+            [0],
+            [0],
+            color="black",
+            marker="o",
+            markersize=get_marker_size('medium'),
+            markerfacecolor="none",
+            markeredgecolor="red",
+            markeredgewidth=1.0,
+            ls="",
+            label="ZP flagged unreliable",
+        )
+        handles.append(zp_flag_handle)
+        labels.append("ZP flagged unreliable")
 
     # Choose number of legend columns so that the legend is taller than wide.
     n_labels = len(labels)
@@ -1591,17 +1823,11 @@ def plot_lightcurve(
             upper_limit_snr = 5.0
             upper_limit_col = f"limiting_mag_{upper_limit_snr:.0f}s2n"
             if upper_limit_col in d1.columns:
-                # main.py outputs apparent magnitude columns directly
-                d1["lmag_upper"] = pd.to_numeric(d1[upper_limit_col], errors="coerce")
-                valid_upper = np.isfinite(d1["lmag_upper"]) & (d1["lmag_upper"] > 10) & (d1["lmag_upper"] < 30)
-                d1.loc[~valid_upper, "lmag_upper"] = d1.loc[~valid_upper, "lmag"]
+                d1["lmag_upper"] = _resolve_upper_limit(d1, upper_limit_col)
             else:
                 d1["lmag_upper"] = d1["lmag"]
             if upper_limit_col in d2.columns:
-                # main.py outputs apparent magnitude columns directly
-                d2["lmag_upper"] = pd.to_numeric(d2[upper_limit_col], errors="coerce")
-                valid_upper = np.isfinite(d2["lmag_upper"]) & (d2["lmag_upper"] > 10) & (d2["lmag_upper"] < 30)
-                d2.loc[~valid_upper, "lmag_upper"] = d2.loc[~valid_upper, "lmag"]
+                d2["lmag_upper"] = _resolve_upper_limit(d2, upper_limit_col)
             else:
                 d2["lmag_upper"] = d2["lmag"]
             if use_SNR_limit:
@@ -2098,11 +2324,7 @@ def generate_photometry_table(
         upper_limit_snr = 5.0  # ZTF SNU default
         upper_limit_col = f"limiting_mag_{upper_limit_snr:.0f}s2n"
         if upper_limit_col in data.columns:
-            # main.py outputs apparent magnitude columns directly
-            data["lmag_upper"] = pd.to_numeric(data[upper_limit_col], errors="coerce")
-            # Use 5sigma limit where valid, otherwise fall back to 50% completeness limit
-            valid_upper = np.isfinite(data["lmag_upper"]) & (data["lmag_upper"] > 10) & (data["lmag_upper"] < 30)
-            data.loc[~valid_upper, "lmag_upper"] = data.loc[~valid_upper, "lmag"]
+            data["lmag_upper"] = _resolve_upper_limit(data, upper_limit_col)
         else:
             data["lmag_upper"] = data["lmag"]
         if col.startswith("inst_"):
@@ -2172,6 +2394,7 @@ def generate_photometry_table(
                 'Date': Time(detects["mjd"], format="mjd").iso,
                 'Mag': mag_values.round(3),
                 'Error': detects[err_col].round(3),
+                'Flags': _epoch_flags(detects, method, zp_col),
             }
             if _include_telescope:
                 row_data['Telescope'] = _telescope_label_series(detects, _tel_aliases)
@@ -2182,7 +2405,7 @@ def generate_photometry_table(
             detects = detects.assign(**row_data)
 
             # Column order: base columns first, then all Limit_* columns.
-            base_cols = ["MJD", "Date", "Mag", "Error", "Filter"]
+            base_cols = ["MJD", "Date", "Mag", "Error", "Filter", "Flags"]
             limit_cols = sorted([k for k in limiting_mags.keys() if k.startswith('Limit')])
             all_cols = base_cols + limit_cols + (
                 ["Telescope"] if _include_telescope else []
@@ -2255,6 +2478,7 @@ def generate_photometry_table(
                     'Date': Time(inv_detects["mjd"], format="mjd").iso,
                     'Mag': mag_value.round(3),
                     'Error': _err_s,
+                    'Flags': _epoch_flags(inv_detects, method, zp_col),
                 }
                 if _include_telescope:
                     inv_row_data['Telescope'] = _telescope_label_series(
@@ -2267,7 +2491,7 @@ def generate_photometry_table(
                 inv_detects = inv_detects.assign(**inv_row_data)
 
                 # Column order: base columns first, then all Limit_* columns.
-                base_cols = ["MJD", "Date", "Mag", "Error", "Filter"]
+                base_cols = ["MJD", "Date", "Mag", "Error", "Filter", "Flags"]
                 limit_cols = sorted([k for k in limiting_mags_inv.keys() if k.startswith('Limit')])
                 all_cols = base_cols + limit_cols + (
                     ["Telescope"] if _include_telescope else []
@@ -2293,6 +2517,7 @@ def generate_photometry_table(
                 'Date': Time(nondetects["mjd"], format="mjd").iso,
                 'Mag': pd.Series(np.nan, index=nondetects.index, dtype=float),
                 'Error': pd.Series(np.nan, index=nondetects.index, dtype=float),
+                'Flags': _epoch_flags(nondetects, method, zp_col),
             }
             if _include_telescope:
                 nd_row_data['Telescope'] = _telescope_label_series(
@@ -2305,7 +2530,7 @@ def generate_photometry_table(
             nondetects = nondetects.assign(**nd_row_data)
 
             # Column order: base columns first, then all Limit_* columns.
-            base_cols = ["MJD", "Date", "Mag", "Error", "Filter"]
+            base_cols = ["MJD", "Date", "Mag", "Error", "Filter", "Flags"]
             limit_cols = sorted([k for k in limiting_mags_nd.keys() if k.startswith('Limit')])
             all_cols = base_cols + limit_cols + (
                 ["Telescope"] if _include_telescope else []
@@ -2323,7 +2548,7 @@ def generate_photometry_table(
             snr_thresholds = [3.0, 5.0]
 
         limit_cols = [f'Limit_{snr:.1f}S2N'.replace('.', 'p') for snr in snr_thresholds]
-        default_cols = ["MJD", "Date", "Mag", "Error", "Filter"] + limit_cols + (
+        default_cols = ["MJD", "Date", "Mag", "Error", "Filter", "Flags"] + limit_cols + (
             ["Telescope"] if _include_telescope else []
         )
         out_phot = pd.DataFrame(columns=default_cols)
