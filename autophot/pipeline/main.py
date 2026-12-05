@@ -219,6 +219,12 @@ from ..core.log_format import (
     reset_run_state,
     run_header,
 )
+
+# Clamp third-party chatter before the heavy imports below trigger it
+# (arviz backend detection via emcee in photometry.psf, reproject/dask
+# progress lines in subtraction.templates).
+silence_noisy_loggers()
+
 from .fwhm import Find_FWHM
 from ..analysis.limits import BETA_APERTURE_SIGMA_N, Limits, _analytic_psf_for_injection
 from ..analysis.plot import Plot
@@ -1394,14 +1400,38 @@ def shorten_filename_if_needed(original_path, max_length=255):
     return short_path, True
 
 
-def _run_sextractor_two_pass(config, fpath, **kwargs):
-    """Run SExtractor with optional FWHM refinement pass."""
-    fwhm, sources, scale = SExtractorWrapper(config=config).run(fpath, **kwargs)
-    if np.isfinite(fwhm):
-        fwhm, sources, scale = SExtractorWrapper(config=config).run(
-            fpath, use_FWHM=fwhm, **kwargs
+def _run_sextractor_two_pass(config, fpath, mismatch_frac=0.25, **kwargs):
+    """Run SExtractor with an optional FWHM refinement pass.
+
+    Pass 1 sizes the detection kernel and DETECT_MINAREA from whatever
+    FWHM is available up front (config default or header keyword); pass 2
+    re-detects with the measured FWHM.  The second pass only runs when the
+    measured FWHM disagrees with the kernel FWHM by more than
+    ``mismatch_frac`` (relative) - e.g. a 3.0 px kernel assumed on a
+    1.5 px image suppresses faint undersampled sources, while a
+    well-matched kernel buys nothing from a re-run.
+
+    Returns
+    -------
+    (fwhm, sources, scale, wrapper)
+        ``wrapper`` is the last SExtractorWrapper used, so callers can
+        read ``fwhm_err``/``fwhm_for_kernel``.
+    """
+    wrapper = SExtractorWrapper(config=config)
+    fwhm, sources, scale = wrapper.run(fpath, **kwargs)
+    kernel_fwhm = getattr(wrapper, "fwhm_for_kernel", np.nan)
+    if (
+        np.isfinite(fwhm)
+        and fwhm > 0
+        and not (
+            np.isfinite(kernel_fwhm)
+            and kernel_fwhm > 0
+            and abs(fwhm - kernel_fwhm) / kernel_fwhm <= mismatch_frac
         )
-    return fwhm, sources, scale
+    ):
+        wrapper = SExtractorWrapper(config=config)
+        fwhm, sources, scale = wrapper.run(fpath, use_FWHM=fwhm, **kwargs)
+    return fwhm, sources, scale, wrapper
 
 
 def _fwhm_mag_xy(_frame):
@@ -3562,9 +3592,19 @@ def run_photometry():
         begin_stage("Source detection and FWHM")
         _fwhm_err = np.nan
         try:
-            _sex_wrapper = SExtractorWrapper(config=input_yaml)
-            ImageFWHM, FWHMSources, scale = _sex_wrapper.run(
-                fpath,
+            # Two-pass: the first run's kernel is sized from a guessed FWHM
+            # (config default 3.0 or a header keyword), which mismatches on
+            # undersampled fields and suppresses faint point sources via
+            # DETECT_MINAREA; the second pass re-detects with the measured
+            # FWHM when the two disagree materially.
+            (
+                ImageFWHM,
+                FWHMSources,
+                scale,
+                _sex_wrapper,
+            ) = _run_sextractor_two_pass(
+                config=input_yaml,
+                fpath=fpath,
                 crowded=input_yaml.get("photometry", {}).get("crowded_field", False),
             )
             _fwhm_err = getattr(_sex_wrapper, "fwhm_err", np.nan)
@@ -3663,9 +3703,7 @@ def run_photometry():
         )
         input_yaml["sampling_regime"] = _sampling_regime
         log_result(
-            "Undersampled mode %s; sampling regime %s "
-            "(FWHM %.2f px, threshold %.2f px)",
-            input_yaml["undersampled_mode"],
+            "Sampling regime %s (FWHM %.2f px; undersampled if <= %.2f px)",
             _sampling_regime,
             float(ImageFWHM),
             undersampled_thr,
@@ -3812,6 +3850,70 @@ def run_photometry():
                 3.0,
                 float(_cr_cfg.get("cr_protect_target_radius_fwhm", 2.0)) * _cr_psf_fwhm,
             )
+            # On undersampled images, extend protection to detected field
+            # stars: a star's >5-sigma core spans only 1-3 px, below the
+            # >=4 px connected-region floor of the bright-source mask, so
+            # calibrators and ePSF-pool stars could be flagged and
+            # median-interpolated without it.  High-S/N sources only - a
+            # protected position cannot be cleaned, so shielding the whole
+            # faint end would also shield real CRs that masquerade as
+            # marginal detections.
+            _cr_star_positions: list = []
+            _cr_star_radius_px = 0.0
+            if (
+                _cr_cfg.get("cr_protect_stars", True)
+                and input_yaml.get("undersampled_mode")
+                and FWHMSources is not None
+                and len(FWHMSources) > 0
+            ):
+                try:
+                    _cr_snr_min = float(
+                        _cr_cfg.get("cr_protect_stars_min_snr", 10.0)
+                    )
+                    _cr_star_max = int(
+                        _cr_cfg.get("cr_protect_stars_max", 500)
+                    )
+                    _star_snr = _coalesce_snr(FWHMSources)
+                    if _star_snr is not None:
+                        _star_ok = np.isfinite(_star_snr) & (
+                            _star_snr >= _cr_snr_min
+                        )
+                        _star_df = FWHMSources[_star_ok]
+                        if len(_star_df) > _cr_star_max:
+                            _star_df = _star_df.assign(
+                                _snr=_star_snr[_star_ok]
+                            ).nlargest(_cr_star_max, "_snr")
+                        _cr_star_positions = [
+                            (float(_sx), float(_sy))
+                            for _sx, _sy in zip(
+                                _star_df["x_pix"].values,
+                                _star_df["y_pix"].values,
+                            )
+                            if np.isfinite(_sx) and np.isfinite(_sy)
+                        ]
+                        _cr_star_radius_px = max(
+                            2.0,
+                            float(
+                                _cr_cfg.get(
+                                    "cr_protect_stars_radius_fwhm", 1.5
+                                )
+                            )
+                            * _cr_psf_fwhm,
+                        )
+                        if _cr_star_positions:
+                            logging.info(
+                                "CR: protecting %d detected stars "
+                                "(SNR>=%.0f, radius %.1f px) on "
+                                "undersampled image",
+                                len(_cr_star_positions),
+                                _cr_snr_min,
+                                _cr_star_radius_px,
+                            )
+                except Exception as _cr_star_exc:
+                    logging.debug(
+                        "CR star protection skipped: %s", _cr_star_exc
+                    )
+                    _cr_star_positions = []
             image, cosmic_rays_mask, cosmic_rays_defect_mask = RemoveCosmicRays(
                 input_yaml=input_yaml,
                 fpath=fpath,
@@ -3834,6 +3936,8 @@ def run_photometry():
                 defect_margin_px=_cr_defect_margin,
                 protect_positions=_cr_protect_positions,
                 protect_radius_px=_cr_protect_radius_px,
+                protect_stars_positions=_cr_star_positions,
+                protect_stars_radius_px=_cr_star_radius_px,
                 plot=_cr_plot,
             )
             # A compact flagged blob sitting exactly on a known source is a
@@ -4446,6 +4550,12 @@ def run_photometry():
                 ]
             )
         )
+        end_stage(
+            "target at (%.2f, %.2f) px, %s",
+            x,
+            y,
+            "within bounds" if in_bounds else "OUTSIDE bounds",
+        )
 
         # =============================================================================
         # Source Masking
@@ -4859,7 +4969,11 @@ def run_photometry():
             else str(selected_catalog_name or "")
         )
         _ref_magsys = catalog_magsys(_ref_cat_label, input_yaml.get("imageFilter"))
-        log_result("Using %s catalog (%s)", _ref_cat_label, _ref_magsys)
+        log_result(
+            "Using %s catalog%s",
+            _ref_cat_label,
+            f" ({_ref_magsys})" if _ref_magsys != "unknown" else "",
+        )
 
         # The catalog cone must cover the detector footprint, not just a
         # fixed patch around the target - corner regions need calibrators
@@ -5094,6 +5208,11 @@ def run_photometry():
                 CatalogSources.copy() if CatalogSources is not None else None
             )
 
+        end_stage(
+            "%d catalog sources in field",
+            0 if CatalogSources is None else len(CatalogSources),
+        )
+
         # =============================================================================
         # Run source detection on final calibrated image
         # =============================================================================
@@ -5104,7 +5223,12 @@ def run_photometry():
         )
         try:
             sex_crowded = input_yaml.get("photometry", {}).get("crowded_field", False)
-            _sex_wrapper_2 = _run_sextractor_two_pass(
+            (
+                ImageFWHM,
+                FWHMSources,
+                scale,
+                _sex_wrapper_2,
+            ) = _run_sextractor_two_pass(
                 config=input_yaml,
                 fpath=fpath,
                 pixel_scale=pixel_scale,
@@ -5112,9 +5236,10 @@ def run_photometry():
                 weight_path=weight_fpath,
                 crowded=sex_crowded,
             )
-            ImageFWHM, FWHMSources, scale = _sex_wrapper_2
-            # _run_sextractor_two_pass returns a 3-tuple; fwhm_err is on the wrapper
-            # instance if accessible.  For now, keep existing fwhm_err from first pass.
+            _fwhm_err = getattr(_sex_wrapper_2, "fwhm_err", _fwhm_err)
+            input_yaml["fwhm_err"] = (
+                float(_fwhm_err) if np.isfinite(_fwhm_err) else float("nan")
+            )
         except Exception as e:
             log_exception(e, "Issue with SExtractor")
 
@@ -11754,11 +11879,12 @@ def run_photometry():
                 _noise_infl = 0.0
             if np.isfinite(_noise_infl) and _noise_infl > 1.2:
                 input_yaml["aperture_noise_inflation"] = _noise_infl
-                logging.warning(
-                    "Difference-image noise correlation: aperture noise is "
-                    "%.2fx the white-noise prediction (r=%.1f px).  "
-                    "Photometric errors on faint sources are optimistic by "
-                    "up to this factor unless corrected.",
+                # The caveat itself was WARNed during diff-quality
+                # assessment (difference_quality.py); this line only
+                # records that the factor was wired into the error budget.
+                logging.info(
+                    "Aperture noise inflation factor %.2fx (r=%.1f px) "
+                    "applied to photometric errors.",
                     _noise_infl,
                     float(header.get("DIFFAIR", 0.0) or 0.0),
                 )
@@ -13759,10 +13885,8 @@ def run_photometry():
         # =============================================================================
 
         #  Log Start of Targeted Photometry
-        log_status(
-            border_msg(
-                f"Target photometry: {input_yaml.get('target_name_display', input_yaml['target_name'])}"
-            )
+        begin_stage(
+            f"Target photometry: {input_yaml.get('target_name_display', input_yaml['target_name'])}"
         )
 
         # Sets the detection limit used for target detection decisions elsewhere
@@ -15161,6 +15285,7 @@ def run_photometry():
         # =============================================================================
         # Calibration and Output
         # =============================================================================
+        end_stage()
         begin_stage("Calibrated magnitudes (AP and PSF on target)")
         #  Calibrate Magnitudes
         # Primary-target row label; must be bound even when no zeropoint is
