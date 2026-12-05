@@ -1520,6 +1520,57 @@ def _zogy_lsq_kernel(
             if np.nanstd(tgt) > 0
             else np.nan
         )
+        # Held-out kernel cross-check: resid_ratio above is in-sample - the
+        # least-squares solve minimised exactly those stamp residuals, so a
+        # small value cannot distinguish a true PSF match from a kernel that
+        # overfits noise and misregistration.  Refit on half the stamps and
+        # score the other half; a large holdout/in-sample ratio means the
+        # kernel does not generalise.  Diagnostics only - the split costs
+        # one extra solve and never changes the adopted kernel.
+        i2["holdout_ratio"] = np.nan
+        i2["holdout_resid"] = np.nan
+        try:
+            if len(kept) >= 2 * max(min_stamps, 3):
+                # Spatial split, not interleaved: neighbouring stamps share
+                # the smoothly varying PSF, so an interleaved test measures
+                # only interpolation between neighbours - the easiest
+                # generalisation there is.  Splitting the field in halves
+                # forces the kernel to generalise across the field, which is
+                # what the target position actually needs.
+                _kx = np.array([p[1] for p in kept], dtype=float)
+                _ky = np.array([p[0] for p in kept], dtype=float)
+                _ho_test = _kx >= np.median(_kx)
+                if _ho_test.sum() < 2 or (~_ho_test).sum() < min_stamps:
+                    _ho_test = _ky >= np.median(_ky)
+                if _ho_test.sum() < 2 or (~_ho_test).sum() < min_stamps:
+                    # Field too clustered for a spatial split: no honest
+                    # generalisation test exists - report NaN rather than
+                    # fall back to the weak interpolation check.
+                    _ho_test = None
+                if _ho_test is None:
+                    raise ValueError("spatial holdout split infeasible")
+                _ho_train = ~_ho_test
+                _train_pts = [p for p, m in zip(kept, _ho_train) if m]
+                _test_pts = [p for p, m in zip(kept, _ho_test) if m]
+                if len(_train_pts) >= min_stamps and len(_test_pts) >= 2:
+                    _x_ho, _n_ho, _lam_ho = _solve(_train_pts, lam, cache)
+                    if _x_ho is not None:
+                        _test_rms = []
+                        for _cy, _cx in _test_pts:
+                            _rows = cache.get((_cy, _cx)) if cache is not None else _stamp_rows(_cy, _cx)
+                            if _rows is None:
+                                continue
+                            _A, _y = _rows
+                            _res = _y - _A @ _x_ho[:nk2] - _x_ho[nk2]
+                            _test_rms.append(float(np.std(_res)))
+                        if _test_rms:
+                            _ho_med = float(np.median(_test_rms))
+                            _in_med = float(np.median(res_rms[np.isfinite(res_rms)]))
+                            i2["holdout_resid"] = _ho_med
+                            if _in_med > 0 and np.isfinite(_in_med):
+                                i2["holdout_ratio"] = _ho_med / _in_med
+        except Exception:
+            pass
         i2["ok"] = True
         return k, i2
 
@@ -2843,6 +2894,91 @@ def _detect_sep_sources(
         return _none
 
 
+def _mad_clip_mask(d, sigma_mult=3.0, max_rounds=4, min_keep=5):
+    """Iterative MAD clip on matched-separation magnitudes.
+
+    Shared recipe for the alignment verification paths so every method is
+    gated on the same statistic.  MAD is resistant to up to 50% outliers,
+    which matters here because false matches (ghost/stacking artifacts,
+    cross-epoch proper motion) inflate a plain std.  Returns a boolean
+    mask: True = outlier to clip.
+    """
+    d = np.asarray(d, dtype=float)
+    med = float(np.nanmedian(d))
+    mad = float(np.nanmedian(np.abs(d - med)))
+    robust_sigma = 1.4826 * mad if mad > 0 else float(np.nanstd(d))
+    if robust_sigma < 1e-10:
+        robust_sigma = 1e-10
+    clip_mask = np.abs(d - med) > sigma_mult * robust_sigma
+    # Iterate to convergence (recompute MAD on kept sources).
+    for _ in range(max_rounds):
+        kept = ~clip_mask
+        if np.sum(kept) < min_keep:
+            break
+        med = float(np.nanmedian(d[kept]))
+        mad = float(np.nanmedian(np.abs(d[kept] - med)))
+        robust_sigma = 1.4826 * mad if mad > 0 else 1e-10
+        new_mask = np.abs(d - med) > sigma_mult * robust_sigma
+        if np.array_equal(new_mask, clip_mask):
+            break
+        clip_mask = new_mask
+    return clip_mask
+
+
+def _local_median_residual(anchor_xy, mag, k=5):
+    """Worst k-nearest-neighbour median residual magnitude (self excluded).
+
+    A real regional warp failure elevates neighbouring anchors together;
+    an isolated bad pair cannot move the median of its neighbourhood.
+    This is the remaining signature of spatially clustered
+    misregistration after the global MAD clip removes minority outliers.
+    The anchor itself is excluded so the test measures neighbour
+    agreement: at least 3 of the 5 nearest anchors must be elevated
+    before a neighbourhood reads as bad.
+    """
+    anchor_xy = np.asarray(anchor_xy, dtype=float)
+    mag = np.asarray(mag, dtype=float)
+    n = len(mag)
+    if n < 3:
+        return float(np.median(mag)) if n else float("nan")
+    k = min(k, n - 1)
+    d2 = np.sum((anchor_xy[:, None, :] - anchor_xy[None, :, :]) ** 2, axis=2)
+    idx = np.argsort(d2, axis=1)[:, 1 : k + 1]
+    return float(np.max(np.median(mag[idx], axis=1)))
+
+
+def _anchor_residual_rows(anchor_xy, dx, dy, mag, clip_mask):
+    """Per-anchor residual census for the Alignment_<base>.json report.
+
+    Rows are ``[x, y, mag, dx, dy, clipped, rel_radius]`` where
+    ``rel_radius`` is the anchor's distance from the anchor-cloud
+    centroid normalised by the cloud maximum (outliers near 1.0 sit at
+    the supported boundary - the regime where spline warps can ring).
+    Persisting these lets post-hoc analysis separate scattered
+    pair-mismatches from spatially clustered warp failures.
+    """
+    anchor_xy = np.asarray(anchor_xy, dtype=float)
+    mag = np.asarray(mag, dtype=float)
+    dx = np.asarray(dx, dtype=float)
+    dy = np.asarray(dy, dtype=float)
+    clip_mask = np.asarray(clip_mask, dtype=bool)
+    cen = np.nanmedian(anchor_xy, axis=0)
+    rad = np.hypot(anchor_xy[:, 0] - cen[0], anchor_xy[:, 1] - cen[1])
+    rad_max = float(rad.max()) if len(rad) else 0.0
+    return [
+        [
+            round(float(anchor_xy[i, 0]), 2),
+            round(float(anchor_xy[i, 1]), 2),
+            round(float(mag[i]), 4),
+            round(float(dx[i]), 4),
+            round(float(dy[i]), 4),
+            int(bool(clip_mask[i])),
+            round(float(rad[i] / rad_max), 3) if rad_max > 0 else 0.0,
+        ]
+        for i in range(len(mag))
+    ]
+
+
 def compute_alignment_rms(
     sci_data: np.ndarray,
     ref_data: np.ndarray,
@@ -3048,27 +3184,11 @@ def compute_alignment_rms(
         _dx_mut = sci_xy[mutual, 0][_mut_idx] - ref_xy[i_sr[mutual], 0][_mut_idx]
         _dy_mut = sci_xy[mutual, 1][_mut_idx] - ref_xy[i_sr[mutual], 1][_mut_idx]
 
-        # MAD-based clipping: plain sigma_clip is self-defeating here because
-        # false matches (ghost/stacking artifacts) inflate the std.  MAD is
-        # resistant to up to 50% outliers.
-        _med_d = float(np.nanmedian(d_mut))
-        _mad_d = float(np.nanmedian(np.abs(d_mut - _med_d)))
-        _robust_sigma = 1.4826 * _mad_d if _mad_d > 0 else float(np.nanstd(d_mut))
-        if _robust_sigma < 1e-10:
-            _robust_sigma = 1e-10
-        _clip_mask = np.abs(d_mut - _med_d) > 3.0 * _robust_sigma
-        # Iterate to convergence (recompute MAD on kept sources), max 4 rounds.
-        for _ in range(4):
-            _kept = ~_clip_mask
-            if np.sum(_kept) < 5:
-                break
-            _med_d = float(np.nanmedian(d_mut[_kept]))
-            _mad_d = float(np.nanmedian(np.abs(d_mut[_kept] - _med_d)))
-            _robust_sigma = 1.4826 * _mad_d if _mad_d > 0 else 1e-10
-            _new_clip = np.abs(d_mut - _med_d) > 3.0 * _robust_sigma
-            if np.array_equal(_new_clip, _clip_mask):
-                break
-            _clip_mask = _new_clip
+        # MAD-based clipping (shared recipe): plain sigma_clip is
+        # self-defeating here because false matches (ghost/stacking
+        # artifacts) inflate the std.  MAD is resistant to up to 50%
+        # outliers.
+        _clip_mask = _mad_clip_mask(d_mut)
         d_clipped = d_mut[~_clip_mask]
         if len(d_clipped) < 5:
             d_clipped = d_mut  # fallback: too few after clipping
@@ -3189,6 +3309,16 @@ def compute_alignment_rms(
                     "n_detected_ref": int(len(ref_xy)),
                     "n_mutual": int(np.sum(mutual)),
                     "n_inliers": int(len(d_clipped)),
+                    "n_clipped": int(np.sum(_clip_mask)),
+                    "rms_raw": float(np.sqrt(np.mean(d_mut**2))),
+                    "p90_raw": float(np.nanpercentile(d_mut, 90.0)),
+                    "anchor_residuals": _anchor_residual_rows(
+                        sci_xy[mutual][_mut_idx],
+                        _dx_mut,
+                        _dy_mut,
+                        d_mut,
+                        _clip_mask,
+                    ),
                 }
             )
             return median_offset, rms, p90, _quadrant_rms
@@ -3261,6 +3391,31 @@ def _compute_per_quadrant_rms(
 
     _result["max_rms"] = _max_rms if _max_rms > 0 else float("nan")
     _result["max_quadrant"] = _max_quad
+
+    # Raw per-quadrant medians over ALL matches (pre-clip): the global
+    # MAD clip removes minority populations whether they are scattered
+    # bad pairs or clustered regional failures, so this stays sensitive
+    # to the latter.  A single bad pair cannot move a quadrant median.
+    _all_sci = _matched_sci
+    _all_ref = ref_xy[i_sr[mutual]][mut_idx]
+    _d_all = np.hypot(_all_sci[:, 0] - _all_ref[:, 0], _all_sci[:, 1] - _all_ref[:, 1])
+    _qx_all = _all_sci[:, 0] < _cx
+    _qy_all = _all_sci[:, 1] < _cy
+    _q_all = np.where(
+        _qx_all & _qy_all,
+        "q1",
+        np.where(~_qx_all & _qy_all, "q2", np.where(_qx_all & ~_qy_all, "q3", "q4")),
+    )
+    _max_med = 0.0
+    for _ql in ("q1", "q2", "q3", "q4"):
+        _sel = _q_all == _ql
+        _result[f"{_ql}_med"] = (
+            float(np.median(_d_all[_sel])) if int(np.sum(_sel)) >= 3 else float("nan")
+        )
+        if np.isfinite(_result[f"{_ql}_med"]) and _result[f"{_ql}_med"] > _max_med:
+            _max_med = _result[f"{_ql}_med"]
+    _result["max_quadrant_med"] = _max_med if _max_med > 0 else float("nan")
+    _result["max_local_med"] = _local_median_residual(_all_sci, _d_all)
 
     # Spatial coverage diagnostics.  Matched sources confined to a small
     # region of the detector cannot validate rotation/scale over the full
@@ -3370,6 +3525,7 @@ def _classify_alignment_quality(
     translation_only: bool = False,
     wrms_norm: Optional[float] = None,
     max_wrms_norm: float = 5.0,
+    regional_med: Optional[float] = None,
 ) -> Tuple[str, List[str]]:
     """Classify a measured alignment into 'pass' / 'warn' / 'fail' /
     'unverified' under one policy shared by every backend.
@@ -3395,6 +3551,15 @@ def _classify_alignment_quality(
     measured residuals to the quadrature-summed SExtractor centroid
     errors; above ``max_wrms_norm`` the matches are noisier than their
     formal errors allow, which likewise caps the class at 'warn'.
+
+    ``regional_med`` is the worst k-nearest-neighbour median residual.
+    The global MAD clip removes minority populations indiscriminately -
+    both scattered bad pairs and clustered regional warp failures - so
+    an elevated neighbourhood median is the remaining signature of a
+    genuine spatially localised misregistration: a smooth regional
+    failure raises neighbouring anchors together while an isolated bad
+    pair cannot move its neighbourhood's median.  It is gated against
+    ``max_rms``.
     """
     measured = [
         v for v in (median_offset, rms, p90) if v is not None and np.isfinite(v)
@@ -3415,6 +3580,15 @@ def _classify_alignment_quality(
         reasons.append("RMS=%.3f px (> %.2f px)" % (rms, max_rms))
     if p90 is not None and np.isfinite(p90) and p90 > max_p90:
         reasons.append("P90=%.3f px (> %.2f px)" % (p90, max_p90))
+    if (
+        regional_med is not None
+        and np.isfinite(regional_med)
+        and regional_med > max_rms
+    ):
+        reasons.append(
+            "regional misalignment: worst neighbourhood median=%.3f px (> %.2f px)"
+            % (regional_med, max_rms)
+        )
     if reasons:
         if sparse_sample and not any(r.startswith("offset=") for r in reasons):
             return "warn", [
@@ -3888,6 +4062,14 @@ def _write_alignment_report(
                 "n_matches": a.n_matches,
                 "coverage_ok": a.coverage_ok,
                 "finite_fraction": _f(a.finite_fraction),
+                "rms_raw_px": _f((a.quad_stats or {}).get("rms_raw")),
+                "p90_raw_px": _f((a.quad_stats or {}).get("p90_raw")),
+                "n_clipped_outliers": (a.quad_stats or {}).get("n_clipped"),
+                "max_quadrant_med_px": _f(
+                    (a.quad_stats or {}).get("max_quadrant_med")
+                ),
+                "max_local_med_px": _f((a.quad_stats or {}).get("max_local_med")),
+                "anchor_residuals": (a.quad_stats or {}).get("anchor_residuals"),
                 "message": a.message or "",
             }
             for a in attempts
@@ -4279,6 +4461,47 @@ def _fit_spalipy_paired_affine(
     return transform, keep, residual
 
 
+def _split_spalipy_holdout(anchor_xy, frac=0.25, min_val=4, min_fit=8):
+    """Deterministic fit/validation split of paired alignment anchors.
+
+    In-sample residuals cannot falsify a flexible transform: the spline was
+    fit to minimise exactly those residuals, so a small in-sample scatter is
+    consistent with both a correct transform and one that overfits centroid
+    noise between anchors.  Honest verification needs anchors the fit never
+    saw.  This split interleaves anchors by angle around the cloud centroid
+    so the validation subset spans the full field rather than one cluster.
+
+    Returns a boolean mask (True = validation/holdout row) or None when the
+    pool is too small to spare any anchors.  Deterministic: same input rows
+    always produce the same split.
+    """
+    xy = np.asarray(anchor_xy, dtype=float)
+    n = len(xy)
+    min_fit = int(min_fit)
+    min_val = int(min_val)
+    if n < min_fit + min_val:
+        return None
+    n_val = int(round(float(frac) * n))
+    n_val = int(np.clip(n_val, min_val, n - min_fit))
+    if n_val <= 0:
+        return None
+    cen = np.nanmedian(xy, axis=0)
+    theta = np.arctan2(xy[:, 1] - cen[1], xy[:, 0] - cen[0])
+    order = np.argsort(theta, kind="stable")
+    stride = max(1, int(round(float(n) / n_val)))
+    pick_positions = np.arange(stride // 2, n, stride)[:n_val]
+    if len(pick_positions) < n_val:
+        # Angular ties can leave the stride short of the quota; top up from
+        # the largest gaps in the picked ordering.
+        remaining = [p for p in range(n) if p not in set(pick_positions.tolist())]
+        pick_positions = np.concatenate(
+            [pick_positions, np.asarray(remaining[: n_val - len(pick_positions)])]
+        )
+    val_mask = np.zeros(n, dtype=bool)
+    val_mask[order[np.asarray(pick_positions, dtype=int)]] = True
+    return val_mask
+
+
 def _spalipy_target_quad_flux(det, target_xy, n_quad, target_frac, exclude_px=0.0):
     """Return a detection table whose flux column ranks quad anchors.
 
@@ -4404,6 +4627,14 @@ def _residual_alignment_stats(dxy, anchor_xy, shape):
     independent re-detection fails, or as the primary metric when
     ``spalipy_quality_from_residuals`` is enabled.
 
+    ``rms``/``p90`` are MAD-clipped with the same recipe as
+    ``compute_alignment_rms`` so every method is gated on a
+    pair-mismatch-robust statistic; the unclipped values are kept in
+    ``quad["rms_raw"]``/``quad["p90_raw"]`` and the per-anchor census in
+    ``quad["anchor_residuals"]``.  Per-quadrant statistics stay raw so a
+    spatially clustered warp failure still registers via the raw
+    quadrant medians.
+
     ``dxy`` is the (N, 2) post-spline residual per anchor and
     ``anchor_xy`` the (N, 2) anchor position in the science frame.
     """
@@ -4411,8 +4642,22 @@ def _residual_alignment_stats(dxy, anchor_xy, shape):
     anchor_xy = np.asarray(anchor_xy, dtype=float)
     mag = np.hypot(dxy[:, 0], dxy[:, 1])
     median_offset = float(np.hypot(np.median(dxy[:, 0]), np.median(dxy[:, 1])))
-    rms = float(np.sqrt(np.mean(mag**2)))
-    p90 = float(np.percentile(mag, 90.0))
+
+    # Same MAD clip as compute_alignment_rms so every verification path
+    # gates on the same statistic: isolated catastrophic pairs
+    # (ghost/stacking artifacts, cross-epoch proper motion) are clipped
+    # out of the global RMS/P90, while spatially correlated warp failures
+    # still surface in the unclipped per-quadrant statistics below.
+    _clip_mask = _mad_clip_mask(mag)
+    mag_clipped = mag[~_clip_mask]
+    if len(mag_clipped) < 5:
+        mag_clipped = mag
+        _clip_mask = np.zeros(len(mag), dtype=bool)
+
+    rms = float(np.sqrt(np.mean(mag_clipped**2)))
+    p90 = float(np.percentile(mag_clipped, 90.0))
+    rms_raw = float(np.sqrt(np.mean(mag**2)))
+    p90_raw = float(np.percentile(mag, 90.0))
 
     _ny, _nx = shape[:2]
     _qx = anchor_xy[:, 0] < _nx / 2.0
@@ -4425,17 +4670,33 @@ def _residual_alignment_stats(dxy, anchor_xy, shape):
     quad = {}
     _max_rms = 0.0
     _max_quad = "none"
+    _max_med = 0.0
     for _ql in ("q1", "q2", "q3", "q4"):
         _sel = _q_labels == _ql
         _n = int(np.sum(_sel))
         _qrms = float(np.sqrt(np.mean(mag[_sel] ** 2))) if _n >= 3 else float("nan")
+        # Raw per-quadrant median: a regionally bad warp elevates at least
+        # half a quadrant's anchors, so this stays sensitive to clustered
+        # failures the global MAD clip removes, while a single bad pair
+        # cannot move it.
+        quad[f"{_ql}_med"] = float(np.median(mag[_sel])) if _n >= 3 else float("nan")
         quad[f"{_ql}_rms"] = _qrms
         quad[f"{_ql}_n"] = _n
+        if np.isfinite(quad[f"{_ql}_med"]) and quad[f"{_ql}_med"] > _max_med:
+            _max_med = quad[f"{_ql}_med"]
         if np.isfinite(_qrms) and _qrms > _max_rms:
             _max_rms = _qrms
             _max_quad = _ql
     quad["max_rms"] = _max_rms if _max_rms > 0 else float("nan")
     quad["max_quadrant"] = _max_quad
+    quad["max_quadrant_med"] = _max_med if _max_med > 0 else float("nan")
+    quad["max_local_med"] = _local_median_residual(anchor_xy, mag)
+    quad["rms_raw"] = rms_raw
+    quad["p90_raw"] = p90_raw
+    quad["n_clipped"] = int(np.sum(_clip_mask))
+    quad["anchor_residuals"] = _anchor_residual_rows(
+        anchor_xy, dxy[:, 0], dxy[:, 1], mag, _clip_mask
+    )
     quad["n_matched"] = int(len(mag))
     if len(mag) >= 2:
         _span_x = float(anchor_xy[:, 0].max() - anchor_xy[:, 0].min()) / max(
@@ -4852,6 +5113,13 @@ def _reproject_template(
         if p90_offset is not None and np.isfinite(p90_offset):
             hdr["ALIGP90"] = (float(p90_offset), "Alignment P90 offset (px)")
         hdr["ALIGMETH"] = (f"reproject/{used_method}", "Alignment method used")
+        # WCS-based: verification re-measures image-domain alignment
+        # against the astrometric solution rather than minimising the
+        # same pixel residuals that were fitted - trusted evidence.
+        hdr["ALIGVSRC"] = (
+            "wcs",
+            "Verification evidence source (holdout/redetect/insample)",
+        )
         if _quad is not None:
             _qmax = _quad.get("max_rms", np.nan)
             if np.isfinite(_qmax) and _qmax > 0:
@@ -8083,7 +8351,7 @@ class Templates:
             )
             _gate_max_wrms = float(_ts_cfg.get("alignment_max_wrms_norm", 5.0) or 5.0)
 
-            def _fail(method_name, msg=""):
+            def _fail(method_name, msg="", quad_stats=None):
                 return AlignmentResult(
                     None,
                     None,
@@ -8091,6 +8359,7 @@ class Templates:
                     None,
                     quality="fail",
                     message=msg,
+                    quad_stats=quad_stats,
                 )
 
             _attempts: List[AlignmentResult] = []
@@ -8378,6 +8647,11 @@ class Templates:
                                 _squad_rms.get("wrms_norm") if _squad_rms else None
                             ),
                             max_wrms_norm=_gate_max_wrms,
+                            regional_med=(
+                                _squad_rms.get("max_local_med")
+                                if _squad_rms
+                                else None
+                            ),
                         )
                     if _squality == "fail":
                         logger.warning(
@@ -8431,6 +8705,13 @@ class Templates:
                             "Alignment P90 offset (px)",
                         )
                     _alig_kw["ALIGMETH"] = (str(method_used), "Alignment method used")
+                    # SCAMP/SWarp is WCS-based: the verification re-measures
+                    # image-domain alignment rather than restating the
+                    # catalog-fit residuals - trusted evidence.
+                    _alig_kw["ALIGVSRC"] = (
+                        "wcs",
+                        "Verification evidence source (holdout/redetect/insample)",
+                    )
                     if _squad_rms is not None:
                         _sqmax = _squad_rms.get("max_rms", np.nan)
                         if np.isfinite(_sqmax) and _sqmax > 0:
@@ -8528,6 +8809,9 @@ class Templates:
                         else False,
                         wrms_norm=(_aa_quad.get("wrms_norm") if _aa_quad else None),
                         max_wrms_norm=_gate_max_wrms,
+                        regional_med=(
+                            _aa_quad.get("max_local_med") if _aa_quad else None
+                        ),
                     )
                     if _aquality == "fail":
                         logger.warning(
@@ -8580,6 +8864,16 @@ class Templates:
                             "Alignment P90 offset (px)",
                         )
                     _alig_kw["ALIGMETH"] = (str(method_used), "Alignment method used")
+                    # Verification provenance: the transform was fitted in
+                    # pixel space to matched detections, and the quality
+                    # numbers come from re-detecting the same source
+                    # population after alignment - in-sample evidence that
+                    # cannot strongly falsify the transform.  Consumers must
+                    # not treat this as independent verification.
+                    _alig_kw["ALIGVSRC"] = (
+                        "redetect",
+                        "Verification evidence source (holdout/redetect/insample)",
+                    )
                     if _aa_quad is not None:
                         _alig_kw["ALIGCOV"] = (
                             int(bool(_aa_quad.get("coverage_ok", True))),
@@ -8646,6 +8940,7 @@ class Templates:
                     ),
                     wrms_norm=(result.quad_stats or {}).get("wrms_norm"),
                     max_wrms_norm=_gate_max_wrms,
+                    regional_med=(result.quad_stats or {}).get("max_local_med"),
                 )
                 if _quality == "unverified":
                     logger.warning(
@@ -9363,6 +9658,14 @@ class Templates:
                     _sp_source_det = _tpl_det
                     _sp_template_det = sci_det
                     _paired_affine = None
+                    _pair_clip_px = None
+                    # Held-out validation anchors: rows of the paired match
+                    # the transform fit never sees.  Their post-transform
+                    # residuals are the only verification evidence that is
+                    # independent of the fit - in-sample residuals are
+                    # circular because the spline minimises exactly those.
+                    _holdout_src_xy = None
+                    _holdout_tpl_xy = None
                     if _paired_catalog_match and bool(
                         _sp_cfg.get("spalipy_use_matched_pairs", True)
                     ):
@@ -9376,23 +9679,69 @@ class Templates:
                                 if _pair_clip_cfg is not None
                                 else max(1.0, float(_med_fwhm))
                             )
+                            _pair_src_xy_all = np.column_stack(
+                                [
+                                    np.asarray(_pair_src_det["x"], float),
+                                    np.asarray(_pair_src_det["y"], float),
+                                ]
+                            )
+                            _pair_tpl_xy_all = np.column_stack(
+                                [
+                                    np.asarray(_pair_tpl_det["x"], float),
+                                    np.asarray(_pair_tpl_det["y"], float),
+                                ]
+                            )
+                            # Split off validation anchors before any fitting:
+                            # both the affine pre-fit and spalipy's spline fit
+                            # must be blind to them.  When the pool is too
+                            # small to spare anchors the mask is None and
+                            # verification degrades to in-sample evidence,
+                            # which is flagged honestly downstream.
+                            _ho_frac = float(
+                                _sp_cfg.get("spalipy_holdout_frac", 0.25) or 0.25
+                            )
+                            _ho_min_val = int(
+                                _sp_cfg.get("spalipy_holdout_min", 4) or 4
+                            )
+                            _ho_min_fit = int(
+                                _sp_cfg.get("spalipy_holdout_min_fit", 8) or 8
+                            )
+                            _ho_mask = (
+                                _split_spalipy_holdout(
+                                    _pair_tpl_xy_all,
+                                    frac=_ho_frac,
+                                    min_val=_ho_min_val,
+                                    min_fit=_ho_min_fit,
+                                )
+                                if bool(
+                                    _sp_cfg.get("spalipy_holdout_enabled", True)
+                                )
+                                else None
+                            )
+                            if _ho_mask is not None and np.any(_ho_mask):
+                                _fit_rows = ~_ho_mask
+                                _holdout_src_xy = _pair_src_xy_all[_ho_mask]
+                                _holdout_tpl_xy = _pair_tpl_xy_all[_ho_mask]
+                                logger.info(
+                                    "spalipy: holding out %d/%d paired anchors "
+                                    "for independent verification; %d enter "
+                                    "the fit.",
+                                    int(np.count_nonzero(_ho_mask)),
+                                    len(_ho_mask),
+                                    int(np.count_nonzero(_fit_rows)),
+                                )
+                            else:
+                                _fit_rows = np.ones(len(_pair_src_det), dtype=bool)
+                                _ho_mask = None
+                            _fit_src_xy = _pair_src_xy_all[_fit_rows]
+                            _fit_tpl_xy = _pair_tpl_xy_all[_fit_rows]
                             (
                                 _paired_affine,
                                 _pair_keep,
                                 _,
                             ) = _fit_spalipy_paired_affine(
-                                np.column_stack(
-                                    [
-                                        np.asarray(_pair_src_det["x"], float),
-                                        np.asarray(_pair_src_det["y"], float),
-                                    ]
-                                ),
-                                np.column_stack(
-                                    [
-                                        np.asarray(_pair_tpl_det["x"], float),
-                                        np.asarray(_pair_tpl_det["y"], float),
-                                    ]
-                                ),
+                                _fit_src_xy,
+                                _fit_tpl_xy,
                                 clip_px=_pair_clip_px,
                             )
                             # The clip may remove a sizeable tail of false
@@ -9404,20 +9753,22 @@ class Templates:
                                 4,
                                 min(
                                     10,
-                                    int(np.ceil(0.5 * len(_pair_src_det))),
+                                    int(np.ceil(0.5 * len(_fit_src_xy))),
                                 ),
                             )
                             if (
                                 _paired_affine is not None
                                 and np.count_nonzero(_pair_keep) >= _pair_min_keep
                             ):
-                                _sp_source_det = _pair_src_det[_pair_keep]
-                                _sp_template_det = _pair_tpl_det[_pair_keep]
+                                _fit_src_det = _pair_src_det[_fit_rows]
+                                _fit_tpl_det = _pair_tpl_det[_fit_rows]
+                                _sp_source_det = _fit_src_det[_pair_keep]
+                                _sp_template_det = _fit_tpl_det[_pair_keep]
                                 logger.info(
                                     "spalipy: using %d/%d trusted RA/DEC pairs "
                                     "directly (clip=%.2f px); bypassing quad rematch.",
                                     len(_sp_source_det),
-                                    len(_pair_src_det),
+                                    len(_fit_src_det),
                                     _pair_clip_px,
                                 )
                             else:
@@ -10157,6 +10508,97 @@ class Templates:
                         # Telemetry only - never fail the warp over it.
                         logger.debug("spalipy: residual stats skipped: %s", _res_exc)
 
+                    # Held-out verification residuals: apply the fitted
+                    # affine + spline to the validation anchors the fit
+                    # never saw.  These are the only residuals that can
+                    # falsify the transform - the in-sample residuals above
+                    # are minimised by construction.
+                    _holdout_anchor_xy = None
+                    _holdout_dxy = None
+                    if _holdout_src_xy is not None and len(_holdout_src_xy):
+                        try:
+                            _vaff = sp.affine_transform.apply_transform(
+                                _holdout_src_xy
+                            )
+                            _vdx = _holdout_tpl_xy[:, 0] - _vaff[:, 0]
+                            _vdy = _holdout_tpl_xy[:, 1] - _vaff[:, 1]
+                            _vsbsx = getattr(sp, "_sbs_x", None)
+                            _vsbsy = getattr(sp, "_sbs_y", None)
+                            if (
+                                _vsbsx is not None
+                                and _vsbsy is not None
+                                and _vsbsx[0] is not None
+                                and _vsbsy[0] is not None
+                            ):
+                                _vdx = _vdx - _vsbsx[0].ev(
+                                    _holdout_tpl_xy[:, 0], _holdout_tpl_xy[:, 1]
+                                )
+                                _vdy = _vdy - _vsbsy[0].ev(
+                                    _holdout_tpl_xy[:, 0], _holdout_tpl_xy[:, 1]
+                                )
+                            _vmag = np.hypot(_vdx, _vdy)
+                            # Validation rows never entered the iterative
+                            # clip, so false sky matches sit in the pool with
+                            # arbitrarily large residuals.  Reject only
+                            # catastrophic mismatches: the cutoff is an order
+                            # of magnitude above every alignment gate, so it
+                            # cannot hide a transform bad enough to matter.
+                            _vmismatch_cut = max(
+                                3.0 * float(_pair_clip_px or 1.0),
+                                5.0 * float(_med_fwhm),
+                                10.0,
+                            )
+                            _vfin = (
+                                np.isfinite(_vmag) & (_vmag <= _vmismatch_cut)
+                            )
+                            _n_vrej = int(np.count_nonzero(~_vfin))
+                            if _n_vrej:
+                                logger.info(
+                                    "spalipy: %d held-out anchor(s) rejected "
+                                    "as mismatches (residual > %.1f px).",
+                                    _n_vrej,
+                                    _vmismatch_cut,
+                                )
+                            if np.count_nonzero(_vfin) >= 3:
+                                _holdout_anchor_xy = _holdout_tpl_xy[_vfin]
+                                _holdout_dxy = np.column_stack(
+                                    [_vdx[_vfin], _vdy[_vfin]]
+                                )
+                                _ho_clip = _mad_clip_mask(_vmag[_vfin])
+                                _ho_clip_mag = _vmag[_vfin][~_ho_clip]
+                                logger.info(
+                                    "spalipy: held-out verification on %d "
+                                    "independent anchors: median=%.3f px "
+                                    "rms=%.3f px (clipped rms=%.3f px, "
+                                    "%d outlier(s); in-sample rms for fit "
+                                    "anchors was minimised by construction).",
+                                    len(_holdout_dxy),
+                                    float(
+                                        np.hypot(
+                                            np.median(_vdx[_vfin]),
+                                            np.median(_vdy[_vfin]),
+                                        )
+                                    ),
+                                    float(np.sqrt(np.mean(_vmag[_vfin] ** 2))),
+                                    (
+                                        float(np.sqrt(np.mean(_ho_clip_mag**2)))
+                                        if len(_ho_clip_mag) >= 5
+                                        else float("nan")
+                                    ),
+                                    int(np.count_nonzero(_ho_clip)),
+                                )
+                            else:
+                                logger.info(
+                                    "spalipy: too few clean held-out anchors "
+                                    "(%d) for independent verification.",
+                                    int(np.count_nonzero(_vfin)),
+                                )
+                        except Exception as _ho_exc:
+                            logger.debug(
+                                "spalipy: held-out residual evaluation failed: %s",
+                                _ho_exc,
+                            )
+
                     aligned_template = np.asarray(sp.aligned_data, dtype=np.float32)
 
                     # Re-mask pixels that were invalid in the source: cval=nan
@@ -10264,19 +10706,89 @@ class Templates:
                     _quad_rms = None
                     _sp_quality = "unverified"
                     _sp_reasons: List[str] = []
+                    # Verification provenance: "holdout" is the only fully
+                    # independent evidence (anchors the fit never saw).
+                    # "redetect" and "insample" are both contaminated - the
+                    # matched positions overlap the anchors whose residuals
+                    # the spline was fit to minimise, so a small scatter
+                    # cannot distinguish a correct transform from one that
+                    # overfits centroid noise between anchors.
+                    _verification_source = "none"
+                    _holdout_ok = (
+                        _holdout_dxy is not None
+                        and _holdout_anchor_xy is not None
+                        and len(_holdout_dxy) >= 4
+                    )
                     # Residual metrics need enough anchors to say anything
                     # spatial; below that the independent re-detection is the
                     # only usable evidence.
+                    _verify_dxy = _holdout_dxy if _holdout_ok else _postfit_dxy
+                    _verify_anchor_xy = (
+                        _holdout_anchor_xy if _holdout_ok else _postfit_anchor_xy
+                    )
                     _resid_ok = (
-                        _postfit_dxy is not None
-                        and _postfit_anchor_xy is not None
-                        and len(_postfit_dxy) >= 4
+                        _verify_dxy is not None
+                        and _verify_anchor_xy is not None
+                        and len(_verify_dxy) >= 4
                     )
                     _sp_fast_metrics = bool(
                         _sp_cfg.get("spalipy_quality_from_residuals", False)
                     )
+                    _xcheck_bad = False
+                    _xcheck_rms = None
+                    _sci_xy_for_rms = np.column_stack(
+                        [
+                            np.asarray(sci_det["x"], float),
+                            np.asarray(sci_det["y"], float),
+                        ]
+                    )
                     try:
-                        if _sp_fast_metrics and _resid_ok:
+                        if _holdout_ok:
+                            # Primary: independent held-out verification.
+                            # The transform never saw these anchors, so their
+                            # residuals can genuinely falsify it - including
+                            # spline ringing between fit anchors, which is
+                            # invisible to every in-sample metric.
+                            (
+                                _med_off,
+                                _rms_off,
+                                _p90_off,
+                                _quad_rms,
+                            ) = _residual_alignment_stats(
+                                _holdout_dxy,
+                                _holdout_anchor_xy,
+                                scienceImage.shape,
+                            )
+                            _verification_source = "holdout"
+                            # Cross-check the resampled image product: the
+                            # transform can be correct while interpolation
+                            # degrades the data.  Re-detection is circular
+                            # at the fit anchors, so it cannot verify the
+                            # transform - but a much WORSE re-detection RMS
+                            # than the holdout transform RMS is evidence of
+                            # resampling damage rather than misregistration.
+                            try:
+                                _xcheck = compute_alignment_rms(
+                                    scienceImage,
+                                    aligned_template,
+                                    fwhm_pix,
+                                    input_yaml=self.input_yaml,
+                                    sci_xy_override=_sci_xy_for_rms,
+                                    return_per_quadrant=True,
+                                )
+                                if (
+                                    _xcheck is not None
+                                    and len(_xcheck) == 4
+                                    and _xcheck[1] is not None
+                                    and np.isfinite(_xcheck[1])
+                                    and np.isfinite(_rms_off)
+                                    and _xcheck[1] > 2.0 * max(_rms_off, 0.05)
+                                ):
+                                    _xcheck_bad = True
+                                    _xcheck_rms = float(_xcheck[1])
+                            except Exception:
+                                pass
+                        elif _sp_fast_metrics and _resid_ok:
                             # Opt-in fast path: skip the re-detection and
                             # score the transform on its own anchor
                             # residuals.  Spline ringing between anchors is
@@ -10287,17 +10799,12 @@ class Templates:
                                 _p90_off,
                                 _quad_rms,
                             ) = _residual_alignment_stats(
-                                _postfit_dxy,
-                                _postfit_anchor_xy,
+                                _verify_dxy,
+                                _verify_anchor_xy,
                                 scienceImage.shape,
                             )
+                            _verification_source = "insample"
                         else:
-                            _sci_xy_for_rms = np.column_stack(
-                                [
-                                    np.asarray(sci_det["x"], float),
-                                    np.asarray(sci_det["y"], float),
-                                ]
-                            )
                             _align_result = compute_alignment_rms(
                                 scienceImage,
                                 aligned_template,
@@ -10313,6 +10820,8 @@ class Templates:
                                     _p90_off,
                                     _quad_rms,
                                 ) = _align_result
+                                if _quad_rms is not None:
+                                    _verification_source = "redetect"
                             else:
                                 _med_off, _rms_off, _p90_off = (
                                     _align_result[:3]
@@ -10332,15 +10841,16 @@ class Templates:
                                     _p90_off,
                                     _quad_rms,
                                 ) = _residual_alignment_stats(
-                                    _postfit_dxy,
-                                    _postfit_anchor_xy,
+                                    _verify_dxy,
+                                    _verify_anchor_xy,
                                     scienceImage.shape,
                                 )
+                                _verification_source = "insample"
                                 logger.info(
                                     "spalipy: re-detection produced no "
                                     "metrics; quality derived from %d "
                                     "post-fit anchor residuals.",
-                                    len(_postfit_dxy),
+                                    len(_verify_dxy),
                                 )
                         logger.info(
                             "spalipy: alignment RMS median=%.3f px rms=%.3f px.",
@@ -10364,22 +10874,75 @@ class Templates:
                                 _quad_rms.get("wrms_norm") if _quad_rms else None
                             ),
                             max_wrms_norm=_gate_max_wrms,
+                            regional_med=(
+                                _quad_rms.get("max_local_med")
+                                if _quad_rms
+                                else None
+                            ),
                         )
+                        # Resampling-damage cross-check: the transform itself
+                        # verifies on held-out anchors, but the re-detected
+                        # image product is much worse - interpolation is
+                        # degrading the data.  Not a reason to reject, but
+                        # not a clean pass either.
+                        if (
+                            _xcheck_bad
+                            and _sp_quality == "pass"
+                            and _xcheck_rms is not None
+                        ):
+                            _sp_quality = "warn"
+                            _sp_reasons.append(
+                                "re-detection RMS %.3f px much worse than "
+                                "held-out transform RMS %.3f px - resampling/"
+                                "interpolation degrades the aligned product "
+                                "beyond the transform error"
+                                % (_xcheck_rms, float(_rms_off))
+                            )
+                        # A 'pass' must rest on evidence that can falsify the
+                        # transform.  Re-detection matches are dominated by
+                        # the same anchors the spline was fit to, and
+                        # in-sample residuals are circular by construction:
+                        # neither can reveal overfitting between anchors.
+                        # Without held-out anchors the alignment still
+                        # proceeds (warn does not reject), but it is not
+                        # independent verification and must not be labelled
+                        # as such.
+                        if (
+                            _sp_quality == "pass"
+                            and _verification_source != "holdout"
+                            and bool(
+                                _sp_cfg.get("spalipy_holdout_required_for_pass", True)
+                            )
+                        ):
+                            _sp_quality = "warn"
+                            _sp_reasons.append(
+                                "verification not independent of the fit "
+                                "(source=%s): anchors overlap the spline fit "
+                                "set and no held-out validation pool was "
+                                "available; transform accuracy between "
+                                "anchors is unverified" % _verification_source
+                            )
+                        if _quad_rms is not None:
+                            _quad_rms["verification_source"] = _verification_source
                     except Exception:
                         logger.debug(
                             "spalipy: quality measurement failed", exc_info=True
                         )
 
                     # Target-region verification uses the post-spline matched
-                    # residuals directly. A field-wide pass is not enough when
-                    # the transform is systematically offset beside a requested
-                    # transient; a thin local sample is recorded but not failed.
+                    # residuals directly - held-out anchors when available,
+                    # since only they measure what the transform does beside
+                    # the target rather than how well it refit its own
+                    # anchors.  A field-wide pass is not enough when the
+                    # transform is systematically offset beside a requested
+                    # transient; a thin local sample is recorded but not
+                    # failed.
                     _target_stats = None
                     if (
                         bool(_ts_cfg.get("alignment_target_verify", True))
                         and len(_target_points)
-                        and _postfit_anchor_xy is not None
-                        and _postfit_dxy is not None
+                        and _verify_anchor_xy is not None
+                        and _verify_dxy is not None
                     ):
                         _target_verify_radius = (
                             float(
@@ -10389,8 +10952,8 @@ class Templates:
                             * fwhm_pix
                         )
                         _target_stats = _target_region_alignment_stats(
-                            _postfit_dxy,
-                            _postfit_anchor_xy,
+                            _verify_dxy,
+                            _verify_anchor_xy,
                             _target_points,
                             _target_verify_radius,
                         )
@@ -10487,6 +11050,7 @@ class Templates:
                         return _fail(
                             "spalipy",
                             "; ".join(_sp_reasons) or _sp_quality,
+                            quad_stats=_quad_rms,
                         )
                     if _sp_quality != "pass":
                         logger.warning(
@@ -10575,6 +11139,27 @@ class Templates:
                             ),
                             "Alignment verification tier",
                         )
+                        # Verification provenance: whether the residuals
+                        # behind ALIGMED/ALIGRMS can falsify the transform
+                        # (holdout) or merely restate the fit (redetect /
+                        # insample).  Downstream consumers must treat
+                        # anything other than "holdout" as circular evidence.
+                        hdr["ALIGVSRC"] = (
+                            str(_verification_source),
+                            "Verification evidence source (holdout/redetect/insample)",
+                        )
+                        if _holdout_dxy is not None and len(_holdout_dxy):
+                            hdr["ALIGHN"] = (
+                                int(len(_holdout_dxy)),
+                                "Held-out validation anchors",
+                            )
+                            _ho_mag = np.hypot(
+                                _holdout_dxy[:, 0], _holdout_dxy[:, 1]
+                            )
+                            hdr["ALIGHRMS"] = (
+                                float(np.sqrt(np.mean(_ho_mag**2))),
+                                "Held-out validation RMS (px)",
+                            )
                     except Exception:
                         logger.debug(
                             "spalipy: failed to write quality header", exc_info=True
@@ -10944,6 +11529,9 @@ class Templates:
                             else False,
                             wrms_norm=(_tquad.get("wrms_norm") if _tquad else None),
                             max_wrms_norm=_gate_max_wrms,
+                            regional_med=(
+                                _tquad.get("max_local_med") if _tquad else None
+                            ),
                         )
                         if _tquality == "fail":
                             logger.warning(
@@ -11006,6 +11594,10 @@ class Templates:
                         if _tp90 is not None and np.isfinite(_tp90):
                             hdr["ALIGP90"] = (float(_tp90), "Alignment P90 offset (px)")
                         hdr["ALIGMETH"] = ("tweakwcs", "Alignment method used")
+                        hdr["ALIGVSRC"] = (
+                            "redetect",
+                            "Verification evidence source (holdout/redetect/insample)",
+                        )
                         hdr["ALIGVER"] = (
                             _alignment_verification_tier(
                                 _tquad,
@@ -11246,6 +11838,9 @@ class Templates:
                             else False,
                             wrms_norm=(_cquad.get("wrms_norm") if _cquad else None),
                             max_wrms_norm=_gate_max_wrms,
+                            regional_med=(
+                                _cquad.get("max_local_med") if _cquad else None
+                            ),
                         )
                     else:
                         # chi2_shift exists for source-free fields where no
@@ -11263,6 +11858,10 @@ class Templates:
                         if _cp90 is not None and np.isfinite(_cp90):
                             hdr["ALIGP90"] = (float(_cp90), "Alignment P90 offset (px)")
                         hdr["ALIGMETH"] = ("chi2_shift", "Alignment method used")
+                        hdr["ALIGVSRC"] = (
+                            "insample",
+                            "Verification evidence source (holdout/redetect/insample)",
+                        )
                         hdr["ALIGVER"] = (
                             _alignment_verification_tier(
                                 _cquad,
@@ -14106,6 +14705,49 @@ class Templates:
                     templateImage.shape,
                 )
                 return None, None, None, None
+            # Bandpass check: a scalar flux scale assumes the science and
+            # template bandpasses are close enough that one number corrects
+            # every source colour.  That fails for cross-survey templates
+            # (Sloan vs Johnson-Cousins vs clear/open) exactly where
+            # heterogeneous templates are the pipeline's selling point.
+            # Compare FILTER cards with case significance (I != i, R != r)
+            # and flag - never silently absorb the colour term.
+            _band_status = "unknown"
+            try:
+                # Lazy import of the pipeline's canonical mapper so the band
+                # comparison uses ONE shared case-significant normalisation
+                # (I != i, R != r).  A divergent local copy would silently
+                # disagree with the calibration code on keyworded filters.
+                from ..pipeline.main import _heuristic_filter_mapping as _canon_band  # noqa
+
+                _sci_band_raw = str(
+                    scienceHeader.get("FILTER", "") or ""
+                ).strip()
+                _tpl_band_raw = str(
+                    templateHeader.get("FILTER", "") or ""
+                ).strip()
+                _sci_band = _canon_band(_sci_band_raw)
+                _tpl_band = _canon_band(_tpl_band_raw)
+                if _sci_band and _tpl_band:
+                    if _sci_band == _tpl_band:
+                        _band_status = "match"
+                    else:
+                        _band_status = "mismatch"
+                        logger.warning(
+                            "Bandpass mismatch: science FILTER=%s (band %s) "
+                            "vs template FILTER=%s (band %s).  The scalar "
+                            "flux scale is calibrated on the mean stellar "
+                            "colour; a transient with different colour is "
+                            "mis-scaled.  Treat subtraction photometry as "
+                            "systematically uncertain.",
+                            _sci_band_raw or "?",
+                            _sci_band,
+                            _tpl_band_raw or "?",
+                            _tpl_band,
+                        )
+            except Exception:
+                pass
+
             _sci_wcs_v = get_wcs(scienceHeader)
             _tpl_wcs_v = get_wcs(templateHeader)
             if _sci_wcs_v is None or _tpl_wcs_v is None:
@@ -15849,6 +16491,8 @@ class Templates:
             # check but can still contaminate nearby photometry, so mask only
             # cores whose residual is explained by a local translation and
             # never mask the protected transient/variable positions.
+            _diff_unmasked = None
+            _artifact_pixels = None
             try:
                 _artifact_cfg = self.input_yaml.get("template_subtraction", {})
                 _protected_xy = []
@@ -15876,6 +16520,14 @@ class Templates:
                 )
                 if np.any(_artifact_mask):
                     diff_data = np.asarray(diff_data, dtype=float)
+                    # Preserve the unmasked evidence BEFORE erasure: the
+                    # masked dipoles are precisely the diagnostic of the
+                    # registration/kernel failure that produced them.  The
+                    # quality assessment below must run on the unmasked
+                    # pixels, and the unmasked product is written alongside
+                    # the masked one for auditing.
+                    _diff_unmasked = diff_data.copy()
+                    _artifact_pixels = _artifact_mask.copy()
                     diff_data[_artifact_mask] = np.nan
                     if diff_invalid_mask is None:
                         diff_invalid_mask = _artifact_mask.copy()
@@ -16100,9 +16752,19 @@ class Templates:
                 # backend (SFFT EXPAC/EXPACN): positive correlation from
                 # the broadening convolution is expected physics and only
                 # the excess above it should score against the product.
+                # Assess the UNMASKED evidence when artifact erasure ran:
+                # masked dipoles are the diagnostic of the registration or
+                # kernel failure that produced them, so a cosmetic mask
+                # must never improve the measured quality.
+                if _diff_unmasked is not None:
+                    _dq_eval_data = _diff_unmasked
+                    _dq_eval_mask = quality_mask.astype(bool) & ~_artifact_pixels
+                else:
+                    _dq_eval_data = diff_data
+                    _dq_eval_mask = quality_mask.astype(bool)
                 _dq_metrics = assess_difference_image(
-                    diff_data,
-                    quality_mask=quality_mask.astype(bool),
+                    _dq_eval_data,
+                    quality_mask=_dq_eval_mask,
                     source_positions=_dq_xy,
                     bright_star_positions=_dq_bright_pos,
                     source_fluxes=_dq_fluxes,
@@ -16128,8 +16790,26 @@ class Templates:
                         "n_matching_sources": (
                             len(matching_sources) if matching_sources else 0
                         ),
+                        # Provenance caps: an uncalibrated flux scale or a
+                        # compromised alignment must cap the quality class
+                        # even when the residual metrics look clean.
+                        "flux_scale_src": str(
+                            diff_header.get("FSCALSRC", "") or ""
+                        ),
+                        "alignment_quality": str(
+                            templateHeader.get("ALIGQUAL", "") or ""
+                        ),
+                        "alignment_verification_src": str(
+                            templateHeader.get("ALIGVSRC", "") or ""
+                        ),
+                        "band_status": str(_band_status),
                     },
                 )
+                if _band_status == "mismatch":
+                    diff_header["BANDMISM"] = (
+                        True,
+                        "science/template bandpasses differ - scalar flux scale unvalidated",
+                    )
                 diff_header["DIFFQUAL"] = (
                     str(_dq_metrics.quality_class),
                     "Difference-image quality class (pass/downgrade/fail)",
@@ -16148,10 +16828,24 @@ class Templates:
                     )
                     return None, None, None, None
             except Exception as _dq_e:
+                # A broken assessment is not a clean product: record the
+                # unknown status explicitly so downstream consumers can
+                # distinguish "assessed and passed" from "never assessed".
                 logger.warning(
                     "Difference-image quality assessment failed (non-fatal): %s",
                     _dq_e,
                 )
+                try:
+                    diff_header["DIFFQUAL"] = (
+                        "unknown",
+                        "Difference-image quality class (assessment error)",
+                    )
+                    diff_header["DIFFQSCR"] = (
+                        float("nan"),
+                        "Difference-image quality score (assessment error)",
+                    )
+                except Exception:
+                    pass
 
             # Write the masked difference image back (no background zeroing --
             # the subtraction backend's native output is preserved so photometry
@@ -16173,6 +16867,45 @@ class Templates:
             write_fits(_diff_part_path, diff_data, diff_header)
             os.replace(_diff_part_path, differenceFpath)
             _diff_part_path = None
+
+            # Unmasked evidence product: when artifact erasure ran, the
+            # delivered difference has the diagnostic pixels removed.  Write
+            # the pre-erasure image alongside it so the failure evidence is
+            # never destroyed, and record the pointer in the header.
+            if _diff_unmasked is not None:
+                try:
+                    _unm_path = "{}.unmasked.fits".format(
+                        os.path.splitext(str(differenceFpath))[0]
+                    )
+                    # Identical to the delivered product except at the
+                    # artifact pixels themselves: other invalid regions
+                    # (edges, saturation) stay NaN in both.
+                    _unm_data = np.asarray(_diff_unmasked, dtype=float).copy()
+                    if diff_invalid_mask is not None and _artifact_pixels is not None:
+                        _non_art = diff_invalid_mask & ~_artifact_pixels
+                        if _non_art.shape == _unm_data.shape:
+                            _unm_data[_non_art] = np.nan
+                    write_fits(_unm_path, _unm_data, diff_header)
+                    with fits.open(
+                        str(differenceFpath), mode="update", memmap=False
+                    ) as _hdl:
+                        _hdl[0].header["DIFFUNMSK"] = (
+                            _unm_path,
+                            "pre-artifact-mask difference image (evidence preserved)",
+                        )
+                        _hdl.flush()
+                    invalidate_fits_cache(str(differenceFpath))
+                    logger.warning(
+                        "Artifact masking erased %d px of subtraction-failure "
+                        "evidence; unmasked difference written to %s",
+                        int(_artifact_pixels.sum()),
+                        os.path.basename(_unm_path),
+                    )
+                except Exception as _unm_exc:
+                    logger.warning(
+                        "Could not write unmasked difference product: %s",
+                        _unm_exc,
+                    )
 
             # Record the quality assessment on the delivered product for
             # provenance (best-effort: failure is logged, not fatal).
@@ -16772,7 +17505,12 @@ class Templates:
                         _pixel_scale,
                     )
                     _flux_scale = _pixel_scale
-                    _flux_scale_src = "pixel-ratio"
+                    # The pixel ensemble is itself biased by PSF-shape
+                    # mismatch - the very problem aperture matching was
+                    # meant to avoid.  This override means BOTH estimators
+                    # disagree in a sparse field: record the compromise
+                    # honestly rather than as a clean pixel-ratio estimate.
+                    _flux_scale_src = "pixel-ratio-override"
                 else:
                     logger.warning(
                         "ZOGY: aperture flux scale %.4g rests on only %d "
@@ -16780,6 +17518,7 @@ class Templates:
                         _flux_scale,
                         _n_scale_ratios,
                     )
+                    _flux_scale_src = "aperture-sparse"
             if not np.isfinite(_flux_scale) or _flux_scale <= 0:
                 from ..photometry.aperture import (
                     exposure_seconds_from_header,
@@ -16809,9 +17548,17 @@ class Templates:
                     )
                 else:
                     _flux_scale = 1.0
+                    # No measurement at all backs this value: the subtraction
+                    # proceeds only because the user-facing policy is to
+                    # complete with loud flags rather than refuse.  Every
+                    # downstream consumer must treat the photometry as
+                    # uncalibrated.
+                    _flux_scale_src = "assumed-unity"
                     logger.warning(
                         "ZOGY: could not estimate flux scale (aperture, pixel "
-                        "ratio and exposure/gain all invalid); assuming scale=1.0."
+                        "ratio and exposure/gain all invalid); assuming scale=1.0. "
+                        "The difference image is UNCALIBRATED - treat photometry "
+                        "as diagnostic only."
                     )
 
             logger.info(
@@ -17955,8 +18702,30 @@ class Templates:
                     _neg_msg,
                 )
 
-            _source_var_n = np.maximum(_sci_clean, 0.0) / science_gain
-            _source_var_r = np.maximum(_ref_clean, 0.0) * _flux_scale / template_gain
+            # Source Poisson variance must use the true count rate, not the
+            # observed counts: max(x, 0) on a noise-only pixel is a positive
+            # half-Gaussian excursion (~0.4 sigma of fake flux), which
+            # inflated blank-sky variance ~40% and shrank the significance
+            # calibration to ~0.8 of unit normal.  The rate field is smooth
+            # on the PSF scale while the noise is not, so a light smoothing
+            # suppresses the noise-driven bias by ~5x at a cost of
+            # underestimating variance a few percent at bright peaks
+            # (conservative direction for detection statistics).
+            try:
+                from scipy.ndimage import gaussian_filter as _gauss_f
+
+                _rate_smooth_sigma = 1.0
+                _rate_n = _gauss_f(
+                    np.nan_to_num(_sci_clean, nan=0.0), _rate_smooth_sigma
+                )
+                _rate_r = _gauss_f(
+                    np.nan_to_num(_ref_clean, nan=0.0), _rate_smooth_sigma
+                )
+            except Exception:
+                _rate_n = _sci_clean
+                _rate_r = _ref_clean
+            _source_var_n = np.maximum(_rate_n, 0.0) / science_gain
+            _source_var_r = np.maximum(_rate_r, 0.0) * _flux_scale / template_gain
             _source_var_n[_fill_regions] = 0.0
             _source_var_r[_fill_regions] = 0.0
 
@@ -18245,8 +19014,48 @@ class Templates:
                 # dipole blobs.  The direct difference is the honest output
                 # for the claimed CONVD PSF and keeps such features compact.
                 diff_image = _sci_clean - _ref_clean
+                # The written product is now a direct subtraction, not the
+                # ZOGY proper difference - so the Fourier S/Scorr returned
+                # above describe a different estimator than the image being
+                # photometered.  Build the significance map that actually
+                # belongs to the direct difference: D / sqrt(V_D), with V_D
+                # the propagated per-pixel variance of both (possibly
+                # convolved) inputs.  The scalar noise terms are already
+                # convolution-adjusted and the source variance maps were
+                # convolved with the squared kernel above.  Convolution
+                # correlates neighbouring pixels, so this is a correct
+                # per-pixel significance but NOT a matched-filter detection
+                # statistic; multi-pixel aperture errors need the covariance.
+                try:
+                    if _sn_map is not None:
+                        _vn_bg = np.asarray(_sn_map, dtype=np.float64) ** 2
+                    else:
+                        _vn_bg = float(_sn) ** 2
+                    if _sr_map is not None:
+                        _vr_bg = np.asarray(_sr_map, dtype=np.float64) ** 2
+                    else:
+                        _vr_bg = float(_sr) ** 2
+                    _v_direct = (
+                        np.asarray(_source_var_n, dtype=np.float64)
+                        + _vn_bg
+                        + np.asarray(_source_var_r, dtype=np.float64)
+                        + _vr_bg
+                    )
+                    _v_direct = np.where(
+                        np.isfinite(_v_direct) & (_v_direct > 0), _v_direct, np.inf
+                    )
+                    _scorr_direct = diff_image / np.sqrt(_v_direct)
+                    _scorr_direct = np.where(
+                        np.isfinite(_scorr_direct), _scorr_direct, 0.0
+                    )
+                except Exception as _vdir_e:
+                    logger.debug(
+                        "ZOGY: direct-difference variance map failed: %s", _vdir_e
+                    )
+                    _scorr_direct = None
             else:
                 diff_image = _D
+                _scorr_direct = None
             # Add ZOGY metadata to the header BEFORE writing so it survives
             # the subsequent background-zeroing rewrite in subtract().
             # When pre-convolution was applied (CONVD=REF or SCI), the
@@ -18280,6 +19089,10 @@ class Templates:
             _zogy_hdr["FSCAL_DISC"] = (
                 _fs_disc,
                 "photometric vs convolution flux scale discrepancy [%]",
+            )
+            _zogy_hdr["FSCALSRC"] = (
+                str(_flux_scale_src),
+                "flux scale estimator (aperture/pixel-ratio/exptime-gain/assumed-unity)",
             )
             _zogy_hdr["ZSHFT_DX"] = (
                 float(_zogy_shift_dx),
@@ -18330,6 +19143,12 @@ class Templates:
                     _zogy_hdr["KERNSUM"] = float(_km_sel.get("ksum_raw", np.nan))
                     _zogy_hdr["KERNB0"] = float(_km_sel.get("b0", 0.0))
                     _zogy_hdr["KERNNST"] = int(_km_sel.get("n_stamps", 0))
+                    _ho_rat = float(_km_sel.get("holdout_ratio", np.nan) or np.nan)
+                    if np.isfinite(_ho_rat):
+                        _zogy_hdr["KERNHOR"] = (
+                            _ho_rat,
+                            "held-out/in-sample kernel residual ratio (>1=overfit)",
+                        )
                 _zogy_hdr["KERNEPS"] = float(_km_sel.get("wiener_eps", 1e-2))
             _neg_applied = _neg_by_dir.get(_zogy_convolved)
             if _neg_applied is not None and np.isfinite(_neg_applied):
@@ -18416,6 +19235,12 @@ class Templates:
                 # only products that use the per-pixel noise maps; D itself
                 # is unchanged by zogy_per_pixel_noise.  Written as
                 # diagnostics only.
+                #
+                # When pre-convolution replaced the output with a direct
+                # difference, the Fourier S/Scorr describe an estimator that
+                # was never written.  Write the consistent products instead:
+                # the direct difference itself as the flux map, and
+                # D/sqrt(V_D) as the significance map.
                 try:
                     _diff_dir = os.path.dirname(str(differenceFpath))
                     _diff_base = os.path.splitext(
@@ -18423,8 +19248,26 @@ class Templates:
                     )[0]
                     _s_path = os.path.join(_diff_dir, f"zogy_score_{_diff_base}.fits")
                     _sc_path = os.path.join(_diff_dir, f"zogy_scorr_{_diff_base}.fits")
-                    write_fits(_s_path, np.asarray(_S, dtype=float), _zogy_hdr)
-                    write_fits(_sc_path, np.asarray(_Scorr, dtype=float), _zogy_hdr)
+                    if _scorr_direct is not None:
+                        _zogy_hdr["SCORMETH"] = (
+                            "direct-diff",
+                            "significance statistic matching the written difference",
+                        )
+                        write_fits(
+                            _s_path, np.asarray(diff_image, dtype=float), _zogy_hdr
+                        )
+                        write_fits(
+                            _sc_path, np.asarray(_scorr_direct, dtype=float), _zogy_hdr
+                        )
+                    else:
+                        _zogy_hdr["SCORMETH"] = (
+                            "zogy",
+                            "ZOGY proper score/significance statistics",
+                        )
+                        write_fits(_s_path, np.asarray(_S, dtype=float), _zogy_hdr)
+                        write_fits(
+                            _sc_path, np.asarray(_Scorr, dtype=float), _zogy_hdr
+                        )
                     _zogy_hdr["DIFFS"] = _s_path
                     _zogy_hdr["DIFFSCOR"] = _sc_path
                     logger.info(
