@@ -930,3 +930,291 @@ class TestUnverifiedCommit:
         assert res.quality == "fail"
         rec = json.loads((tmp_path / "Alignment_sci.json").read_text())
         assert all(a["success"] is False for a in rec["attempts"])
+
+
+# ---------------------------------------------------------------------------
+# Photometric identity check on trusted RA/DEC pairs
+# ---------------------------------------------------------------------------
+
+class TestPhotometricPairFilter:
+    """``_filter_matched_pairs_photometric``: same-source pairs keep one
+    instrumental-mag offset; wrong-source pairs do not."""
+
+    TOL = 1.0
+    RADIUS = 2.0  # arcsec
+
+    def _pairs(self, n=40, zp=2.0):
+        rng = np.random.default_rng(0)
+        f_s = rng.uniform(1e3, 5e4, n)
+        f_r = f_s * 10.0 ** (-0.4 * zp)
+        sep = rng.uniform(0.0, 0.8, n)  # all inside the near radius
+        return f_s, f_r, sep
+
+    def test_same_source_pairs_all_kept(self):
+        f_s, f_r, sep = self._pairs()
+        keep = templates._filter_matched_pairs_photometric(
+            f_s, f_r, sep, self.TOL, self.RADIUS
+        )
+        assert keep is not None and keep.all()
+
+    def test_wrong_source_pair_dropped(self):
+        f_s, f_r, sep = self._pairs()
+        f_s[7] = f_s[7] * 8.0  # dm off by ~2.26 mag > tol
+        keep = templates._filter_matched_pairs_photometric(
+            f_s, f_r, sep, self.TOL, self.RADIUS
+        )
+        assert keep is not None
+        assert not keep[7]
+        assert keep.sum() == len(f_s) - 1
+
+    def test_untestable_pairs_kept(self):
+        f_s, f_r, sep = self._pairs()
+        f_s[3] = -1.0  # non-positive flux: not evidence of a bad pair
+        f_r[9] = np.nan
+        keep = templates._filter_matched_pairs_photometric(
+            f_s, f_r, sep, self.TOL, self.RADIUS
+        )
+        assert keep is not None
+        assert keep[3] and keep[9]
+
+    def test_offset_anchored_on_near_pairs(self):
+        # Far-separation pairs with wildly wrong dmag must not poison the
+        # anchor: the near sample still wins and the wrong far pairs are
+        # rejected.
+        f_s, f_r, sep = self._pairs(n=20)
+        f_s2 = np.concatenate([f_s, np.full(12, 1e4)])
+        f_r2 = np.concatenate([f_r, np.full(12, 1e4)])  # dm = 0, far off zp
+        sep2 = np.concatenate([sep, np.full(12, 8.0)])
+        keep = templates._filter_matched_pairs_photometric(
+            f_s2, f_r2, sep2, self.TOL, self.RADIUS
+        )
+        assert keep is not None
+        assert keep[:20].all()
+        assert not keep[20:].any()
+
+    def test_incoherent_near_sample_returns_none(self):
+        rng = np.random.default_rng(1)
+        f_s = rng.uniform(1e3, 5e4, 20)
+        # Alternate dmag 0/4 across the near sample -> MAD >> tol: the
+        # filter cannot separate good from bad and must abstain.
+        f_r = f_s * 10.0 ** (-0.4 * (np.arange(20) % 2) * 4.0)
+        sep = np.zeros(20)
+        assert (
+            templates._filter_matched_pairs_photometric(
+                f_s, f_r, sep, self.TOL, self.RADIUS
+            )
+            is None
+        )
+
+    def test_too_few_pairs_returns_none(self):
+        f_s, f_r, sep = self._pairs(n=4)
+        assert (
+            templates._filter_matched_pairs_photometric(
+                f_s, f_r, sep, self.TOL, self.RADIUS
+            )
+            is None
+        )
+
+    def test_zero_tol_disables(self):
+        f_s, f_r, sep = self._pairs()
+        assert (
+            templates._filter_matched_pairs_photometric(
+                f_s, f_r, sep, 0.0, self.RADIUS
+            )
+            is None
+        )
+
+
+# ---------------------------------------------------------------------------
+# Warp-Jacobian PSF-stretch probe
+# ---------------------------------------------------------------------------
+
+class TestWarpPsfStretch:
+    """``_warp_psf_stretch``: local Jacobian excursions the position gates
+    cannot see."""
+
+    @staticmethod
+    def _grid(n=8):
+        ax = np.linspace(20, 200, n)
+        return np.array([(x, y) for x in ax for y in ax])
+
+    def test_similarity_scores_unity(self):
+        # src = A . out, similarity scale 1/s in the forward (out) map.
+        a = np.array([[0.8, -0.1], [0.1, 0.8]])
+        sv = np.linalg.svd(a, compute_uv=False)
+        s_fwd = 1.0 / sv[-1]
+
+        def t(coo):
+            pts = np.moveaxis(coo, 0, -1)  # (1, n, 2)
+            out = pts @ a.T
+            return np.moveaxis(out, -1, 0)
+
+        dev = templates._warp_psf_stretch(t, self._grid(), s_fwd)
+        assert dev is not None
+        assert dev < 1.02
+
+    def test_local_expansion_flagged(self):
+        # Radial magnification: src = out + k*out near the origin -> the
+        # forward map locally compresses the PSF by ~1/(1+k).
+        k = 0.4
+        c = np.array([100.0, 100.0])
+
+        def t(coo):
+            pts = np.moveaxis(coo, 0, -1).copy()  # (1, n, 2)
+            r = pts - c
+            fac = np.exp(-(r ** 2).sum(-1) / (2 * 25.0))[..., None]
+            out = pts + k * r * fac
+            return np.moveaxis(out, -1, 0)
+
+        dev = templates._warp_psf_stretch(
+            t, self._grid(), 1.0, delta=0.5
+        )
+        assert dev is not None
+        assert dev > 1.15  # the ~40% compression at the bump reads >15%
+
+    def test_too_few_probes_returns_none(self):
+        def t(coo):
+            return coo
+
+        assert templates._warp_psf_stretch(
+            t, np.array([[0.0, 0.0], [1.0, 1.0]]), 1.0
+        ) is None
+
+    def test_singular_transform_skipped(self):
+        # A collapsing local transform (det~0 Jacobian) must not produce
+        # a spurious dev; other probes still report.
+        c = np.array([100.0, 100.0])
+
+        def t(coo):
+            pts = np.moveaxis(coo, 0, -1).copy()
+            r = pts - c
+            out = np.where(
+                (np.abs(r) < 0.5).all(-1)[..., None], c, pts
+            )
+            return np.moveaxis(out, -1, 0)
+
+        pts = np.vstack([self._grid(), np.array([c, c + 0.1])])
+        dev = templates._warp_psf_stretch(t, pts, 1.0)
+        assert dev is not None and np.isfinite(dev)
+
+
+# ---------------------------------------------------------------------------
+# Holdout-evidence field-gate semantics
+# ---------------------------------------------------------------------------
+
+class TestHoldoutFieldGate:
+    """The classifier's small-sample demotion exists for unrepresentative
+    re-detection samples.  Held-out anchors are a random sample of the
+    pair pool, so the call site passes the POOL size - independent
+    evidence of failure must not demote to warn just because the holdout
+    set itself is small."""
+
+    GATES = (0.5, 0.75, 1.5)
+
+    def test_pool_size_lets_scatter_fail(self):
+        q, _ = _classify_alignment_quality(
+            0.2, 2.0, 3.0, True, *self.GATES,
+            n_matched=40, min_n_field_gate=20,
+        )
+        assert q == "fail"
+
+    def test_holdout_count_alone_would_demote(self):
+        # The bug the repair addresses: passing len(holdout) (always
+        # ~25% of the pool) feeds the demotion and converts hard
+        # failures into committed warns.
+        q, reasons = _classify_alignment_quality(
+            0.2, 2.0, 3.0, True, *self.GATES,
+            n_matched=8, min_n_field_gate=20,
+        )
+        assert q == "warn"
+        assert any(_WARN_DEMOTED_FROM_FAIL in r for r in reasons)
+
+    def test_offset_still_fails_on_thin_evidence(self):
+        q, _ = _classify_alignment_quality(
+            1.2, 0.3, 0.6, True, *self.GATES,
+            n_matched=8, min_n_field_gate=20,
+        )
+        assert q == "fail"
+
+    @pytest.mark.skipif(
+        not templates._HAS_SPALIPY, reason="spalipy is not installed"
+    )
+    def test_real_fitted_warp_scores_unity(self):
+        """End-to-end convention check: a real Spalipy whose transform is
+        a pure similarity must produce stretch ~1.0 through the same
+        full_transform call the gate uses."""
+        from astropy.table import Table
+        from spalipy import Spalipy
+
+        rng = np.random.default_rng(3)
+        sci_shape = (400, 400)
+        tpl_shape = (300, 300)
+        origin = np.array([50.0, 40.0])
+        n = 60
+        sci_xy = np.column_stack(
+            [rng.uniform(70, 330, n), rng.uniform(60, 330, n)]
+        )
+        tpl_xy = sci_xy - origin
+        flux = 1.0e4 * (1.0 + rng.random(n))
+
+        sci = np.zeros(sci_shape)
+        tpl = np.zeros(tpl_shape)
+        yy_s, xx_s = np.mgrid[0 : sci_shape[0], 0 : sci_shape[1]]
+        yy_t, xx_t = np.mgrid[0 : tpl_shape[0], 0 : tpl_shape[1]]
+        for (xs, ys), (xt, yt), f in zip(sci_xy, tpl_xy, flux):
+            sci += f * np.exp(
+                -((xx_s - xs) ** 2 + (yy_s - ys) ** 2) / (2 * 1.5**2)
+            )
+            tpl += f * np.exp(
+                -((xx_t - xt) ** 2 + (yy_t - yt) ** 2) / (2 * 1.5**2)
+            )
+
+        def _det(xy, fl):
+            return Table(
+                {
+                    "x": xy[:, 0],
+                    "y": xy[:, 1],
+                    "flux": fl,
+                    "fwhm": np.full(len(xy), 4.0),
+                    "flag": np.zeros(len(xy), dtype=int),
+                }
+            )
+
+        src_det_tab = _det(tpl_xy, flux)
+        tpl_det_tab = _det(sci_xy, flux)
+        padded, pad_mask = templates._pad_to_shape(
+            tpl, sci.shape, fill=float(np.median(tpl)), mask=~np.isfinite(tpl)
+        )
+        sp = Spalipy(
+            padded,
+            source_mask=pad_mask if pad_mask.any() else None,
+            template_data=sci,
+            source_det=src_det_tab,
+            template_det=tpl_det_tab,
+            output_shape=sci.shape,
+            min_n_match=15,
+            spline_order=2,
+            cval=np.nan,
+            copy=False,
+        )
+        aff, keep, _ = templates._fit_spalipy_paired_affine(
+            tpl_xy, sci_xy, clip_px=1.5
+        )
+        assert aff is not None
+        keep = np.asarray(keep, bool)
+        sp._affine_transform = [aff]
+        sp._source_det_matched = [src_det_tab[keep]]
+        sp._template_det_matched = [tpl_det_tab[keep]]
+        sp.fit_spline_transform()
+        sp.transform_data()
+
+        probes = sci_xy[np.linspace(0, len(sci_xy) - 1, 40).astype(int)]
+        dev = templates._warp_psf_stretch(
+            lambda c: sp.full_transform(c, 0),
+            probes,
+            float(sp.affine_transform.scale),
+        )
+        assert dev is not None
+        # A near-identity warp should not read as PSF-damaging; a wrong
+        # coordinate convention here produces garbage Jacobians >>1.
+        assert dev < 1.10
