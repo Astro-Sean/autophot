@@ -6853,7 +6853,10 @@ class ImageDistortionCorrector:
                 if is_wcs:
                     head_header[key] = corrected_header[key]
 
-            head_header.totextfile(output_head_path)
+            # overwrite=True: this file lives in a persistent refine dir,
+            # so retries (and rerun jobs reusing the directory) otherwise
+            # fail at the write and silently skip the WCS correction.
+            head_header.totextfile(output_head_path, overwrite=True)
 
             return {
                 "method": "relative_wcs_correction",
@@ -7848,25 +7851,106 @@ class ImageDistortionCorrector:
             # Triangle-invariant matchers are mirror-ambiguous: a reflected
             # solution on a roughly symmetric field yields small residuals and
             # passes the residual gate while producing a flipped template.
-            try:
-                _tm = tform.params if hasattr(tform, "params") else tform._matrix
-                _t_det = float(np.linalg.det(_tm[:2, :2]))
-            except Exception:
-                _t_det = 0.0
-            if not np.isfinite(_t_det) or _t_det < 0:
+            # A det<0 transform is only WRONG when the two pixel grids share
+            # the same handedness on the sky.  When the science and reference
+            # WCS determinants have opposite signs, the frames genuinely
+            # differ by a reflection (e.g. a template stored y-flipped
+            # relative to the science) and every correct pixel->pixel
+            # transform has det<0 -- the mirror guard then rejects the only
+            # transform that can work.
+            _parity_flip = None
+
+            def _check_transform_det(tform):
+                """Return a rejected result dict on a bad determinant, else None."""
+                nonlocal _parity_flip
+                try:
+                    _tm = (
+                        tform.params if hasattr(tform, "params") else tform._matrix
+                    )
+                    _t_det = float(np.linalg.det(_tm[:2, :2]))
+                except Exception:
+                    _t_det = 0.0
+                # |det| floor: det ~ 0 is a collapsed transform (scale
+                # ~0), neither a rotation nor a mirror - and a matrix we
+                # could not read lands here as 0.0.  A real scale ratio
+                # (e.g. 0.25"/px onto 2"/px) keeps |det| ~ 0.01-100.
+                _min_det = 1e-6
+                if np.isfinite(_t_det) and _t_det > _min_det:
+                    self.logger.debug(
+                        "AstroAlign transform determinant=%.3f (positive rotation confirmed).",
+                        _t_det,
+                    )
+                    return None
+                if not np.isfinite(_t_det) or abs(_t_det) <= _min_det:
+                    self.logger.error(
+                        "AstroAlign transform determinant=%.3e - "
+                        "near-singular/collapsed solution. Rejecting "
+                        "this alignment.",
+                        _t_det,
+                    )
+                    return {
+                        "rejected": True,
+                        "alignment_method": "astroalign",
+                        "reject_det": _t_det,
+                    }
+                if _parity_flip is None:
+                    try:
+                        _wcs_sci = WCS.WCS(
+                            fits.getheader(science_image)
+                        ).celestial
+                        _wcs_ref = WCS.WCS(
+                            fits.getheader(reference_image)
+                        ).celestial
+                        _det_sci = float(
+                            np.linalg.det(_wcs_sci.pixel_scale_matrix)
+                        )
+                        _det_ref = float(
+                            np.linalg.det(_wcs_ref.pixel_scale_matrix)
+                        )
+                        if (
+                            np.isfinite(_det_sci)
+                            and np.isfinite(_det_ref)
+                            and _det_sci != 0
+                            and _det_ref != 0
+                        ):
+                            _parity_flip = bool(
+                                np.sign(_det_sci) != np.sign(_det_ref)
+                            )
+                    except Exception:
+                        _parity_flip = None
+                if _parity_flip is True:
+                    self.logger.warning(
+                        "AstroAlign transform determinant=%.3f: the two "
+                        "frames have opposite WCS handedness, so a mirrored "
+                        "transform is required -- accepting it.",
+                        _t_det,
+                    )
+                    return None
+                _why = (
+                    "frames share WCS handedness"
+                    if _parity_flip is False
+                    else "WCS handedness could not be compared"
+                )
                 self.logger.error(
                     "AstroAlign transform has a non-positive determinant "
-                    "(%.3f) - mirrored/reflected solution. Rejecting this "
-                    "alignment.",
+                    "(%.3f) - mirrored/reflected solution (%s). Rejecting "
+                    "this alignment.",
                     _t_det,
+                    _why,
                 )
-                return self._align_fallback_reproject_then_astroalign(
-                    science_image, reference_image, output_dir
-                )
-            self.logger.debug(
-                "AstroAlign transform determinant=%.3f (positive rotation confirmed).",
-                _t_det,
-            )
+                # Return a rejected result instead of recursing into the
+                # reproject->astroalign fallback: it calls this method again
+                # on identical inputs, so the same transform and the same
+                # verdict repeat until the fallback chain gives up.
+                return {
+                    "rejected": True,
+                    "alignment_method": "astroalign",
+                    "reject_det": _t_det,
+                }
+
+            _det_reject = _check_transform_det(tform)
+            if _det_reject is not None:
+                return _det_reject
             if use_aafitrans:
                 try:
                     from scipy import ndimage
@@ -7937,6 +8021,11 @@ class ImageDistortionCorrector:
                         pts_sci,
                         max_control_points=min(MAX_CONTROL_POINTS, len(pts_ref)),
                     )
+                    # The re-fit is a new transform: run the same
+                    # determinant/parity check before warping with it.
+                    _det_reject = _check_transform_det(tform)
+                    if _det_reject is not None:
+                        return _det_reject
             if not use_aafitrans:
                 if fwhm_sci_pix < _aa_us_thresh or fwhm_ref_pix < _aa_us_thresh:
                     self.logger.warning(
