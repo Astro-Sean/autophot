@@ -3118,6 +3118,15 @@ def empirical_false_alarm_prob(
                 if excl.shape[0]:
                     excl_tree = cKDTree(excl)
         stats_blank = []
+        site_xy = []
+        # Minimum centre separation between accepted sites.  Sites closer
+        # than the evaluation box half-width share most of their pixels and
+        # return near-duplicate statistics, which inflates the estimator's
+        # variance without adding information.  This spacing only removes
+        # the worst redundancy: sites remain correlated through the image's
+        # large-scale noise structure on resampled/difference frames, so
+        # p_false is an unbiased-but-rough estimate, not an exact p-value.
+        _min_sep = float(half)
         tries = 0
         while len(stats_blank) < int(n_trials) and tries < 20 * int(n_trials):
             tries += 1
@@ -3133,12 +3142,17 @@ def empirical_false_alarm_prob(
                 d_ex, _ = excl_tree.query([xb, yb], k=1)
                 if np.isfinite(d_ex) and d_ex < float(exclude_radius):
                     continue
+            if site_xy:
+                _dxs = np.asarray(site_xy) - np.asarray([xb, yb])
+                if np.any(np.hypot(_dxs[:, 0], _dxs[:, 1]) < _min_sep):
+                    continue
             pb, zb, _ = matched_filter_detection_prob(
                 ndimage, epsf_model, xb, yb, half, inverted=inverted
             )
             blank_stat = zb if _use_z else pb
             if np.isfinite(blank_stat):
                 stats_blank.append(float(blank_stat))
+                site_xy.append((xb, yb))
         n_sites = len(stats_blank)
         if n_sites < int(min_sites):
             return np.nan, n_sites
@@ -10737,8 +10751,12 @@ class PSF:
                 if np.isfinite(_epsf_fwhm_meas)
                 else ""
             )
+            # [WARN] on a declared non-convergence verdict - the warning
+            # stream above already said why; [OK] for yes/relaxed/unknown
+            # (analytic-composite carries no convergence verdict).
             log_result(
-                "[OK] model: %s; %d stars; oversample x%d; ePSF converged: %s%s",
+                "[%s] model: %s; %d stars; oversample x%d; ePSF converged: %s%s",
+                "OK" if self.psf_converged is not False else "WARN",
                 _model_txt,
                 int(n_epsf_stars),
                 int(oversample),
@@ -13121,7 +13139,6 @@ class PSF:
                     float(_hs),
                     float(_hs),
                     1.0,
-                    getattr(_m_fisher, "oversampling", 1),
                 ),
                 dtype=float,
             )
