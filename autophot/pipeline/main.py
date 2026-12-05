@@ -11733,6 +11733,35 @@ def run_photometry():
                 str(header.get("FORCECON", "") or "").strip().upper() == "ZOGY"
                 or str(header.get("SUBALGO", "") or "").strip().lower() == "zogy"
             )
+            # Estimator/provenance propagation: the subtraction backend, its
+            # quality class and the flux-scale estimator identity must ride
+            # with the photometry so a light curve mixing ZOGY/SFFT/HOTPANTS
+            # epochs (or uncalibrated-scale epochs) is visible downstream
+            # rather than silently homogenised.
+            input_yaml["_sub_backend"] = str(header.get("SUBALGO", "") or "")
+            input_yaml["_sub_diffqual"] = str(header.get("DIFFQUAL", "") or "")
+            input_yaml["_sub_fscalsrc"] = str(header.get("FSCALSRC", "") or "")
+            input_yaml["_sub_aligvsrc"] = str(
+                header.get("ALIGVSRC", "") or ""
+            )
+            # Noise-correlation correction: resampling/convolution correlate
+            # pixels, so white-noise aperture errors are optimistic by the
+            # empirically measured inflation factor.  Warn loudly and stash
+            # the factor for the photometric error budget.
+            try:
+                _noise_infl = float(header.get("DIFFAINF", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                _noise_infl = 0.0
+            if np.isfinite(_noise_infl) and _noise_infl > 1.2:
+                input_yaml["aperture_noise_inflation"] = _noise_infl
+                logging.warning(
+                    "Difference-image noise correlation: aperture noise is "
+                    "%.2fx the white-noise prediction (r=%.1f px).  "
+                    "Photometric errors on faint sources are optimistic by "
+                    "up to this factor unless corrected.",
+                    _noise_infl,
+                    float(header.get("DIFFAIR", 0.0) or 0.0),
+                )
             _fscal_conv = float(header.get("FSCAL_CONV", header.get("FSCAL", 0.0)))
             _fscal_phot = float(header.get("FSCAL_PHOT", 0.0))
             _fscal_disc = float(header.get("FSCAL_DISC", np.nan))
@@ -15234,6 +15263,19 @@ def run_photometry():
             # term sees.  Carry it as a fractional flux error on both
             # methods so the S/N and mag error reflect the scale ambiguity.
             _fscal_frac = float(input_yaml.get("flux_scale_discrep_frac", 0.0) or 0.0)
+            # Attach subtraction provenance to the photometry row so a
+            # light curve cannot silently mix estimators or hide
+            # quality-capped epochs.
+            if PreformSubtraction:
+                for _prov_col, _prov_key in (
+                    ("sub_backend", "_sub_backend"),
+                    ("diff_quality", "_sub_diffqual"),
+                    ("flux_scale_src", "_sub_fscalsrc"),
+                    ("align_verification", "_sub_aligvsrc"),
+                ):
+                    _prov_val = str(input_yaml.get(_prov_key, "") or "")
+                    if _prov_val:
+                        TargetPosition.at[idx, _prov_col] = _prov_val
             if PreformSubtraction and _fscal_frac > 0:
                 _f_col = "flux_AP" if method == "AP" else "flux_PSF"
                 _fe_col = f"{_f_col}_err"
@@ -15267,6 +15309,16 @@ def run_photometry():
                         TargetPosition.at[idx, _fs_inst_err] = float(
                             np.hypot(_fs_old, 1.0857 * _fscal_frac)
                         )
+            # NOTE: the empirically measured aperture noise inflation
+            # (DIFFAINF) is deliberately NOT folded into the error budget
+            # here.  The injection-based uncertainty calibration below
+            # (scale_error_columns) measures the true error distribution on
+            # the actual products - including correlated noise, depth
+            # variation and crowding jointly - and is the correct mechanism
+            # for this correction.  A parallel multiplicative scaling would
+            # double-correct when injection calibration is active and fight
+            # it when marginal; DIFFAINF remains in the header/manifest as a
+            # diagnostic and drives the loud warning at subtraction time.
             try:
                 # Calibrated magnitude: inst_mag + ZP. ZP_AP is fitted on raw
                 # flux_AP and already embeds the aperture loss; the measured
@@ -15940,6 +15992,18 @@ def run_photometry():
                             detection_snr_limit = float(detection_limit)
                         except (TypeError, ValueError):
                             detection_snr_limit = 3.0
+                    # The target-position injection stream is legitimate
+                    # only for a non-detection: a detected source's own flux
+                    # occupies the pixel and injecting there would measure
+                    # stacked sources, not depth.  Sub-threshold flux
+                    # (including negative S/N) is the case the stream is for.
+                    try:
+                        _lim_target_nondet = bool(
+                            np.isfinite(snr_val)
+                            and float(snr_val) < float(detection_snr_limit)
+                        )
+                    except Exception:
+                        _lim_target_nondet = None
                     # Injection needs a PSF-shaped stamp even for aperture-only
                     # recovery; when no empirical ePSF was built (build failure
                     # or too few PSF stars), substitute an analytic Moffat at
@@ -16072,7 +16136,35 @@ def run_photometry():
                         # For difference images: do NOT mask detected sources (use hardware_defects_mask
                         # which excludes the source mask). Properly subtracted diff images should have
                         # no sources, so we want to inject in those regions too.
-                        is_diff_image = "diff_" in os.path.basename(str(fpath))
+                        # PreformSubtraction is the authoritative flag: it is
+                        # True only while `image`/`fpath` hold the difference
+                        # product (reset to False on the zero-image fallback).
+                        # The filename check remains as a fallback for any
+                        # path where subtraction ran without the flag in scope
+                        # (e.g. a user-supplied difference image), but a file
+                        # merely named diff_* without the flag does NOT flip
+                        # the mask policy on its own.
+                        if "PreformSubtraction" in locals() or "PreformSubtraction" in globals():
+                            is_diff_image = bool(
+                                locals().get("PreformSubtraction",
+                                             globals().get("PreformSubtraction", False))
+                            )
+                            if not is_diff_image and "diff_" in os.path.basename(str(fpath)):
+                                logging.debug(
+                                    "Limiting magnitude: filename suggests a "
+                                    "difference image but PreformSubtraction "
+                                    "is False; treating as a science frame."
+                                )
+                        else:
+                            is_diff_image = "diff_" in os.path.basename(str(fpath))
+                            if is_diff_image:
+                                logging.warning(
+                                    "Limiting magnitude: difference image "
+                                    "inferred from filename only "
+                                    "(PreformSubtraction not in scope); "
+                                    "check this is really a subtraction "
+                                    "product."
+                                )
                         if is_diff_image:
                             # Copy at float32 precision then mask in place - avoids creating a
                             # temporary float64 intermediate that np.where().astype() would produce.
@@ -16205,6 +16297,7 @@ def run_photometry():
                                         avoid_positions=_lim_avoid_positions,
                                         fitted_position=_lim_fitted_position,
                                         mask=_lim_site_mask,
+                                        target_is_nondetection=_lim_target_nondet,
                                     )
                                 )
 
@@ -16268,6 +16361,7 @@ def run_photometry():
                                     avoid_positions=_lim_avoid_positions,
                                     fitted_position=_lim_fitted_position,
                                     mask=_lim_site_mask,
+                                    target_is_nondetection=_lim_target_nondet,
                                 )
                                 if isinstance(_lim_details, dict):
                                     InjectedLimit = float(
@@ -16526,6 +16620,17 @@ def run_photometry():
             # fail reasons) so a compromised epoch is visible without
             # parsing the log.
             "photometry_flags": "; ".join(_target_phot_flags),
+            # Subtraction provenance: which estimator produced the epoch,
+            # its assessed quality, the flux-scale evidence and the
+            # alignment verification source.  Empty strings for
+            # non-subtraction epochs; the lightcurve assembler warns on
+            # mixed or capped values.
+            "sub_backend": str(input_yaml.get("_sub_backend", "") or ""),
+            "diff_quality": str(input_yaml.get("_sub_diffqual", "") or ""),
+            "flux_scale_src": str(input_yaml.get("_sub_fscalsrc", "") or ""),
+            "align_verification": str(
+                input_yaml.get("_sub_aligvsrc", "") or ""
+            ),
         }
         output.update(
             {
