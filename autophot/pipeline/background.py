@@ -466,6 +466,14 @@ class BackgroundSubtractor:
         # the diagnostic figure.  None when inference ran or has not run.
         self._maximask_error = None
 
+        # Estimator provenance of the last _estimate_background call:
+        # "mesh" (first attempt), "mesh_retry" (larger-box retry), or
+        # "flat_fallback" (all mesh attempts failed -> flat sigma-clipped
+        # median surface + constant RMS).  Surfaced via the remove() result
+        # dict so callers can flag degraded background subtraction instead
+        # of it being indistinguishable from a real mesh fit.
+        self._bkg_method = "unset"
+
         apply_autophot_mplstyle()
 
         self.logger = logging.getLogger(__name__.rsplit(".", 1)[-1])
@@ -705,7 +713,9 @@ class BackgroundSubtractor:
         * mesh_scale = 6 -> boxes are ~6x FWHM.  Large enough that individual
           sources don't dominate a box, but small enough that the mesh resolves
           real sky gradients (vignetting, scattered light, etc.).
-        * min_box = 128, a standard survey bin size for good sky tracking.
+        * min_box is the floor on the box size (regime-dependent, default
+          128 px); smaller floors let the mesh track structure in crowded or
+          nebulous fields at the cost of noisier per-box estimates.
         * filter_size is 3 or 5 **mesh boxes** (NOT pixels!).  In Background2D
           this is a median filter applied to the *mesh grid*, so filter_size=3
           means a 3x3 box neighbourhood.  Values much larger than 5 flatten
@@ -2024,6 +2034,7 @@ class BackgroundSubtractor:
                 "dilate_factor": 2.5,  # Moderate dilation for balanced masking
                 "dilate_iterations": 2,  # 2 iterations for balanced masking
                 "mesh_scale": 6.0,
+                "min_box": 128,
                 "exclude_percentile": 90.0,
             }
 
@@ -2109,6 +2120,10 @@ class BackgroundSubtractor:
         # far masks expand around detected sources; use moderate values (2.0-3.0)
         # for balanced masking that excludes source cores while preserving sky.
         # dilate_iterations controls how many dilation passes to apply.
+        # min_box is the per-regime Background2D box-size floor: without it the
+        # shared 128 px floor swallowed every mesh_scale below ~13-16 px FWHM,
+        # so crowded/nebulous regimes silently ran the same mesh as sparse.
+        # Floors still keep enough sky pixels per box for a stable estimate.
         if regime == "sparse":
             params = dict(
                 nsigma=3.0,
@@ -2116,6 +2131,7 @@ class BackgroundSubtractor:
                 dilate_factor=2.5,  # Moderate dilation for balanced masking
                 dilate_iterations=2,  # 2 iterations for balanced masking
                 mesh_scale=10.0,
+                min_box=128,
                 exclude_percentile=90.0,
             )
         elif regime == "crowded":
@@ -2125,6 +2141,7 @@ class BackgroundSubtractor:
                 dilate_factor=2.5,  # Moderate dilation for balanced masking
                 dilate_iterations=2,  # 2 iterations for balanced masking
                 mesh_scale=8.0,
+                min_box=64,
                 exclude_percentile=85.0,
             )
         elif regime == "nebulous":
@@ -2134,6 +2151,7 @@ class BackgroundSubtractor:
                 dilate_factor=2.5,  # Moderate dilation for balanced masking
                 dilate_iterations=2,  # 2 iterations for balanced masking
                 mesh_scale=8.0,
+                min_box=48,
                 exclude_percentile=80.0,
             )
         else:  # crowded_nebulous or unknown complex regime
@@ -2143,6 +2161,7 @@ class BackgroundSubtractor:
                 dilate_factor=3.0,  # Slightly higher for complex fields
                 dilate_iterations=3,  # 3 iterations for complex fields
                 mesh_scale=7.0,
+                min_box=32,
                 exclude_percentile=80.0,
             )
 
@@ -2178,15 +2197,18 @@ class BackgroundSubtractor:
         back to a flat global-median surface.
         """
         # Try the requested box size, then progressively larger ones.
+        # Tuple: (box_size, filter_size, mask, exclude_percentile).
         attempts = [
-            (box_size, filter_size, mask),
+            (box_size, filter_size, mask, float(exclude_percentile)),
         ]
         # Fallback 1: double the box size (fewer, larger boxes = less noise-sensitive).
         big = (box_size[0] * 2) | 1
-        attempts.append(((big, big), max(3, filter_size), mask))
-        # Fallback 2: minimal mask (NaN/saturation only) + large boxes (last resort before flat).
-        nan_only_mask = ~np.isfinite(image) if image is not None else None
-        attempts.append(((big, big), 3, nan_only_mask))
+        attempts.append(((big, big), max(3, filter_size), mask, float(exclude_percentile)))
+        # Fallback 2: keep the real source mask but relax exclude_percentile so
+        # heavily masked boxes still contribute an estimate.  Safer than
+        # dropping the mask, which would let source flux contaminate the fit;
+        # last resort before the flat fallback.
+        attempts.append(((big, big), 3, mask, 98.0))
 
         cfg_bkg = (
             (self.config.get("background", {}) or {})
@@ -2200,7 +2222,7 @@ class BackgroundSubtractor:
         if fast_mode:
             clip_maxiters = min(clip_maxiters, 5)
         clip_maxiters = max(1, clip_maxiters)
-        for i, (bs, fs, m) in enumerate(attempts):
+        for i, (bs, fs, m, p) in enumerate(attempts):
             try:
                 bkg = Background2D(
                     image,
@@ -2210,7 +2232,7 @@ class BackgroundSubtractor:
                     sigma_clip=SigmaClip(sigma=3.0, maxiters=clip_maxiters),
                     bkg_estimator=BiweightLocationBackground(),
                     bkg_rms_estimator=BiweightScaleBackgroundRMS(),
-                    exclude_percentile=float(exclude_percentile),
+                    exclude_percentile=p,
                     n_threads=photutils_n_threads(self.config),
                 )
 
@@ -2248,7 +2270,7 @@ class BackgroundSubtractor:
                     i + 1,
                     bs,
                     fs,
-                    float(exclude_percentile),
+                    float(p),
                 )
 
                 bkg_median = float(
@@ -2262,6 +2284,7 @@ class BackgroundSubtractor:
                         f"Background2D succeeded on attempt {i + 1} "
                         f"(box_size={bs}, mask={'yes' if m is not None else 'no'})"
                     )
+                self._bkg_method = "mesh" if i == 0 else "mesh_retry"
                 return True, bkg_data, bkg_rms, bkg_median
 
             except Exception as exc:
@@ -2271,6 +2294,7 @@ class BackgroundSubtractor:
                 continue
 
         # All attempts failed - flat fallback.
+        self._bkg_method = "flat_fallback"
         self.logger.warning("All Background2D attempts failed - using global stats")
         gmean, gmed, _ = sigma_clipped_stats(image, sigma=3.0, mask=mask)
         gstd = biweight_sky_sigma(image, mask=mask)
@@ -2447,7 +2471,16 @@ class BackgroundSubtractor:
             mask = np.zeros(image.shape, dtype=bool)
 
         nan_mask = ~np.isfinite(image)
-        zero_mask = image == 0.0
+        # Exact zeros count as invalid only while zero_threshold is active
+        # (they are already NaN by then, so this is belt-and-braces for
+        # padding zeros the threshold missed).  With zero_threshold=0 - the
+        # documented setting for difference images - exact zeros are real
+        # measurements and must not enter the masks.
+        zero_mask = (
+            (image == 0.0)
+            if zero_threshold > 0
+            else np.zeros(image.shape, dtype=bool)
+        )
 
         total = image.size
         n_nan = int(np.count_nonzero(nan_mask))
@@ -2524,6 +2557,7 @@ class BackgroundSubtractor:
                 "dilate_factor": 2.5,  # Moderate dilation for balanced masking in crowded fields
                 "dilate_iterations": 2,  # 2 iterations for balanced masking
                 "mesh_scale": 5.0,
+                "min_box": 64,
                 "exclude_percentile": 85.0,
             }
             self.logger.debug(
@@ -2536,11 +2570,20 @@ class BackgroundSubtractor:
         exclude_percentile = regime_params["exclude_percentile"]
 
         # Compute box and filter sizes using the regime-dependent mesh_scale.
+        # The per-regime min_box floor lets mesh_scale actually take effect in
+        # crowded/nebulous fields; background.min_box overrides it entirely.
+        _min_box_cfg = cfg_bkg.get("min_box")
+        min_box = (
+            int(_min_box_cfg)
+            if _min_box_cfg is not None
+            else int(regime_params.get("min_box", 128))
+        )
         box_size, filter_size, fwhm_pixels = self._compute_box_sizes(
             image,
             mask,
             fwhm_pixels=fwhm_pixels,
             mesh_scale=mesh_scale,
+            min_box=min_box,
         )
 
         # ---- Saturation mask ----
@@ -2899,6 +2942,8 @@ class BackgroundSubtractor:
             "image": sub,
             "background": bkg_surface,
             "background_rms": bkg_rms,
+            "background_method": self._bkg_method,
+            "background_fallback": self._bkg_method == "flat_fallback",
             "defects_mask": defects_mask,
             "hardware_defects_mask": hardware_defects_mask,
             "source_mask": source_mask,
@@ -3157,6 +3202,100 @@ class BackgroundSubtractor:
                         "Adjusted local box_size %s -> %s", box_size, new_box
                     )
                     box_size = new_box
+
+        # ---- Optional structure gate ----
+        # A fitted surface only helps when the residual field carries
+        # structure the mesh can follow; on a flat residual it adds
+        # estimation noise where the downstream annulus already handles
+        # local sky.  The metric is the scatter of the cutout smoothed at
+        # ~half the mesh-box scale (large-scale structure), ratioed to the
+        # per-pixel noise.  local_min_structure_ratio <= 0 disables the
+        # gate (always fit - the historical behavior).
+        min_structure_ratio = float(bcfg.get("local_min_structure_ratio", 0.0))
+        if np.isfinite(min_structure_ratio) and min_structure_ratio > 0:
+            _bs = (
+                box_size[0]
+                if isinstance(box_size, (tuple, list, np.ndarray))
+                else int(box_size)
+            )
+            _fin = np.isfinite(cutout) & ~source_mask
+            if np.any(_fin):
+                _med = float(np.nanmedian(cutout[_fin]))
+                _work = np.where(_fin, cutout, _med)
+                _smooth = gaussian_filter(
+                    _work, sigma=max(float(_bs) / 2.0, 3.0), mode="nearest"
+                )
+                _struct = float(np.nanstd(_smooth[_fin]))
+                if precomputed_rms is not None:
+                    _rms_cut = np.asarray(
+                        precomputed_rms[y_min:y_max, x_min:x_max], dtype=float
+                    )
+                    _pix_noise = float(
+                        np.nanmedian(_rms_cut[np.isfinite(_rms_cut)])
+                    )
+                else:
+                    # Per-pixel noise from adjacent-pixel differences:
+                    # insensitive to the smooth structure being measured
+                    # (a broad MAD would count structure as noise and
+                    # deflate the ratio).  median|dI| -> sigma * sqrt(2) /
+                    # 0.6745 for white noise, so divide by sqrt(2) after
+                    # the 1.4826 MAD-to-sigma scaling.
+                    _dx = np.diff(cutout, axis=1)
+                    _ok = _fin[:, 1:] & _fin[:, :-1]
+                    _pix_noise = float(
+                        1.4826
+                        * np.nanmedian(np.abs(_dx[_ok]))
+                        / np.sqrt(2.0)
+                    ) if np.any(_ok) else 0.0
+                _struct_ratio = (
+                    _struct / _pix_noise
+                    if np.isfinite(_pix_noise) and _pix_noise > 0
+                    else np.inf
+                )
+                if _struct_ratio < min_structure_ratio:
+                    self.logger.info(
+                        "Local background: residual is flat "
+                        "(structure_ratio %.2f < %.2f) - skipping local surface fit",
+                        _struct_ratio,
+                        min_structure_ratio,
+                    )
+                    image_sub = image.copy()
+                    if precomputed_rms is not None:
+                        bkg_rms_full = precomputed_rms
+                    else:
+                        full_mask = self._make_source_mask(
+                            image_sub,
+                            nsigma=3,
+                            npixels=5,
+                            fwhm_pixels=fwhm_pixels,
+                            dilate_factor=3.0,
+                            n_iterations=2,
+                            dilate_iterations=2,
+                            initial_mask=~np.isfinite(image_sub) | (image_sub == 0.0),
+                        )
+                        box_size_full, filter_size_full, _ = self._compute_box_sizes(
+                            image_sub, full_mask, fwhm_pixels
+                        )
+                        _, _, bkg_rms_full, _ = self._estimate_background(
+                            image_sub, full_mask, box_size_full, filter_size_full
+                        )
+                    nn_meta = {
+                        "lift": 0.0,
+                        "box": (int(y_min), int(y_max), int(x_min), int(x_max)),
+                        "skipped": "flat_residual",
+                        "structure_ratio": float(_struct_ratio),
+                    }
+                    return (
+                        image_sub,
+                        np.full(cutout.shape, np.nan, dtype=float),
+                        bkg_rms_full,
+                        nn_meta,
+                    )
+                self.logger.debug(
+                    "Local background: structure_ratio=%.2f >= %.2f - fitting",
+                    _struct_ratio,
+                    min_structure_ratio,
+                )
 
         # ---- Fit background on cutout ----
         try:
