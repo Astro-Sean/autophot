@@ -2013,6 +2013,72 @@ def generate_photometry_table(
         # Coerce numerics: CSV concatenation can yield strings like "nan".
         if "beta" in data.columns:
             data["beta"] = pd.to_numeric(data["beta"], errors="coerce")
+
+        # Estimator-mixing audit: ZOGY, SFFT and HOTPANTS are statistically
+        # distinct subtraction estimators.  A light curve that mixes them
+        # across epochs carries estimator-switching scatter on top of every
+        # other systematic - warn loudly and surface the per-epoch identity
+        # rather than let the mixture pass as a homogeneous time series.
+        if "sub_backend" in data.columns:
+            logger = logging.getLogger(__name__.rsplit(".", 1)[-1])
+            _bk = (
+                data["sub_backend"]
+                .fillna("")
+                .astype(str)
+                .str.strip()
+                .str.lower()
+            )
+            _bk = _bk[_bk != ""]
+            if _bk.nunique() > 1:
+                logger.warning(
+                    "Band %s: light curve mixes %d subtraction backends "
+                    "(%s) across %d epochs - estimator-switching scatter is "
+                    "NOT included in the error budget.  Treat cross-backend "
+                    "comparisons with caution.",
+                    band_label,
+                    _bk.nunique(),
+                    ", ".join(sorted(_bk.unique())),
+                    len(_bk),
+                )
+        if "diff_quality" in data.columns:
+            logger = logging.getLogger(__name__.rsplit(".", 1)[-1])
+            _dq = (
+                data["diff_quality"]
+                .fillna("")
+                .astype(str)
+                .str.strip()
+                .str.lower()
+            )
+            _bad = _dq.isin(("downgrade", "fail", "unknown"))
+            if _bad.any():
+                logger.warning(
+                    "Band %s: %d epoch(s) have quality-capped or unassessed "
+                    "difference images (diff_quality in downgrade/fail/"
+                    "unknown) - their photometry carries unmodelled "
+                    "systematics.",
+                    band_label,
+                    int(_bad.sum()),
+                )
+        if "flux_scale_src" in data.columns:
+            logger = logging.getLogger(__name__.rsplit(".", 1)[-1])
+            _fs = (
+                data["flux_scale_src"]
+                .fillna("")
+                .astype(str)
+                .str.strip()
+                .str.lower()
+            )
+            _uncal = _fs.isin(("assumed-unity", "exptime-gain", "pixel-ratio-override"))
+            if _uncal.any():
+                logger.warning(
+                    "Band %s: %d epoch(s) used an unvalidated flux scale "
+                    "(%s) - those points are uncalibrated diagnostics, not "
+                    "photometric measurements.",
+                    band_label,
+                    int(_uncal.sum()),
+                    ", ".join(sorted(_fs[_uncal].unique())),
+                )
+
         lim_col = (
             "limiting_inst_mag"
             if "limiting_inst_mag" in data.columns
