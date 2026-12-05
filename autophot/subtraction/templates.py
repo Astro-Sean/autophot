@@ -162,6 +162,7 @@ from typing import NamedTuple
 # Custom / Local Module Imports
 # =============================================================================
 from ..calibration.catalog import Catalog
+from ._kernel_size import auto_kernel_half_width
 from ..core.functions import (
     log_step,
     distance_to_uniform_row_col,
@@ -209,6 +210,18 @@ try:
     import spalipy
 
     _HAS_SPALIPY = True
+    # The alignment driver reaches into private Spalipy attributes
+    # (_affine_transform, _source_det_matched, _aligned_data, _aligned_mask)
+    # for staged fits and holdout verification.  Private names carry no
+    # stability promise across major releases; pyproject pins spalipy<4,
+    # and a force-installed 4.x is treated as absent so the cascade falls
+    # back rather than half-driving an unverified transform.  Re-verify
+    # the attribute usage before relaxing this bound.
+    try:
+        if int(str(getattr(spalipy, "__version__", "0")).split(".")[0]) >= 4:
+            _HAS_SPALIPY = False
+    except (TypeError, ValueError):
+        pass
 except ImportError:
     spalipy = None  # type: ignore[assignment]
     _HAS_SPALIPY = False
@@ -3692,6 +3705,143 @@ def _alignment_gate_accept(
     return True
 
 
+def _unverified_commit_reason(
+    sci_data: np.ndarray,
+    ref_data: np.ndarray,
+    fwhm_pix: float,
+    input_yaml: Optional[Dict[str, Any]],
+    sci_xy: Optional[np.ndarray] = None,
+) -> Optional[str]:
+    """Evidence check before committing an 'unverified' alignment product.
+
+    'unverified' has two causes the quality class alone cannot separate:
+
+    - *unmeasurable*: the field genuinely lacks detectable sources, so no
+      matched-source metric can exist.  The product carries real risk but
+      the field offers no evidence against it either; accepting (with the
+      ALIGVER tier honest about the missing verification) is defensible.
+    - *unmatchable*: sources ARE detectable on both images but cannot be
+      reconciled with the committed registration.  Near-zero mutual
+      matches inside the match radius is positive evidence of
+      misregistration, not absence of evidence - the match-radius-bounded
+      matcher goes blind exactly where errors are largest, so accepting
+      here would commit a known-bad subtraction.
+
+    A second, catalogue-free bound covers the source-free case: phase
+    correlation needs no detections, so a measured bulk translation above
+    ``alignment_unverified_max_phase_shift_px`` rejects the product even
+    when the field is truly empty.  Only a *verified* shift counts (the
+    helper re-measures the residual after applying it); a spurious
+    cross-power peak on noise is inconclusive, not evidence.
+
+    ``sci_xy`` may pass an already-detected science catalogue (only valid
+    when *sci_data* is the same array it was detected on; callers whose
+    science frame was resampled must leave it None).
+
+    Returns a rejection reason string, or None when the unverified result
+    may be committed.
+    """
+    ts_cfg = (input_yaml or {}).get("template_subtraction", {}) or {}
+    fwhm = min(max(float(fwhm_pix), 2.0), 8.0)
+
+    # Deepest detection rung the RMS ladder would have tried, so this
+    # check sees every source the verifier could have used.
+    _thresh = float(ts_cfg.get("alignment_rms_detect_thresh", 5.0) or 5.0)
+    _ladder = ts_cfg.get("alignment_rms_detect_ladder", None)
+    for _t in (_ladder if _ladder is not None else (3.0,)):
+        try:
+            _thresh = min(_thresh, float(_t))
+        except (TypeError, ValueError):
+            pass
+
+    sxy = np.asarray(sci_xy, float) if sci_xy is not None else None
+    try:
+        if sxy is None or len(sxy) == 0:
+            sxy = _detect_sextractor_sources(
+                sci_data, input_yaml=input_yaml, fwhm_pix=fwhm, thresh=_thresh
+            )[0]
+        rxy = _detect_sextractor_sources(
+            ref_data, input_yaml=input_yaml, fwhm_pix=fwhm, thresh=_thresh
+        )[0]
+    except Exception:
+        sxy = rxy = None
+    n_sci = 0 if sxy is None else len(sxy)
+    n_ref = 0 if rxy is None else len(rxy)
+    if n_sci >= 5 and n_ref >= 5:
+        # Same mutual-nearest-neighbour bar as compute_alignment_rms.
+        max_sep = float(max(2.5, 2.5 * fwhm))
+        d_sr, i_sr = cKDTree(rxy).query(sxy, k=1)
+        i_rs = cKDTree(sxy).query(rxy, k=1)[1]
+        mutual = (
+            (i_rs[i_sr] == np.arange(len(sxy)))
+            & np.isfinite(d_sr)
+            & (d_sr <= max_sep)
+        )
+        n_mutual = int(np.count_nonzero(mutual))
+        min_translation = int(
+            ts_cfg.get("alignment_min_sources_translation", 3) or 3
+        )
+        if n_mutual < min_translation and _as_bool(
+            ts_cfg.get("alignment_reject_unmatchable", True), True
+        ):
+            return (
+                "unmatchable: %d science and %d template detections "
+                "yield %d mutual matches (< %d) under the committed "
+                "registration - positive evidence of misregistration, "
+                "not absence of evidence"
+                % (n_sci, n_ref, n_mutual, min_translation)
+            )
+        # Some sources match: evidence thin but not contradictory.
+        return None
+
+    # Below the detection bar on either image: nothing to match, so the
+    # only remaining bound is catalogue-free.
+    try:
+        cap = float(
+            ts_cfg.get("alignment_unverified_max_phase_shift_px", 5.0) or 0.0
+        )
+    except (TypeError, ValueError):
+        cap = 0.0
+    if (
+        not (np.isfinite(cap) and cap > 0)
+        or sci_data is None
+        or ref_data is None
+        or np.shape(sci_data) != np.shape(ref_data)
+        or np.ndim(sci_data) != 2
+    ):
+        return None
+    try:
+        s = np.asarray(sci_data, dtype=np.float64)
+        r = np.asarray(ref_data, dtype=np.float64)
+        valid = np.isfinite(s) & np.isfinite(r)
+        if float(valid.mean()) < 0.1:
+            return None
+        s_f = np.where(valid, s, float(np.nanmedian(s[valid])))
+        r_f = np.where(valid, r, float(np.nanmedian(r[valid])))
+        _, _, _pinfo = _zogy_residual_shift(
+            s_f,
+            r_f,
+            valid,
+            max_shift=max(0.4 * min(s.shape), cap),
+        )
+        _mag = _pinfo.get("magnitude")
+        if (
+            _pinfo.get("applied")
+            and _mag is not None
+            and np.isfinite(_mag)
+            and _mag > cap
+        ):
+            return (
+                "phase-correlation bound: residual bulk shift %.2f px "
+                "> alignment_unverified_max_phase_shift_px=%.2f px - "
+                "committed alignment is grossly misregistered"
+                % (float(_mag), cap)
+            )
+    except Exception:
+        pass
+    return None
+
+
 def _resolve_target_xy(
     input_yaml: Optional[Dict[str, Any]],
     science_shape: Tuple[int, int],
@@ -5631,6 +5781,52 @@ def _sfft_retry_kernel_hw(
     return max(floor, hw)
 
 
+def _sfft_holdout_split(
+    sources: Any,
+    frac: float = 0.2,
+    fit_min: int = 5,
+    holdout_min: int = 3,
+    holdout_max: int = 12,
+) -> Tuple[list, list]:
+    """Split vetted matching sources into kernel-fit and held-out sets.
+
+    The retry-adoption gates evaluate the difference image at source
+    positions; evaluating at the same sources the kernel was fit to
+    measures the training error (an overfit solve scores well exactly
+    where it overfit).  A spatially spread ~frac subset is reserved from
+    the fit for that evaluation.  Returns ``(fit_sources,
+    holdout_sources)``; the holdout set is empty when the field cannot
+    spare ``fit_min`` fit sources plus ``holdout_min`` held-out ones, or
+    when ``frac <= 0``.
+    """
+    srcs = list(sources) if sources is not None else []
+    n = len(srcs)
+    try:
+        f = float(frac)
+    except (TypeError, ValueError):
+        f = 0.0
+    if not (np.isfinite(f) and f > 0.0) or n < fit_min + holdout_min:
+        return srcs, []
+    n_hold = min(int(holdout_max), max(int(holdout_min), int(round(f * n))))
+    n_hold = min(n_hold, n - int(fit_min))
+    if n_hold < int(holdout_min):
+        return srcs, []
+    # Evenly spaced indices over the x-sorted list spread the holdout
+    # across the field (deterministic; no RNG needed).
+    def _sxy(s):
+        try:
+            return (float(s["x"]), float(s["y"]))
+        except (TypeError, IndexError, KeyError):
+            return (float(s[0]), float(s[1]))
+
+    order = sorted(range(n), key=lambda i: _sxy(srcs[i]))
+    step = n / n_hold
+    hold_idx = set(order[min(n - 1, int(k * step))] for k in range(n_hold))
+    holdout = [srcs[i] for i in sorted(hold_idx)]
+    fit = [s for i, s in enumerate(srcs) if i not in hold_idx]
+    return fit, holdout
+
+
 def _diff_resid_at_sources(
     diff_path: Any,
     xy_list: Any,
@@ -7077,7 +7273,6 @@ def _psf_stamp_eval(x, y, ctx):
     ring_r2 = ctx["ring_r2"]
     gain = ctx["gain"]
     mff = ctx["model_floor_frac"]
-    osamp = ctx["osamp"]
     ny, nx = img.shape
 
     if not (np.isfinite(x) and np.isfinite(y)):
@@ -7135,7 +7330,7 @@ def _psf_stamp_eval(x, y, ctx):
             return np.nan
     try:
         P = np.asarray(
-            _render_epsf_on_cutout(_m, 2 * h + 1, 2 * h + 1, lx, ly, 1.0, osamp),
+            _render_epsf_on_cutout(_m, 2 * h + 1, 2 * h + 1, lx, ly, 1.0),
             dtype=float,
         )
     except Exception:
@@ -8499,12 +8694,26 @@ class Templates:
                         _thresh = float(
                             _ts_cfg.get("alignment_rms_detect_thresh", 5.0) or 5.0
                         )
-                        _xy, _, _ = _detect_sextractor_sources(
-                            scienceImage,
-                            input_yaml=self.input_yaml,
-                            fwhm_pix=min(max(float(fwhm_pix), 2.0), 8.0),
-                            thresh=_thresh,
-                        )
+                        # A <5-source first pass must not permanently cache
+                        # an empty catalog: retry at the deepest ladder rung
+                        # before declaring the field unmeasurable.
+                        _deep = _thresh
+                        _lad = _ts_cfg.get("alignment_rms_detect_ladder", None)
+                        for _t in (_lad if _lad is not None else (3.0,)):
+                            try:
+                                _deep = min(_deep, float(_t))
+                            except (TypeError, ValueError):
+                                pass
+                        _xy = None
+                        for _t in dict.fromkeys((_thresh, _deep)):
+                            _xy, _, _ = _detect_sextractor_sources(
+                                scienceImage,
+                                input_yaml=self.input_yaml,
+                                fwhm_pix=min(max(float(fwhm_pix), 2.0), 8.0),
+                                thresh=_t,
+                            )
+                            if _xy is not None and len(_xy) >= 5:
+                                break
                         if _xy is not None and len(_xy) >= 5:
                             _sci_det_cache["xy"] = _xy
                     except Exception:
@@ -8661,10 +8870,29 @@ class Templates:
                         )
                         _swarp_ok = False
                     elif _squality == "unverified":
-                        logger.warning(
-                            "SCAMP+SWarp alignment could not be independently "
-                            "verified (insufficient matched sources)."
+                        # The science frame may have been resampled, so the
+                        # _science_xy() cache (tied to scienceImage) is not
+                        # valid here - let the probe detect on sci_al_data.
+                        _uvr = _unverified_commit_reason(
+                            sci_al_data,
+                            ref_al_data,
+                            fwhm_pix,
+                            self.input_yaml,
                         )
+                        if _uvr is not None:
+                            logger.warning(
+                                "SCAMP+SWarp alignment rejected: %s. "
+                                "Falling back to next alignment method.",
+                                _uvr,
+                            )
+                            _squality = "fail"
+                            _sreasons = [_uvr]
+                            _swarp_ok = False
+                        else:
+                            logger.warning(
+                                "SCAMP+SWarp alignment could not be independently "
+                                "verified (insufficient matched sources)."
+                            )
                     if (
                         _squad_rms is not None
                         and _squad_rms.get("coverage_ok") is False
@@ -8821,10 +9049,28 @@ class Templates:
                         )
                         _aa_ok = False
                     elif _aquality == "unverified":
-                        logger.warning(
-                            "AstroAlign alignment could not be independently "
-                            "verified (insufficient matched sources)."
+                        # Science frame is resampled by astroalign - the
+                        # _science_xy() cache is not valid for sci_al_data.
+                        _uvr = _unverified_commit_reason(
+                            sci_al_data,
+                            ref_al_data,
+                            fwhm_pix,
+                            self.input_yaml,
                         )
+                        if _uvr is not None:
+                            logger.warning(
+                                "AstroAlign alignment rejected: %s. "
+                                "Falling back to next alignment method.",
+                                _uvr,
+                            )
+                            _aquality = "fail"
+                            _areasons = [_uvr]
+                            _aa_ok = False
+                        else:
+                            logger.warning(
+                                "AstroAlign alignment could not be independently "
+                                "verified (insufficient matched sources)."
+                            )
                     if _aa_quad is not None and _aa_quad.get("coverage_ok") is False:
                         logger.warning(
                             "AstroAlign verification: matched sources cover only "
@@ -8943,6 +9189,29 @@ class Templates:
                     regional_med=(result.quad_stats or {}).get("max_local_med"),
                 )
                 if _quality == "unverified":
+                    _uvr = None
+                    try:
+                        _al_data, _ = read_fits(result.template_path)
+                        _uvr = _unverified_commit_reason(
+                            scienceImage,
+                            _al_data,
+                            fwhm_pix,
+                            self.input_yaml,
+                            sci_xy=_science_xy(),
+                        )
+                    except Exception:
+                        _uvr = None
+                    if _uvr is not None:
+                        logger.warning(
+                            "Reproject alignment rejected: %s. "
+                            "Falling back to next alignment method.",
+                            _uvr,
+                        )
+                        return result._replace(
+                            template_path=None,
+                            quality="fail",
+                            message=_uvr,
+                        )
                     logger.warning(
                         "Reproject alignment quality could not be verified "
                         "(insufficient sources); accepting as best available fallback."
@@ -9966,11 +10235,19 @@ class Templates:
                     _patience = int(_yaml_patience) if _yaml_patience is not None else 4
 
                     # interp_order: spline interpolation order for resampling.
-                    # Lower order for undersampled images (less smooth interpolation).
+                    # Lower order for undersampled images (less smooth
+                    # interpolation); uses the same FWHM threshold as the
+                    # rest of the undersampled-mode decisions.
                     if _yaml_interp is not None:
                         _interp_order = int(_yaml_interp)
                     else:
-                        _interp_order = 2 if _med_fwhm < 3.0 else 3
+                        _us_thr = float(
+                            (
+                                (self.input_yaml or {}).get("photometry")
+                                or {}
+                            ).get("undersampled_fwhm_threshold", 2.5)
+                        )
+                        _interp_order = 2 if _med_fwhm < _us_thr else 3
 
                     # Spline order: SmoothBivariateSpline requires at least
                     # (kx+1)*(ky+1) matched sources (not detected sources).
@@ -11052,6 +11329,23 @@ class Templates:
                             "; ".join(_sp_reasons) or _sp_quality,
                             quad_stats=_quad_rms,
                         )
+                    if _sp_quality == "unverified":
+                        _uvr = _unverified_commit_reason(
+                            scienceImage,
+                            aligned_template,
+                            fwhm_pix,
+                            self.input_yaml,
+                            sci_xy=_science_xy(),
+                        )
+                        if _uvr is not None:
+                            logger.warning(
+                                "spalipy alignment rejected: %s. "
+                                "Falling back to next alignment method.",
+                                _uvr,
+                            )
+                            return _fail(
+                                "spalipy", _uvr, quad_stats=_quad_rms
+                            )
                     if _sp_quality != "pass":
                         logger.warning(
                             "spalipy alignment quality=%s%s; metrics recorded "
@@ -11556,6 +11850,23 @@ class Templates:
                                 100.0 * _tquad.get("span_y", 0.0),
                             )
                             _tweak_ok = False
+                        if _tquality == "unverified" and _tweak_ok:
+                            _uvr = _unverified_commit_reason(
+                                scienceImage,
+                                to_write,
+                                fwhm_pix,
+                                self.input_yaml,
+                                sci_xy=_science_xy(),
+                            )
+                            if _uvr is not None:
+                                logger.warning(
+                                    "tweakwcs alignment rejected: %s. "
+                                    "Falling back to next alignment method.",
+                                    _uvr,
+                                )
+                                _tquality = "fail"
+                                _treasons = [_uvr]
+                                _tweak_ok = False
                     except Exception:
                         logger.debug(
                             "tweakwcs: quality measurement failed", exc_info=True
@@ -11847,6 +12158,16 @@ class Templates:
                         # match metrics are measurable; unverified is the
                         # honest classification.
                         _cquality, _creasons = "unverified", []
+                    if _cquality == "unverified":
+                        _uvr = _unverified_commit_reason(
+                            scienceImage,
+                            aligned_tpl,
+                            fwhm_pix,
+                            self.input_yaml,
+                            sci_xy=_science_xy(),
+                        )
+                        if _uvr is not None:
+                            return _fail("chi2_shift", _uvr)
                     try:
                         if _cmed is not None and np.isfinite(_cmed):
                             hdr["ALIGMED"] = (
@@ -14854,9 +15175,17 @@ class Templates:
                 science_fwhm_orig = _sci_hdr_fwhm
             else:
                 science_fwhm_orig = float(self.input_yaml.get("fwhm", 3.0))
+            _tpl_fwhm_from_header = "FWHM" in templateHeader or "fwhm" in templateHeader
             template_fwhm_orig = float(
                 _hdr_float(templateHeader, ["FWHM", "fwhm"], 3.0)
             )
+            if not _tpl_fwhm_from_header:
+                logger.warning(
+                    "Template header carries no FWHM card; kernel sizing "
+                    "and the convolution-direction test will use the stamp "
+                    "measurement below or fall back to %.2f px.",
+                    template_fwhm_orig,
+                )
 
             # Get pixel scales from WCS to check if resampling changed the scale
             try:
@@ -14922,6 +15251,123 @@ class Templates:
 
             science_fwhm = _finite_pos_fwhm(science_fwhm, 3.0, "science")
             template_fwhm = _finite_pos_fwhm(template_fwhm, science_fwhm, "template")
+
+            # --- Aligned-product FWHM measurement -----------------------
+            # The template FWHM in the header predates alignment: spalipy /
+            # SWarp resampling broadens the PSF (agents.md notes ~30-70%
+            # depending on interpolant), so the header value can understate
+            # the PSF width SFFT actually convolves.  Measure the effective
+            # FWHM directly: median-stack cutouts of the matched sources on
+            # the ALIGNED template and take the stacked radial-profile FWHM.
+            # The same stack on the (native-grid) science image cross-checks
+            # the header value.
+            def _stacked_fwhm(image, xy_list, fwhm_guess):
+                """Median-stacked stamp FWHM at matched-source positions."""
+                try:
+                    if image is None or not xy_list:
+                        return float("nan"), 0
+                    ny_i, nx_i = image.shape
+                    half = int(np.clip(np.ceil(1.5 * float(fwhm_guess)), 4, 25))
+                    stamps = []
+                    for sx, sy in xy_list:
+                        xi, yi = int(round(float(sx))), int(round(float(sy)))
+                        if (
+                            xi - half < 0
+                            or yi - half < 0
+                            or xi + half + 1 > nx_i
+                            or yi + half + 1 > ny_i
+                        ):
+                            continue
+                        cut = np.asarray(
+                            image[
+                                yi - half : yi + half + 1,
+                                xi - half : xi + half + 1,
+                            ],
+                            dtype=float,
+                        )
+                        if not np.isfinite(cut).all():
+                            continue
+                        # Local sky from the stamp border ring.
+                        ring = np.concatenate(
+                            [cut[0, :].ravel(), cut[-1, :].ravel(),
+                             cut[:, 0].ravel(), cut[:, -1].ravel()]
+                        )
+                        cut = cut - np.nanmedian(ring)
+                        pk = float(np.nanmax(cut))
+                        if not (np.isfinite(pk) and pk > 0):
+                            continue
+                        # Peak must sit near the stamp centre - off-centre
+                        # peaks are neighbours, not the matched source.
+                        _py, _px = np.unravel_index(np.nanargmax(cut), cut.shape)
+                        if (
+                            _py < half * 0.5
+                            or _py > half * 1.5
+                            or _px < half * 0.5
+                            or _px > half * 1.5
+                        ):
+                            continue
+                        stamps.append(cut / pk)
+                        if len(stamps) >= 30:
+                            break
+                    if len(stamps) < 3:
+                        return float("nan"), len(stamps)
+                    stack = np.nanmedian(np.asarray(stamps), axis=0)
+                    return float(_measure_stamp_fwhm(stack)), len(stamps)
+                except Exception:
+                    return float("nan"), 0
+
+            _fwhm_guess_t = float(template_fwhm)
+            _stamp_ft, _n_stamps_t = _stacked_fwhm(
+                templateImage, matching_sources, _fwhm_guess_t
+            )
+            if np.isfinite(_stamp_ft) and _stamp_ft > 0:
+                _fwhm_dev = abs(_stamp_ft - template_fwhm) / max(template_fwhm, 1e-6)
+                if _fwhm_dev > 0.15:
+                    logger.warning(
+                        "Aligned-template PSF FWHM %.2f px (stamp stack of %d "
+                        "matched sources) differs from the pre-alignment "
+                        "header value %.2f px by %.0f%% - using the measured "
+                        "value for kernel sizing and the direction test.",
+                        _stamp_ft,
+                        _n_stamps_t,
+                        template_fwhm,
+                        100.0 * _fwhm_dev,
+                    )
+                else:
+                    logger.info(
+                        "Aligned-template PSF FWHM measured: %.2f px "
+                        "(header %.2f px, %d stamps).",
+                        _stamp_ft,
+                        template_fwhm,
+                        _n_stamps_t,
+                    )
+                template_fwhm = _stamp_ft
+                templateHeader["FWHM"] = float(_stamp_ft)
+            else:
+                logger.warning(
+                    "Could not measure the aligned-template PSF FWHM "
+                    "(%d usable stamps); keeping header/default %.2f px. "
+                    "Kernel sizing and the direction test inherit its "
+                    "uncertainty.",
+                    _n_stamps_t,
+                    template_fwhm,
+                )
+            _stamp_fs, _n_stamps_s = _stacked_fwhm(
+                scienceImage, matching_sources, float(science_fwhm)
+            )
+            if (
+                np.isfinite(_stamp_fs)
+                and _stamp_fs > 0
+                and abs(_stamp_fs - science_fwhm) / max(science_fwhm, 1e-6) > 0.25
+            ):
+                logger.warning(
+                    "Science stamp-stack FWHM %.2f px (%d stamps) disagrees "
+                    "with the header measurement %.2f px; keeping the header "
+                    "value but the pair is suspect.",
+                    _stamp_fs,
+                    _n_stamps_s,
+                    science_fwhm,
+                )
 
             # Cross-check the PSF measurement against the alignment
             # residuals.  A wildly different science/template FWHM, or
@@ -15134,7 +15580,32 @@ class Templates:
             # the run; when SFFT retained fewer sources than assumed, the
             # solve is flagged under-constrained so the kernel-quality retry
             # can fall back to a source-budgeted size.
-            _n_matched_early = len(matching_sources) if matching_sources else 0
+            # Held-out split: ~sfft_holdout_frac of the vetted priors are
+            # reserved from the kernel fit and used only to judge the
+            # retry-adoption residual gates in _subtract_sfft (training
+            # points cannot detect overfitting).  n_eff below must count
+            # the sources the solve will actually get, i.e. the fit set.
+            try:
+                _holdout_frac = float(
+                    ts_cfg_ker.get("sfft_holdout_frac", 0.2) or 0.0
+                )
+            except (TypeError, ValueError):
+                _holdout_frac = 0.2
+            _min_prior_hold = int(ts_cfg_ker.get("sfft_min_prior_sources", 3) or 3)
+            fit_matching_sources, sfft_holdout_sources = _sfft_holdout_split(
+                matching_sources,
+                frac=_holdout_frac,
+                fit_min=max(5, _min_prior_hold),
+            )
+            if sfft_holdout_sources:
+                logger.info(
+                    "SFFT held-out validation: %d of %d vetted sources "
+                    "reserved from the kernel fit for residual gates.",
+                    len(sfft_holdout_sources),
+                    len(matching_sources or []),
+                )
+
+            _n_matched_early = len(fit_matching_sources) if fit_matching_sources else 0
             _min_prior_early = int(ts_cfg_ker.get("sfft_min_prior_sources", 3) or 3)
             _sfft_self_match_early = _n_matched_early < _min_prior_early
             _self_match_est = int(
@@ -15155,42 +15626,83 @@ class Templates:
                     _ker_hw_override = None
 
             if _ker_hw_override is None:
-                # User multiplier; fall back to 2.5 on missing/bad input.
+                # Unified sizing (shared with run_sfft.py via _kernel_size.py):
+                #   hw = max(ceil(mult * FWHM_conv), ceil(1.5 * FWHM_broad))
+                # The convolution kernel FWHM is sqrt(FWHM_broad^2 -
+                # FWHM_narrow^2); the primary term covers it (~mult/2.355
+                # sigma_conv).  The 1.5*FWHM_broad term is an empirical
+                # floor for non-Gaussian wings/shape mismatch, NOT a claim
+                # that the stamp must contain the whole broad PSF.
+                # The source-budget cap applies to EVERY field - a kernel
+                # with (2*hw+1)^2 delta-basis pixels > ~100 per matched
+                # source is under-constrained regardless of field density
+                # (the delta basis is prone to overfitting, Hu et al. 2022).
+                # The physical minimum is a hard floor: it re-anchors to
+                # 1.5*FWHM_conv when even 1.5*FWHM_broad exceeds the
+                # sfft_kernel_pix_per_source budget (J2344 TDP6: 31x31
+                # kernel for 8 priors, KERNEG=0.46).
                 try:
-                    _mult = float(ts_cfg_ker.get("kernel_hw_fwhm_multiplier") or 2.5)
+                    _mult = float(
+                        ts_cfg_ker.get("kernel_hw_fwhm_multiplier") or 2.5
+                    )
                     if not np.isfinite(_mult) or _mult <= 0:
                         _mult = 2.5
-                    # Clamp to [1, 5] so a config typo cannot explode the kernel.
-                    _mult = max(1.0, min(_mult, 5.0))
                 except (TypeError, ValueError):
                     _mult = 2.5
-
-                # FWHM of the convolution kernel (quadrature difference)
-                if fwhm_broad > fwhm_narrow and fwhm_broad > 0:
-                    fwhm_conv = np.sqrt(max(fwhm_broad**2 - fwhm_narrow**2, 0.0))
-                else:
-                    fwhm_conv = fwhm_broad  # identical PSFs: kernel ~ delta function; use broad as floor
-
-                # Adaptive multiplier: boost for undersampled images to capture PSF wings
-                # Uses configurable undersampled_fwhm_threshold (default 2.5 px) for consistency
                 _us_thr_ker = float(
                     (self.input_yaml.get("photometry", {}) or {}).get(
                         "undersampled_fwhm_threshold", 2.5
                     )
                 )
-                _mult_effective = _mult
-                if fwhm_broad < _us_thr_ker:
-                    _mult_effective = min(_mult * 1.5, 4.0)  # cap boost at 4.0 total
+                try:
+                    _aligrms = float(templateHeader.get("ALIGRMS", 0.0) or 0.0)
+                    _aligqmax = float(templateHeader.get("ALIGQMAX", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    _aligrms = _aligqmax = 0.0
+                try:
+                    _pps_cap = float(
+                        ts_cfg_ker.get("sfft_kernel_pix_per_source_cap", 100.0)
+                    )
+                    if not np.isfinite(_pps_cap) or _pps_cap <= 0:
+                        _pps_cap = 100.0
+                except (TypeError, ValueError):
+                    _pps_cap = 100.0
+                try:
+                    _pps_min = float(
+                        ts_cfg_ker.get("sfft_kernel_pix_per_source", 35.0)
+                    )
+                    if not np.isfinite(_pps_min) or _pps_min <= 0:
+                        _pps_min = 35.0
+                except (TypeError, ValueError):
+                    _pps_min = 35.0
+
+                ker_hw, _khw = auto_kernel_half_width(
+                    fwhm_sci,
+                    fwhm_ref,
+                    multiplier=_mult,
+                    undersampled_fwhm_threshold=_us_thr_ker,
+                    n_constraints=n_eff,
+                    pix_per_source_cap=_pps_cap,
+                    pix_per_source_min=_pps_min,
+                    align_rms=_aligrms,
+                    align_rms_qmax=_aligqmax,
+                    hw_min=KER_HW_MIN,
+                    hw_max=KER_HW_MAX,
+                )
+                fwhm_conv = _khw["fwhm_conv"]
+                ker_hw_from_conv = _khw["hw_primary"]
+                ker_hw_floor = _khw["hw_floor"]
+                _align_rms_boost = _khw["align_boost"]
+
+                if _khw["undersampled_boost"]:
                     logger.debug(
                         "Undersampled PSF detected (FWHM=%.2f < %.1f px); "
                         "boosting kernel multiplier: %.2f -> %.2f",
                         fwhm_broad,
                         _us_thr_ker,
                         _mult,
-                        _mult_effective,
+                        _khw["multiplier_eff"],
                     )
-
-                # A very large PSF difference usually means bad PSF measurement.
                 if fwhm_conv > 10.0:
                     logger.warning(
                         "Large PSF FWHM difference detected (%.1f px). "
@@ -15198,210 +15710,27 @@ class Templates:
                         "Consider using better-matched templates.",
                         fwhm_conv,
                     )
-
-                # --- Kernel half-width sizing (ringing-prevention) ---
-                # Ringing artifacts in the difference image are caused by kernel
-                # overfitting: the delta-function basis has (2*hw+1)^2 free
-                # parameters per spatial order, and when the kernel is too large
-                # relative to the number of sources, the outer pixels fit noise
-                # instead of the PSF difference.
-                #
-                # The convolution kernel FWHM is sqrt(FWHM_broad^2 - FWHM_narrow^2).
-                # The kernel half-width only needs to contain this convolution PSF,
-                # NOT the full broad PSF.  Using 2.5*FWHM_broad as a floor (as was
-                # done previously) inflates the kernel massively when PSFs differ:
-                #   FWHM_sci=12, FWHM_ref=6 -> floor=30px (3721 params for 25 sources!)
-                #   but FWHM_conv=10.4, so 2*FWHM_conv=21px would suffice.
-                #
-                # New strategy:
-                #   1. Primary: hw = ceil(mult * FWHM_conv)  -- contains the kernel
-                #   2. Floor: hw >= ceil(floor_mult * FWHM_broad) -- captures PSF wings
-                #      but floor_mult is adaptive: 1.5 for sparse, 2.0 for dense
-                #   3. Source-count cap: hw <= max_hw_for_sources(n_eff)
-                #      ensures the kernel is not under-constrained
-                #
-                # The source-count cap prevents overfitting.  With the delta-function
-                # basis, each source provides ~(2*hw+1)^2 pixels of data, but the
-                # effective number of independent constraints is much less (PSF is
-                # smooth, outer pixels are noise-dominated).  We require at least
-                # ~5 sources per 100 kernel pixels as a heuristic.
-                ker_hw_from_conv = int(np.ceil(_mult_effective * fwhm_conv))
-
-                # Adaptive floor multiplier based on source count.
-                # Fewer sources -> smaller floor to prevent overfitting.
-                _floor_mult = 2.0
-                if n_eff < 15:
-                    _floor_mult = 1.5
-                elif n_eff < 30:
-                    _floor_mult = 1.75
-                ker_hw_floor = int(np.ceil(_floor_mult * fwhm_broad))
-
-                ker_hw = max(ker_hw_from_conv, ker_hw_floor)
-
-                # Source-count cap: prevent kernel from being severely
-                # under-constrained.  With the delta-function basis, each source
-                # provides ~(2*hw+1)^2 pixels, so the constraint ratio is
-                # ~n_eff / spatial_terms.  The cap only trims the FLOOR (PSF wing
-                # coverage), never the convolution term (which is the physical
-                # minimum needed to contain the PSF difference).
-                # Heuristic: (2*hw+1)^2 should not exceed 100 * n_eff.
-                # For n_eff=25: max kernel pixels = 2500 -> hw <= 24
-                # For n_eff=50: max kernel pixels = 5000 -> hw <= 35
-                _max_hw_pixels = 100 * max(n_eff, 5)
-                _max_hw_from_sources = int((np.sqrt(_max_hw_pixels) - 1) / 2)
-                # Enforce a PHYSICAL MINIMUM: the kernel should enclose the
-                # convolution kernel that maps the narrower PSF onto the
-                # broader one, i.e. ~1.5 * fwhm_conv.  When the field supplies
-                # enough matched sources, keep the more generous 1.5 *
-                # fwhm_broad minimum so PSF-shape wings stay covered; when
-                # that floor alone exceeds the per-source constraint budget
-                # (sfft_kernel_pix_per_source), holding it would force a
-                # solve the sources cannot constrain -- the kernel fits noise
-                # and deposits dipole/sidelobe residuals (J2344 TDP6: 31x31
-                # kernel for 8 priors, KERNEG=0.46).  In that regime the
-                # minimum is re-anchored to the convolution kernel; a kernel
-                # covering ~1.5 * fwhm_conv still holds the transform core.
-                _phys_min_hw = int(np.ceil(1.5 * fwhm_broad))
-                try:
-                    _pps_min = float(ts_cfg_ker.get("sfft_kernel_pix_per_source", 35.0))
-                    if not np.isfinite(_pps_min) or _pps_min <= 0:
-                        _pps_min = 35.0
-                except (TypeError, ValueError):
-                    _pps_min = 35.0
-                if (2 * _phys_min_hw + 1) ** 2 > _pps_min * max(n_eff, 1):
-                    _phys_min_hw = max(KER_HW_MIN, int(np.ceil(1.5 * fwhm_conv)))
-                _hw_floor_capped = max(
-                    _phys_min_hw,
-                    min(ker_hw_floor, _max_hw_from_sources),
-                )
-                ker_hw = max(ker_hw_from_conv, _hw_floor_capped)
-
-                # Source-budget cap for the convolution term too.
-                # A large under-constrained kernel (e.g., 55x55=3025 params
-                # for 8 sources = 378 params/source) fits noise rather than
-                # the PSF, producing worse residuals than a smaller kernel
-                # that under-fits the PSF but is better constrained.
-                # The physical minimum is a hard constraint -- never go below
-                # it regardless of source count.
-                #
-                # This previously triggered only below
-                # sfft_sparse_field_threshold=10, which left 10-30 source
-                # fields with a large FWHM mismatch (e.g. FWHM_conv~10 ->
-                # hw~25) dominated by an under-constrained conv term.  The
-                # cap now applies below sfft_sources_cap_threshold (default
-                # 30).
-                _sources_cap_thresh = int(
-                    ts_cfg_ker.get("sfft_sources_cap_threshold", 30) or 30
-                )
-                if n_eff < _sources_cap_thresh:
-                    _ker_hw_before_source_cap = ker_hw
-                    ker_hw = max(
-                        _phys_min_hw,
-                        min(ker_hw, _max_hw_from_sources),
+                if (
+                    _khw["budget_hw"] is not None
+                    and max(_khw["hw_primary"], _khw["hw_floor"])
+                    > _khw["budget_hw"]
+                ):
+                    logger.info(
+                        "Kernel sizing: source-budget cap (%d sources) -- "
+                        "capping kernel_hw at %d px to prevent an "
+                        "under-constrained kernel fit.",
+                        n_eff,
+                        ker_hw,
                     )
-                    if ker_hw != _ker_hw_before_source_cap:
-                        logger.info(
-                            "Kernel sizing: source-budget cap (%d sources < %d) -- "
-                            "capping kernel_hw at %d px (was %d, max_hw_sources=%d) "
-                            "to prevent under-constrained kernel fit.",
-                            n_eff,
-                            _sources_cap_thresh,
-                            ker_hw,
-                            _ker_hw_before_source_cap,
-                            _max_hw_from_sources,
-                        )
-
-                ker_hw = max(KER_HW_MIN, min(KER_HW_MAX, ker_hw))
-
-                # Alignment-quality-aware kernel boost.
-                # When the aligned template header carries an alignment RMS
-                # (ALIGRMS keyword from spalipy/SWarp), poor alignment means
-                # the kernel must compensate for residual astrometric offsets.
-                # A kernel that is too small will produce dipole residuals at
-                # source positions because it cannot model the spatially-
-                # varying flux mismatch caused by sub-pixel misregistration.
-                #
-                # The boost scales with the ratio of alignment RMS to FWHM:
-                # a 1 px offset on a 3 px FWHM image is far more damaging than
-                # on a 8 px FWHM image.  We boost by ceil(rms / fwhm_broad *
-                # fwhm_broad) = ceil(rms) as a minimum, but scale up when the
-                # RMS is a significant fraction of the PSF.  The maximum boost
-                # is capped at ceil(0.5 * fwhm_broad) to avoid excessive kernels.
-                #
-                # Additionally, when per-quadrant RMS is available (ALIGQMAX),
-                # spatially-varying alignment errors require an extra boost
-                # because the global RMS underestimates the worst-region error.
-                _align_rms_boost = 0
-                try:
-                    _aligrms = float(templateHeader.get("ALIGRMS", 0.0))
-                    _aligqmax = float(templateHeader.get("ALIGQMAX", 0.0))
-                    # Use the larger of global RMS and max-quadrant RMS.
-                    _align_rms_eff = max(_aligrms, _aligqmax)
-                    if np.isfinite(_align_rms_eff) and _align_rms_eff > 0.3:
-                        # Scale boost with RMS relative to FWHM.
-                        # A sub-pixel RMS (< 1 px) still gets at least 1 px boost
-                        # because even sub-pixel misregistration causes dipoles.
-                        # Cap at ceil(0.5 * fwhm_broad) to avoid excessive kernels.
-                        _max_boost = int(np.ceil(0.5 * fwhm_broad))
-                        _align_rms_boost = max(
-                            1,
-                            int(np.ceil(_align_rms_eff)),
-                        )
-                        _align_rms_boost = min(_align_rms_boost, _max_boost)
-                        # Extra boost when spatial variation is significant
-                        # (quadrant max >> global RMS means non-uniform errors).
-                        if (
-                            np.isfinite(_aligqmax)
-                            and np.isfinite(_aligrms)
-                            and _aligqmax > 0
-                            and _aligrms > 0
-                            and _aligqmax / _aligrms > 1.5
-                        ):
-                            _align_rms_boost = min(_align_rms_boost + 1, _max_boost + 1)
-                            logger.info(
-                                "Kernel sizing: spatial alignment variation detected "
-                                "(ALIGQMAX=%.3f >> ALIGRMS=%.3f, ratio=%.2f) -> "
-                                "extra +1 px kernel boost.",
-                                _aligqmax,
-                                _aligrms,
-                                _aligqmax / _aligrms,
-                            )
-                        _ker_hw_before_boost = ker_hw
-                        ker_hw = max(
-                            KER_HW_MIN, min(KER_HW_MAX, ker_hw + _align_rms_boost)
-                        )
-                        # Re-apply the source-budget cap after the boost: a
-                        # poor alignment in a sparse/small-source field must
-                        # not push the kernel back past the constraint budget
-                        # the cap above established.
-                        if n_eff < _sources_cap_thresh:
-                            _ker_hw_capped = max(
-                                _phys_min_hw,
-                                min(ker_hw, _max_hw_from_sources),
-                            )
-                            if _ker_hw_capped != ker_hw:
-                                logger.info(
-                                    "Kernel sizing: alignment-RMS boost capped by "
-                                    "source budget (%d sources): %d -> %d px.",
-                                    n_eff,
-                                    ker_hw,
-                                    _ker_hw_capped,
-                                )
-                            ker_hw = _ker_hw_capped
-                        if ker_hw != _ker_hw_before_boost:
-                            logger.info(
-                                "Kernel sizing: alignment RMS=%.3f px (qmax=%.3f) -> "
-                                "boosting kernel_hw by %d px (%d -> %d) to compensate "
-                                "for residual astrometric offsets.",
-                                _aligrms,
-                                _aligqmax,
-                                _align_rms_boost,
-                                _ker_hw_before_boost,
-                                ker_hw,
-                            )
-                except Exception:
-                    pass
-
+                if _align_rms_boost:
+                    logger.info(
+                        "Kernel sizing: alignment RMS=%.3f px (qmax=%.3f) -> "
+                        "boosting kernel_hw by %d px to compensate for "
+                        "residual astrometric offsets.",
+                        _aligrms,
+                        _aligqmax,
+                        _align_rms_boost,
+                    )
                 logger.info(
                     "Kernel sizing: FWHM sci=%.2f ref=%.2f conv=%.2f px -> "
                     "kernel_hw=%d px (hw_conv=%d, floor=%d, n_eff=%d)",
@@ -15414,13 +15743,13 @@ class Templates:
                     n_eff,
                 )
                 logger.debug(
-                    "Kernel sizing detail: floor_mult=%.2f capped=%d clamp=[%d,%d] "
-                    "max_hw_sources=%d align_boost=%d",
-                    _floor_mult,
-                    _hw_floor_capped,
+                    "Kernel sizing detail: mult_eff=%.2f phys_min=%s "
+                    "budget_hw=%s clamp=[%d,%d] align_boost=%d",
+                    _khw["multiplier_eff"],
+                    _khw["phys_min"],
+                    _khw["budget_hw"],
                     KER_HW_MIN,
                     KER_HW_MAX,
-                    _max_hw_from_sources,
                     _align_rms_boost,
                 )
 
@@ -15785,6 +16114,44 @@ class Templates:
                         len(matching_sources),
                     )
 
+            # The holdout split ran before this filtering (sizing needs
+            # the fit count); reconcile both sets with the surviving
+            # priors -- a held-out point on a masked defect measures a
+            # meaningless residual.
+            def _ms_xy(s):
+                try:
+                    return (round(float(s["x"]), 3), round(float(s["y"]), 3))
+                except (TypeError, IndexError, KeyError):
+                    return (round(float(s[0]), 3), round(float(s[1]), 3))
+
+            _kept_xy = {
+                _ms_xy(s) for s in (list(matching_sources) if matching_sources is not None else [])
+            }
+            fit_matching_sources = [
+                s for s in fit_matching_sources if _ms_xy(s) in _kept_xy
+            ]
+            sfft_holdout_sources = [
+                s for s in sfft_holdout_sources if _ms_xy(s) in _kept_xy
+            ]
+            if sfft_holdout_sources and len(fit_matching_sources) < max(
+                3, _min_prior_hold
+            ):
+                # Filtering after the split starved the fit set; return
+                # the holdout to the fit and disable held-out evaluation
+                # for this field.
+                logger.warning(
+                    "Mask filtering left %d fit sources (< %d) after the "
+                    "holdout split - returning the %d held-out sources to "
+                    "the kernel fit; residual gates use the fit set.",
+                    len(fit_matching_sources),
+                    max(3, _min_prior_hold),
+                    len(sfft_holdout_sources),
+                )
+                fit_matching_sources = (
+                    list(matching_sources) if matching_sources is not None else []
+                )
+                sfft_holdout_sources = []
+
             # =============================================================
             # 4. Background statistics on unmasked pixels
             # =============================================================
@@ -15955,26 +16322,9 @@ class Templates:
                 # (6x1681=10086 unknowns).  Allow order 2 for small kernels
                 # to model spatially-varying astrometric residuals.
                 #
-                # The cap must reflect the kernel SFFT will actually use.
-                # When sfft_auto_kernel_size lets run_sfft.py size the kernel
-                # (non-sparse fields), the auto size is
-                # max(ceil(mult_eff*FWHM_broad), ceil(3*FWHM_conv/2.355)) and
-                # ignores our source-count cap, so it can exceed ker_hw.
+                # The cap must reflect the kernel SFFT will actually use:
+                # ker_hw is always passed to run_sfft.py (no auto dispatch).
                 _ker_hw_for_cap = ker_hw
-                if (
-                    _as_bool(ts_cfg_ker.get("sfft_auto_kernel_size", True), True)
-                    and _ker_hw_override is None
-                    and _n_matched_early
-                    >= int(ts_cfg_ker.get("sfft_sparse_field_threshold", 10) or 10)
-                ):
-                    try:
-                        _est_auto_hw = max(
-                            int(np.ceil(_mult_effective * fwhm_broad)),
-                            int(np.ceil(3.0 * fwhm_conv / 2.3548200450309493)),
-                        )
-                        _ker_hw_for_cap = max(ker_hw, _est_auto_hw)
-                    except Exception:
-                        pass
                 _max_auto_order = 2 if _ker_hw_for_cap <= 25 else 1
 
                 # Source count sets how much spatial freedom is feasible, but
@@ -16287,7 +16637,7 @@ class Templates:
                     scienceDir,
                     base_name,
                     masked_sources,
-                    matching_sources,
+                    fit_matching_sources,
                     kernel_order,
                     sfft_kernel_hw,
                     method,
@@ -16297,6 +16647,7 @@ class Templates:
                     template_gain,
                     science_saturate,
                     template_saturate,
+                    holdout_sources=sfft_holdout_sources,
                 )
                 if _res == "done":
                     backend_used = "sfft"
@@ -19362,6 +19713,7 @@ class Templates:
         template_gain,
         science_saturate,
         template_saturate,
+        holdout_sources=None,
     ) -> str:
         """Attempt SFFT subtraction; return next method to try on failure."""
         # Use finite saturation for SFFT (FITS/MeLOn cannot use inf)
@@ -19523,6 +19875,43 @@ class Templates:
             # firing (n_matched_local >= 3 check fails with 0 sources).
             _orig_matching_sources = list(matching_sources)
             _orig_n_matching = len(matching_sources)
+
+            # --- Held-out evaluation set -------------------------------
+            # `matching_sources` here is the kernel-FIT subset; the held
+            # out sources (split upstream in subtract() so the sizing
+            # n_eff counts only fit constraints) are banned from every
+            # cmd build -- XY_PriorBan also covers SFFT's own self-match
+            # selection -- and used for the retry-adoption residual
+            # gates.  Evaluating residuals at the sources the kernel was
+            # fit to would measure the training error: an overfit solve
+            # scores well exactly where it overfit.  When the field could
+            # not spare sources there is no holdout and the gates fall
+            # back to the fit set (documented weak spot).
+            _holdout_sources = list(holdout_sources or [])
+            _resid_eval_sources = (
+                _holdout_sources if _holdout_sources else _orig_matching_sources
+            )
+            if _holdout_sources:
+                # Ban list entries are 1-based FITS coordinates (the
+                # transient append above uses the same convention).
+                def _hs_xy(s):
+                    try:
+                        return (float(s["x"]), float(s["y"]))
+                    except (TypeError, IndexError, KeyError):
+                        return (float(s[0]), float(s[1]))
+
+                current_excluded.extend(
+                    (_hs_xy(s)[0] + 1.0, _hs_xy(s)[1] + 1.0)
+                    for s in _holdout_sources
+                )
+                logger.info(
+                    "SFFT held-out validation: %d sources banned from the "
+                    "kernel fit (priors + self-match) for residual gates.",
+                    len(_holdout_sources),
+                )
+            # Frozen prior list for every cmd build: retries must never
+            # reintroduce held-out positions as priors.
+            _fit_matching_sources = list(current_matching_sources)
 
             phot_cfg = self.input_yaml.get("photometry", {})
 
@@ -19728,45 +20117,16 @@ class Templates:
                 )
             kernel_half_width = max(KER_HW_MIN, min(KER_HW_MAX, kernel_half_width))
 
-            # Decide whether to pass our computed kernel_half_width to
-            # run_sfft.py or let run_sfft.py auto-size it.
-            #
-            # run_sfft.py auto-sizes conservatively, taking the max of:
-            #   hw_broad = ceil(mult * fwhm_broad)       -- full PSF support (SFFT/ip_diffim)
-            #   hw_conv  = ceil(3 * fwhm_conv / 2.355)   -- 3-sigma PSF-difference lobe
-            #   kernel_hw = max(hw_broad, hw_conv)
-            #
-            # This is the SFFT (Hu et al. 2022) and ip_diffim convention:
-            # the kernel must contain the BROADER PSF, not just the convolution
-            # (difference) PSF.  The templates.py formula uses fwhm_conv as the
-            # primary term, which can produce a smaller kernel that doesn't
-            # fully contain the PSF wings, causing dipole residuals, flux
-            # scaling mismatch, and over/undersubtraction.
-            #
-            # By default, let run_sfft.py auto-size (pass 0).  The
-            # templates.py-computed kernel_half_width is still used for:
-            #   - logging and diagnostics
-            #   - the kernel_half_width return value
-            #   - the universal-mask stamp radius for source filtering
-            #
-            # If kernel_hw_override is set, always pass it (user knows what
-            # they want).  If sfft_auto_kernel_size is False, pass the
-            # templates.py-computed value (backward compat).
+            # Kernel half-width is always computed here via the shared
+            # auto_kernel_half_width() (_kernel_size.py) and passed
+            # explicitly.  Only this path knows the vetted matched-source
+            # count, so only it can apply the constraint-budget cap
+            # ((2*hw+1)^2 <= sfft_kernel_pix_per_source_cap * n_eff); the
+            # run_sfft.py auto path is for standalone use and applies the
+            # same formula without the budget term.
             _sfft_pass_kernel_hw = kernel_half_width
             _user_override_hw = ts_sub.get("kernel_hw_override", None)
-            _auto_kernel = _as_bool(ts_sub.get("sfft_auto_kernel_size", True), True)
-            # For sparse fields, run_sfft.py's auto-size formula
-            # (hw_broad = ceil(mult * FWHM_broad)) can produce a kernel
-            # that is too large relative to the number of sources, leading
-            # to an under-constrained kernel fit.  The templates.py formula
-            # uses FWHM_conv as the primary term with an adaptive floor
-            # and source-count cap, producing a smaller, better-constrained
-            # kernel.  When the field is sparse (< 10 vetted sources),
-            # pass the templates.py-computed kernel_hw directly instead of
-            # letting run_sfft.py auto-size.
             _n_matching_sfft = len(current_matching_sources)
-            _sparse_threshold = int(ts_sub.get("sfft_sparse_field_threshold", 10) or 10)
-            _sparse_field = _n_matching_sfft < _sparse_threshold
 
             # Auto-enable ConstPhotRatio=True for very sparse fields.  With
             # very few matched sources (< sfft_const_phot_ratio_sparse_threshold)
@@ -19788,43 +20148,12 @@ class Templates:
                     "SFFT: passing kernel_hw=%d (user override).",
                     _sfft_pass_kernel_hw,
                 )
-            elif _auto_kernel and not _sparse_field:
-                _sfft_pass_kernel_hw = 0  # let run_sfft.py auto-size
-                logger.info(
-                    "SFFT: letting run_sfft.py auto-size kernel "
-                    "(templates.py computed %d px for diagnostics, "
-                    "%d vetted sources).",
-                    kernel_half_width,
-                    _n_matching_sfft,
-                )
-            elif _auto_kernel and _sparse_field:
-                # Sparse field: pass templates.py-computed kernel_hw to
-                # avoid an under-constrained kernel from run_sfft.py's
-                # auto-size (which uses FWHM_broad as primary term).
-                _sfft_pass_kernel_hw = kernel_half_width
-                logger.info(
-                    "SFFT: sparse field (%d vetted sources < %d threshold)\n"
-                    "    -- passing templates.py kernel_hw=%d px instead of\n"
-                    "    auto-sizing (run_sfft.py would use ~%d px =\n"
-                    "    ceil(%.1f*FWHM_broad), under-constrained for %d\n"
-                    "    sources).",
-                    _n_matching_sfft,
-                    _sparse_threshold,
-                    kernel_half_width,
-                    int(
-                        np.ceil(
-                            float(ts_sub.get("kernel_hw_fwhm_multiplier", 2.5) or 2.5)
-                            * max(float(science_fwhm), float(template_fwhm))
-                        )
-                    ),
-                    float(ts_sub.get("kernel_hw_fwhm_multiplier", 2.5) or 2.5),
-                    _n_matching_sfft,
-                )
             else:
                 logger.info(
-                    "SFFT: passing templates.py kernel_hw=%d px "
-                    "(sfft_auto_kernel_size=False).",
-                    kernel_half_width,
+                    "SFFT: kernel_hw=%d px (unified sizing, %d vetted "
+                    "sources).",
+                    _sfft_pass_kernel_hw,
+                    _n_matching_sfft,
                 )
 
             # --- Memory preflight ---
@@ -19853,21 +20182,17 @@ class Templates:
                 if _sfft_pass_kernel_hw > 0:
                     _eff_hw = int(_sfft_pass_kernel_hw)
                 else:
-                    _mult_g = float(ts_sub.get("kernel_hw_fwhm_multiplier", 2.5) or 2.5)
-                    if not np.isfinite(_mult_g) or _mult_g <= 0:
-                        _mult_g = 2.5
-                    _mult_g = max(1.0, min(_mult_g, 5.0))
-                    if _fb_g < 2.0:
-                        _mult_g = min(_mult_g * 1.5, 4.0)
-                    _eff_hw = int(
-                        min(
-                            max(
-                                KER_HW_MIN,
-                                int(np.ceil(_mult_g * _fb_g)),
-                                int(np.ceil(3.0 * _fc_g / _sig_fwhm)),
-                            ),
-                            _hw_max_g,
-                        )
+                    # Same unified sizing rule as the run path (no source
+                    # budget term - the estimate only bounds RAM).
+                    _eff_hw, _ = auto_kernel_half_width(
+                        _fn_g,
+                        _fb_g,
+                        multiplier=float(
+                            ts_sub.get("kernel_hw_fwhm_multiplier") or 2.5
+                        ),
+                        n_constraints=None,
+                        hw_min=KER_HW_MIN,
+                        hw_max=_hw_max_g,
                     )
                 _hw_floor_g = max(KER_HW_MIN, int(np.ceil(3.0 * _fc_g / _sig_fwhm)))
 
@@ -20190,11 +20515,13 @@ class Templates:
                     str(int(ts_sub.get("sfft_self_match_min_sources", 10) or 10)),
                 ]
 
-                # Cross-match tolerance factor: DIVIDES SFFT's auto tolerance
-                # (~1.6*max(FWHM) ~ 12px). Default 2.0 -> ~6px, enforcing
-                # stricter positional overlap between sci and ref sources.
-                # Higher values = tighter matching.
-                _match_tol_factor = ts_sub.get("sfft_match_tol_factor", 2.0)
+                # Cross-match tolerance factor: DIVIDES SFFT's auto
+                # tolerance, UMatchTol = sqrt((FWHM_REF/mtf)^2 +
+                # (FWHM_SCI/mtf)^2).  Larger values are TIGHTER; 3.0 is
+                # SFFT's own default (~0.47*FWHM).  2.0 relaxes it to
+                # ~0.7*FWHM and admits more positional mismatches into
+                # the kernel fit.
+                _match_tol_factor = ts_sub.get("sfft_match_tol_factor", 3.0)
                 cmd_local += ["-match_tol_factor", str(float(_match_tol_factor))]
 
                 # Point-source ellipticity threshold for SFFT's own source vetting.
@@ -20729,8 +21056,7 @@ class Templates:
                             # When the anomaly fraction is high, the kernel was
                             # likely too small to model the PSF difference.  Boost
                             # the kernel half-width for the retry to give SFFT more
-                            # freedom to fit the PSF.  This is especially important
-                            # when sfft_auto_kernel_size=False (manual sizing).
+                            # freedom to fit the PSF.
                             _retry_kernel_boost = 0
                             if _high_anomaly:
                                 _retry_kernel_boost = max(
@@ -20743,8 +21069,6 @@ class Templates:
                                         KER_HW_MAX,
                                         _sfft_pass_kernel_hw + _retry_kernel_boost,
                                     )
-                                # If auto-sizing (pass 0), the boost is handled by
-                                # run_sfft.py's own sizing; we just log it.
                                 logger.info(
                                     "SFFT post-anomaly retry: boosting kernel by %d px "
                                     "(%d -> %d) due to high anomaly fraction.",
@@ -21087,7 +21411,7 @@ class Templates:
                 try:
                     cmd_discrep_retry = _build_sfft_cmd(
                         current_excluded,
-                        _orig_matching_sources,
+                        _fit_matching_sources,
                         template_work_fpath,
                         outputFpath,
                     )
@@ -21281,12 +21605,12 @@ class Templates:
                     _resid_r = max(3.0, 1.5 * float(science_fwhm))
                     _resid_first = _diff_resid_at_sources(
                         _bak_cpr.get(str(outputFpath)),
-                        _orig_matching_sources,
+                        _resid_eval_sources,
                         radius=_resid_r,
                     )
                     cmd_cpr_retry = _build_sfft_cmd(
                         current_excluded,
-                        _orig_matching_sources,
+                        _fit_matching_sources,
                         template_work_fpath,
                         outputFpath,
                     )
@@ -21313,12 +21637,12 @@ class Templates:
                         _restore_sfft_outputs(_bak_cpr)
                     else:
                         # Adopt the retry only if it does not increase the
-                        # residual at the matched-source positions -- the
+                        # residual at the held-out positions -- the
                         # FSCAL metric cannot judge it (ConstPhotRatio does
                         # not repin the kernel sum).
                         _resid_retry = _diff_resid_at_sources(
                             str(outputFpath),
-                            _orig_matching_sources,
+                            _resid_eval_sources,
                             radius=_resid_r,
                         )
                         if (
@@ -21327,7 +21651,7 @@ class Templates:
                             and _resid_retry > 1.10 * _resid_first
                         ):
                             logger.warning(
-                                "SFFT ConstPhotRatio retry increased matched-"
+                                "SFFT ConstPhotRatio retry increased held-out-"
                                 "source residuals (%.2f -> %.2f); restoring "
                                 "first-pass result.",
                                 _resid_first,
@@ -21388,7 +21712,7 @@ class Templates:
                             logger.info(
                                 "SFFT ConstPhotRatio retry: flux scaling discrepancy "
                                 "%.1f%% -> %.1f%% (conv=%.4f phot=%.4f; "
-                                "matched-source resid %s -> %s).",
+                                "held-out resid %s -> %s).",
                                 _discrep_pct,
                                 _discrep_pct3,
                                 _conv_scale3,
@@ -21437,6 +21761,7 @@ class Templates:
             except (TypeError, ValueError):
                 _kneg_thresh = 0.40
             _knoise_now = _kneg_now = _kerhw_now = _nkersrc = None
+            _kedge_now = _kcoh_now = None
             try:
                 if outputFpath and os.path.isfile(outputFpath):
                     _khdr = fits.getheader(outputFpath)
@@ -21448,8 +21773,13 @@ class Templates:
                     _kneg_now = float(_kng) if _kng is not None else None
                     _nks = _khdr.get("NKERSRC", None)
                     _nkersrc = int(_nks) if _nks is not None else None
+                    _ke = _khdr.get("KEREDGE", None)
+                    _kedge_now = float(_ke) if _ke is not None else None
+                    _kc = _khdr.get("KERCOH", None)
+                    _kcoh_now = float(_kc) if _kc is not None else None
             except Exception:
                 _knoise_now = _kneg_now = _kerhw_now = _nkersrc = None
+                _kedge_now = _kcoh_now = None
 
             # Measured constraint count.  The kernel was provisioned before
             # SFFT ran from prior sources (or a provisional self-match
@@ -21522,6 +21852,45 @@ class Templates:
                 and _kerhw_now > _hw_retry + 1
                 and _n_constraints >= 3
             )
+            # Grow direction.  Kernel mass piled against the stamp edge
+            # (KEREDGE) with a coherent wing profile (KERCOH) means the
+            # kernel was TRUNCATED, not over-large -- the fix is a bigger
+            # stamp, not a smaller one.  KERCOH gates on a structured
+            # (non-noise) wing so pure edge noise does not trigger growth.
+            # Shrink wins when both fire: an under-constrained solve is
+            # the more dangerous failure.
+            try:
+                _kedge_thresh = float(
+                    ts_sub.get("sfft_kernel_edge_retry", 0.10)
+                )
+            except (TypeError, ValueError):
+                _kedge_thresh = 0.10
+            try:
+                _kcoh_min = float(ts_sub.get("sfft_kernel_coh_min", 0.30))
+            except (TypeError, ValueError):
+                _kcoh_min = 0.30
+            _kedge_trig = (
+                _kedge_now is not None
+                and np.isfinite(_kedge_now)
+                and _kedge_now > _kedge_thresh
+                and _kcoh_now is not None
+                and np.isfinite(_kcoh_now)
+                and _kcoh_now > _kcoh_min
+            )
+            _hw_grow = (
+                min(
+                    KER_HW_MAX,
+                    _kerhw_now + max(3, int(np.ceil(0.3 * _kerhw_now))),
+                )
+                if _kerhw_now is not None
+                else None
+            )
+            _do_ksize_grow = (
+                _kedge_trig
+                and _hw_grow is not None
+                and _hw_grow > _kerhw_now + 1
+                and not _do_ksize_retry
+            )
             # Self-match shortfall: SFFT retained fewer sources than the
             # provisional estimate used to size the kernel, so the solve is
             # under-constrained even if KERNOISE stayed below the retry cut.
@@ -21542,41 +21911,54 @@ class Templates:
                     _est_n_rt,
                 )
                 _do_ksize_retry = True
-            if _do_ksize_retry and _sfft_retry_budget() <= 30.0:
+            if (_do_ksize_retry or _do_ksize_grow) and _sfft_retry_budget() <= 30.0:
                 logger.warning(
                     "SFFT wall-clock budget for the subtraction cascade "
                     "is spent (%.0fs left) - skipping the kernel-size "
                     "retry; keeping the current result.",
                     max(_sfft_time_left(), 0.0),
                 )
-                _do_ksize_retry = False
-            if _do_ksize_retry:
-                logger.warning(
-                    "SFFT kernel is under-constrained (KERNOISE=%s "
-                    "KERNEG=%s %d kernel px vs %d px budget for %d "
-                    "sources): retrying with kernel_hw=%d (was %d) -- "
-                    "a smaller, better-conditioned solve.",
-                    f"{_knoise_now:.2f}" if _knoise_now is not None else "n/a",
-                    f"{_kneg_now:.2f}" if _kneg_now is not None else "n/a",
-                    (2 * _kerhw_now + 1) ** 2 if _kerhw_now is not None else -1,
-                    int(_pps_rt * _n_constraints),
-                    _n_constraints,
-                    _hw_retry,
-                    _kerhw_now if _kerhw_now is not None else -1,
-                )
+                _do_ksize_retry = _do_ksize_grow = False
+            if _do_ksize_retry or _do_ksize_grow:
+                _ksize_new_hw = _hw_retry if _do_ksize_retry else _hw_grow
+                if _do_ksize_retry:
+                    logger.warning(
+                        "SFFT kernel is under-constrained (KERNOISE=%s "
+                        "KERNEG=%s %d kernel px vs %d px budget for %d "
+                        "sources): retrying with kernel_hw=%d (was %d) -- "
+                        "a smaller, better-conditioned solve.",
+                        f"{_knoise_now:.2f}" if _knoise_now is not None else "n/a",
+                        f"{_kneg_now:.2f}" if _kneg_now is not None else "n/a",
+                        (2 * _kerhw_now + 1) ** 2 if _kerhw_now is not None else -1,
+                        int(_pps_rt * _n_constraints),
+                        _n_constraints,
+                        _ksize_new_hw,
+                        _kerhw_now if _kerhw_now is not None else -1,
+                    )
+                else:
+                    logger.warning(
+                        "SFFT kernel wings reach the stamp edge "
+                        "(KEREDGE=%s KERCOH=%s, kernel_hw=%d): retrying "
+                        "with kernel_hw=%d -- a larger stamp to capture "
+                        "truncated wings.",
+                        f"{_kedge_now:.2f}" if _kedge_now is not None else "n/a",
+                        f"{_kcoh_now:.2f}" if _kcoh_now is not None else "n/a",
+                        _kerhw_now if _kerhw_now is not None else -1,
+                        _ksize_new_hw,
+                    )
                 _saved_khw = _sfft_pass_kernel_hw
-                _sfft_pass_kernel_hw = _hw_retry
+                _sfft_pass_kernel_hw = _ksize_new_hw
                 _bak_ks = _backup_sfft_outputs()
                 try:
                     _resid_r = max(3.0, 1.5 * float(science_fwhm))
                     _resid_first = _diff_resid_at_sources(
                         _bak_ks.get(str(outputFpath)),
-                        _orig_matching_sources,
+                        _resid_eval_sources,
                         radius=_resid_r,
                     )
                     cmd_ks_retry = _build_sfft_cmd(
                         current_excluded,
-                        _orig_matching_sources,
+                        _fit_matching_sources,
                         template_work_fpath,
                         outputFpath,
                     )
@@ -21604,7 +21986,7 @@ class Templates:
                     else:
                         _resid_retry = _diff_resid_at_sources(
                             str(outputFpath),
-                            _orig_matching_sources,
+                            _resid_eval_sources,
                             radius=_resid_r,
                         )
                         _knoise_new = None
@@ -21620,7 +22002,7 @@ class Templates:
                             and _resid_retry > 1.10 * _resid_first
                         ):
                             logger.warning(
-                                "SFFT kernel-size retry increased matched-"
+                                "SFFT kernel-size retry increased held-out-"
                                 "source residuals (%.2f -> %.2f); restoring "
                                 "first-pass result.",
                                 _resid_first,
@@ -21635,9 +22017,9 @@ class Templates:
                         ):
                             logger.warning(
                                 "SFFT kernel-size retry raised KERNOISE "
-                                "(%.3f -> %.3f); restoring the larger "
-                                "kernel - a smaller solve that only adds "
-                                "kernel noise is not a repair.",
+                                "(%.3f -> %.3f); restoring the first-pass "
+                                "kernel - a retry that only adds kernel "
+                                "noise is not a repair.",
                                 _knoise_now,
                                 _knoise_new,
                             )
@@ -21645,9 +22027,9 @@ class Templates:
                         else:
                             logger.info(
                                 "SFFT kernel-size retry adopted "
-                                "(kernel_hw=%d): matched-source resid "
+                                "(kernel_hw=%d): held-out resid "
                                 "%s -> %s, KERNOISE %s -> %s.",
-                                _hw_retry,
+                                _ksize_new_hw,
                                 f"{_resid_first:.2f}"
                                 if _resid_first is not None
                                 else "n/a",
