@@ -11,11 +11,23 @@ of truth.
 Injection trials cannot populate every field (they do not run the matched
 filter, the empirical-FAP annulus measurement, or a centroid comparison),
 so the rescue branches (5, 5b) and vetoes (6, 7) structurally cannot fire
-there.  The direction of the residual bias: production detects slightly
-deeper than the injection limit suggests (rescues never fire in trials),
-which makes the reported limit conservative in that dimension; the
-centroid veto and FAP veto act only to reject production detections and
-do not change trial completeness.
+there.  The residual bias is NOT one-sided and should not be quoted as
+strictly conservative:
+
+  * Rescue branches fire only in production, so production can detect a
+    marginal real source the trial would count as missed -- that term
+    alone pushes the reported limit shallower (conservative).
+  * The FAP veto (6) and centroid veto (7) fire only in production too,
+    and they *remove* marginal detections the trial counts as recovered.
+    On difference images the FAP veto exists precisely to kill
+    threshold-edge sources -- that term pushes the reported limit deeper
+    (anti-conservative).
+
+Which term wins is unmeasured and image-dependent; treat the reported
+limit as a bound with an unquantified gap, not a guaranteed
+conservative number.  Trials DO carry flux_psf/flux_ap/snr_ap/
+reduced_chi2, so the chi2 veto, PSF/AP sign-consistency check, and
+AP-rescue branch are exercised identically in both contexts.
 """
 
 from __future__ import annotations
