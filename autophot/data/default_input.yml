@@ -618,6 +618,7 @@ default_input:
     fit_method: mcmc # str --- ZP fitting method: "mcmc" (Bayesian, slow), "odr" (orthogonal distance regression, fast), or "ransac" (outlier-tolerant, medium). MCMC is default but ODR is ~50x faster and gives equivalent results for clean calibrator sets.
     sigma_clip_max: 0.5 # float --- Upper cap on the clip width used by the slope-1 ODR zeropoint fit (sigmaMax-style): an unbounded MAD on contaminated data inflates the 3-sigma acceptance window until no outlier is ever rejected. The clip gate uses min(inlier MAD, this value). Set <= 0 to disable the cap.
     fast_path_max_mad: 0.3 # float --- Maximum allowed calibrator scatter (mag, MAD of catalog - instrumental delta) for which the ZP fast-path weighted mean may replace the MCMC mixture fit. Above this the data are not clean regardless of the formal per-source errors.
+    min_calibrator_snr: 10.0 # float --- Minimum flux S/N (flux/flux_err) for a calibrator to enter the zeropoint fit. Near the detection floor calibrators enter preferentially on positive noise fluctuations (downward ones fail flux > 0), biasing measured fluxes high and the recovered ZP with them; injection tests measure +0.09 mag bias at S/N 2-5, +0.026 at 5-8, +0.009 at 8-12, <0.005 beyond 10. The bias is a selection effect, not scatter, so no fit machinery can detect it - it must be excluded here. Set 0 to disable (not recommended).
     psf_fit_reject_sigma: 4.0 # float --- Upper-tail MAD sigma-clip on PSF fit-quality columns (qfit, |cfit|, reduced_chi2) in Zeropoint.clean(): rejects blended, contaminated, or non-converged fits that bias the zeropoint. Set <= 0 to disable.
     min_inlier_fraction: 0.5 # float --- Reliability gate: if the ZP fit's inlier set is smaller than this fraction of the finite calibrators, the fit did not find a dominant 1:1 locus (mis-stacked image or contaminated catalog) and is flagged unreliable in fit_params + a warning.
     max_inlier_mad: 0.3 # float --- Reliability gate: inlier delta MAD (mag) above this means no tight 1:1 locus exists; the ZP is flagged unreliable. Larger values tolerate noisier calibrator sets but risk accepting bogus-locus fits.
@@ -740,11 +741,25 @@ default_input:
     scale_growth_factor: 1.5 # float --- If no quiet injection sites are found, multiply runtime `scale` by this factor and retry (up to scale_growth_max_px).
     scale_growth_max_px: 600 # int --- Maximum runtime `scale` (pixels) allowed during limiting-magnitude quiet-site retries.
     injection_n_sites: 25 # int --- Legacy: Number of quiet injection sites around the target used for injection/recovery trials. Prefer inject_final_n_sites.
-    inject_final_n_sites: 6 # int --- Target number of final injection sites after filtering and spatial selection (default 6, clamped 6-500). Sites are distributed uniformly around the target via farthest-point sampling.
+    inject_final_n_sites: 20 # int --- Target number of final injection sites after filtering and spatial selection (default 20, clamped 6-500). Sites are distributed uniformly around the target via farthest-point sampling. Fewer than ~10 sites leaves the completeness curve dominated by site-selection bias its binomial error does not capture.
     inject_candidate_n_sites: 0 # int --- Candidate pool size before filtering (0 = auto-size to 3x final count, min 150, max 5000). Larger pools improve quiet-site ranking but increase measurement cost.
     injection_jitter_repetitions: 3 # int --- Sub-pixel jitter repetitions per site per magnitude (more = smoother completeness curve; slower).
     injection_jitter_pix: 0.5 # float --- Radius (pixels) of the uniform sub-pixel offset applied to jitter repetitions 2..N (rep 1 uses the nominal site position).
     inject_source_poisson_noise: true # bool --- Add source shot noise (Poisson in e-, converted back to ADU) to injected PSF flux so the completeness transition includes bright-source scatter.
+    # --- Target-position depth (non-detections) ---
+    # Annulus sites measure a *median field depth* 2-6 FWHM away from the
+    # target.  For a non-detection on a host galaxy or a difference image
+    # with a residual core, the target pixel is noisier than the median
+    # site, so the annulus limit overstates the depth a real source there
+    # could reach.  The target stream repeats trials at the target pixel
+    # itself (legitimate only when the target fails the detection gate -
+    # a detected source's own flux would contaminate the trial) and the
+    # two depths are reported separately as inject_lmag_field and
+    # inject_lmag_target in the run details.
+    inject_at_target: auto # auto|true|false --- Run the target-position trial stream. auto = run when the caller reports a non-detection (or does not classify); true = always run; false = never. Ignored when the caller reports a detection.
+    inject_target_n_reps: 12 # int --- Trials per magnitude at the target pixel (single position; more reps compensate for having one site). Clamped 1-200; null/0 falls back to 4x injection_jitter_repetitions.
+    inject_target_min_trials: 8 # int --- Minimum target-stream trials per magnitude required before the target crossing may replace the reported limit.
+    inject_prefer_target_depth: true # bool --- When the target stream ran and produced a crossing, report it as inject_lmag (depth at the requested position, ZTF forced-photometry semantics); the annulus median stays available as inject_lmag_field. false = keep annulus-median semantics and report the target stream only as a diagnostic.
     plot_injection_recovery: false # bool --- If true, generate the InjectionRecovery plot showing injected vs recovered magnitudes. If false, skip this plot.
     n_jobs: 1 # int --- Worker processes for injection/recovery and background-limit trials (per-image). 1 = serial; >1 can speed up Monte Carlo trials.
 
