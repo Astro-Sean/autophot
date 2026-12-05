@@ -24,6 +24,11 @@ from photutils.aperture import CircularAperture, aperture_photometry
 
 
 def _star_image(fwhm, dx, dy, flux=1000.0, size=31, sky=100.0):
+    # The Gaussian models the *effective* PSF e at the measured FWHM: a
+    # detector pixel records e at its centre (the pixel response is
+    # already inside e), so evaluating at pixel centres - not integrating
+    # - is the correct detector simulation.  Do NOT "fix" this by
+    # pixel-integrating; that double-counts the pixel response.
     sigma = fwhm / 2.3548
     yy, xx = np.mgrid[0:size, 0:size]
     c = size // 2
