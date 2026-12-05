@@ -728,7 +728,7 @@ def _run_main_subprocess(
     is_template: bool,
     suppress_output: bool = False,
     gpu_ordinal: Optional[int] = None,
-) -> Tuple[str, int]:
+) -> Tuple[str, int, str]:
     """
     Run the low-level photometry pipeline (main.py) on a single FITS file.
 
@@ -737,7 +737,9 @@ def _run_main_subprocess(
     a checkout or an installed package), or a ``*.py`` script path to run
     it directly (legacy form, used by tests).
 
-    Returns (filename, return_code) so callers can detect failures.
+    Returns (filename, return_code, stderr_tail): the tail is the last
+    non-noise stderr line captured in suppress_output mode ("" otherwise),
+    so a [FAIL] line can say why instead of only reporting an exit code.
 
     suppress_output must be passed explicitly: ProcessPoolExecutor workers
     do not reliably inherit module state (spawn/forkserver re-import the
@@ -750,7 +752,7 @@ def _run_main_subprocess(
                 f"[ERROR] Input YAML snapshot is missing: {input_file}\n"
                 "It looks like it was deleted mid-run. Re-run the pipeline to regenerate it."
             )
-        return filename, 2
+        return filename, 2, ""
     if autophot_exe.endswith(".py"):
         args = [python_executable, autophot_exe, "-f", filename, "-c", input_file]
     else:
@@ -785,9 +787,17 @@ def _run_main_subprocess(
         if suppress_output:
             result = subprocess.run(
                 args, check=False, text=True,
-                stdout=DEVNULL, stderr=DEVNULL, env=env,
+                stdout=DEVNULL, stderr=subprocess.PIPE, env=env,
             )
-            return filename, result.returncode
+            err_tail = ""
+            if result.returncode != 0 and result.stderr:
+                _lines = [
+                    l.strip()
+                    for l in result.stderr.strip().splitlines()
+                    if l.strip() and not is_subprocess_noise(l)
+                ]
+                err_tail = _lines[-1][:200] if _lines else ""
+            return filename, result.returncode, err_tail
         # Stream worker output through this process rather than letting the
         # child inherit stdout/stderr. In non-terminal contexts (Spyder or
         # Jupyter kernels) those inherited fds are pipes owned by the
@@ -803,7 +813,7 @@ def _run_main_subprocess(
                     continue
                 sys.stdout.write(line)
             sys.stdout.flush()
-            return filename, proc.wait()
+            return filename, proc.wait(), ""
         except BaseException:
             try:
                 proc.kill()
@@ -834,7 +844,7 @@ def _run_main_subprocess(
         )
         raise
     except Exception:
-        return filename, 1
+        return filename, 1, ""
 
 
 def _positive_scale(value):
@@ -3862,15 +3872,16 @@ class AutomatedPhotometry:
                             # so the counter needs no locking.
                             for fut in as_completed(futures):
                                 try:
-                                    fname, rc = fut.result()
+                                    fname, rc, err_tail = fut.result()
                                 except Exception as exc:
-                                    fname, rc = futures[fut], 1
+                                    fname, rc, err_tail = futures[fut], 1, ""
                                     _log_always(f"[WORKER ERROR] {fname}: {exc}")
                                 done_t += 1
                                 if rc != 0:
                                     failed_templates.append(fname)
                                     _log_always(
                                         f"[{done_t}/{total_t}] [TEMPLATE FAIL] {fname} (exit code {rc})"
+                                        + (f" - {err_tail}" if err_tail else "")
                                     )
                                 else:
                                     _log_always(
@@ -3889,7 +3900,7 @@ class AutomatedPhotometry:
                         for template in print_progress_bar(
                             template_file_list, title="Template files calibrated"
                         ):
-                            fname, rc = _run_main_subprocess(
+                            fname, rc, _err_tail = _run_main_subprocess(
                                 python_executable,
                                 "autophot.pipeline.main",
                                 template,
@@ -3898,7 +3909,10 @@ class AutomatedPhotometry:
                             )
                             if rc != 0:
                                 failed_templates.append(fname)
-                                _log_always(f"[TEMPLATE FAIL] {fname} (exit code {rc})")
+                                _log_always(
+                                    f"[TEMPLATE FAIL] {fname} (exit code {rc})"
+                                    + (f" - {_err_tail}" if _err_tail else "")
+                                )
                             gc.collect()
                         if failed_templates:
                             _log_always(
@@ -3981,9 +3995,9 @@ class AutomatedPhotometry:
                             # loop, so the counter is race-free by construction.
                             for fut in as_completed(futures):
                                 try:
-                                    fname, rc = fut.result()
+                                    fname, rc, err_tail = fut.result()
                                 except Exception as exc:
-                                    fname, rc = futures[fut], 1
+                                    fname, rc, err_tail = futures[fut], 1, ""
                                     _log_always(f"[WORKER ERROR] {fname}: {exc}")
                                 counter += 1
                                 _fkey = _folder_of(fname)
@@ -3996,6 +4010,7 @@ class AutomatedPhotometry:
                                     failed_files.append(fname)
                                     _log_always(
                                         f"{_progress_str(fname)} [FAIL]  {fname} (exit code {rc})"
+                                        + (f" - {err_tail}" if err_tail else "")
                                     )
                                     if rc == 2 and (not os.path.exists(input_file)):
                                         _log_always(
@@ -4057,7 +4072,7 @@ class AutomatedPhotometry:
                             if len(file_list) > 1:
                                 _log(border_msg(str(file)) if border_msg else str(file))
                             try:
-                                fname, rc = _run_main_subprocess(
+                                fname, rc, _err_tail = _run_main_subprocess(
                                     python_executable,
                                     "autophot.pipeline.main",
                                     str(file),
