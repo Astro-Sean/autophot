@@ -321,54 +321,33 @@ def _render_epsf_on_cutout(
     x_0: float,
     y_0: float,
     flux: float,
-    oversampling: int,
 ) -> np.ndarray:
     """
     Render the ePSF onto a full ``(height, width)`` detector grid.
 
-    When ``oversampling > 1``, evaluate on a subpixel grid and bin down with
-    flux-conserving downsampling.  Injection trials **must** use the same path
-    as ``counts_ref`` calibration; otherwise ``flux_for_mag`` is wrong and
-    limiting magnitudes can be biased (often spuriously deep).
+    Injected pixels are the model evaluated at detector-pixel centres.
+    That is the effective-PSF convention: an ePSF is constructed so that
+    ``e(pixel centre)`` equals the observed pixel value, and the pixel
+    response is already inside the model.  Integrating the model over each
+    pixel would apply the pixel response a second time and inject stars
+    measurably broader than real ones (peak ~14% low at effective
+    FWHM 1.5 px), while every production fit path (photutils PSFPhotometry,
+    the WLS recovery, MCMCFitter) point-samples the model at pixel centres.
+    Trials and fits must share one convention or the completeness curve is
+    measured against a star shape that does not exist.
     """
-    osamp = max(1, int(oversampling))
     H, W = int(height), int(width)
-    if osamp <= 1:
-        gridy, gridx = np.indices((H, W))
-        return np.asarray(
-            epsf_model.evaluate(
-                x=gridx,
-                y=gridy,
-                flux=float(flux),
-                x_0=float(x_0),
-                y_0=float(y_0),
-            ),
-            dtype=float,
-        )
-    # Subpixel-cell centres inside each detector pixel: pixel i covers
-    # [i - 0.5, i + 0.5), so its osamp sub-cells sit at
-    # i + (k + 0.5)/osamp - 0.5.  np.linspace(0, W-1, W*osamp) is WRONG
-    # here - it spaces samples (W-1)/(W*osamp-1) apart instead of
-    # 1/osamp, stretching the render and shifting the pixel phase.
-    gx_os = (np.arange(W * osamp, dtype=float) + 0.5) / osamp - 0.5
-    gy_os = (np.arange(H * osamp, dtype=float) + 0.5) / osamp - 0.5
-    gridx_os, gridy_os = np.meshgrid(gx_os, gy_os)
-    psf_os = np.asarray(
+    gridy, gridx = np.indices((H, W))
+    return np.asarray(
         epsf_model.evaluate(
-            x=gridx_os,
-            y=gridy_os,
+            x=gridx,
+            y=gridy,
             flux=float(flux),
             x_0=float(x_0),
             y_0=float(y_0),
         ),
         dtype=float,
     )
-    # evaluate() interpolates the stored data, which by the photutils ePSF
-    # convention sums to prod(oversampling) for flux=1 -- block-summing
-    # therefore yields osamp**2 * flux.  Divide it back out so the render
-    # carries true detector counts: counts_ref and injections then agree
-    # with the osamp<=1 evaluate() path AND with the model flux parameter.
-    return _downsample_psf_flux_conserving(psf_os, osamp) / float(osamp**2)
 
 
 def _analytic_psf_for_injection(fwhm: float, oversampling: int | None = None):
@@ -659,7 +638,7 @@ def _injection_worker(args):
     try:
         ny, nx = cutout.shape
         psf_img = _render_epsf_on_cutout(
-            epsf_model, ny, nx, x_inj, y_inj, F_amp, oversampling
+            epsf_model, ny, nx, x_inj, y_inj, F_amp
         )
         # Preserve no-data regions (NaNs) end-to-end.
         # - Never inject flux into invalid pixels.
@@ -796,7 +775,6 @@ def _injection_worker(args):
                         float(x0i - x1),
                         float(y0i - y1),
                         1.0,
-                        oversampling,
                     )
                 # Fit PSF flux plus a constant background: data ~= flux*psf1 + bkg.
                 # Absorbs any local mean shift (including a uniform bias) without
@@ -864,7 +842,7 @@ def _injection_worker(args):
                                         epsf_model, y2 - y1, x2 - x1,
                                         float(x0i + dx - x1),
                                         float(y0i + dy - y1),
-                                        1.0, oversampling,
+                                        1.0,
                                     )
                                     fh, fe, c2 = _wls_psf_flux(data, psf1_d, var)
                                     if np.isfinite(fe) and fe > 0 and np.isfinite(fh):
@@ -2639,9 +2617,9 @@ class Limits:
             # cutout_cx/cutout_cy are the true target position in cutout
             # coordinates (Cutout2D.position_cutout handles partial cutouts).
             cx, cy = cutout_cx, cutout_cy
-            # Must match ``_injection_worker`` rendering (especially oversampling > 1).
+            # Must match ``_injection_worker`` rendering.
             psf_unit = _render_epsf_on_cutout(
-                epsf_model, H, W, float(cx), float(cy), 1.0, oversampling
+                epsf_model, H, W, float(cx), float(cy), 1.0
             )
 
             if recovery_method in ("PSF", "EMCEE"):
@@ -4564,14 +4542,7 @@ class Limits:
             _pick = int(np.argmax(_d_min))
         x0, y0 = float(pts[_pick, 0]), float(pts[_pick, 1])
         F = float(flux_for_mag(float(m_inj)))
-        raw_os = getattr(epsf_model, "oversampling", 1)
-        if isinstance(raw_os, (list, tuple, np.ndarray)):
-            os_inj = int(raw_os[0])
-        elif np.isscalar(raw_os) and raw_os > 1:
-            os_inj = int(raw_os)
-        else:
-            os_inj = 1
-        psf_add = _render_epsf_on_cutout(epsf_model, H, W, x0, y0, F, os_inj)
+        psf_add = _render_epsf_on_cutout(epsf_model, H, W, x0, y0, F)
         # Preserve no-data regions: do not inject into NaNs and keep them NaN.
         invalid = ~np.isfinite(cutout)
         psf_add = np.asarray(psf_add, dtype=float)
