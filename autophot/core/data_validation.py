@@ -14,6 +14,11 @@ Systematically validates images entering photometry, checking:
 Returns a structured ``ValidationReport`` with quality flags.  Does NOT
 change pipeline behaviour; wraps existing checks and adds missing ones.
 
+Status: dormant infrastructure.  Nothing in the pipeline currently calls
+this module; it is kept for a planned image-level validation pass.  The
+per-epoch quality bitmask the pipeline actually writes lives in
+``autophot/core/quality_flags.py`` (the ``quality_flags`` column).
+
 Scientific motivation:  Missing or inconsistent metadata silently degrades
 photometric accuracy.  A clear, actionable validation report lets the
 pipeline and the user distinguish "good data with a warning" from "bad data
