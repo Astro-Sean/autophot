@@ -9,6 +9,8 @@ conservation and sign conventions can be checked quantitatively.
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -304,6 +306,76 @@ def test_sfft_retry_kernel_hw_tracks_constraint_budget():
     # Degenerate inputs still return a usable half-width.
     assert size(None, fwhm_conv=float("nan")) == 5
     assert size(0, fwhm_conv=0.0) == 5
+
+
+def test_auto_kernel_half_width_unified_formula():
+    from autophot.subtraction._kernel_size import auto_kernel_half_width
+
+    # Equal PSFs: the convolution term vanishes and the empirical
+    # 1.5*FWHM_broad floor carries the kernel.
+    hw, info = auto_kernel_half_width(5.0, 5.0, multiplier=2.5)
+    assert hw == int(np.ceil(1.5 * 5.0))
+    assert info["fwhm_conv"] == pytest.approx(0.0)
+
+    # Mismatched PSFs: primary term is mult * FWHM_conv.
+    hw, info = auto_kernel_half_width(10.0, 3.0, multiplier=2.5)
+    fconv = np.sqrt(10.0**2 - 3.0**2)
+    assert info["fwhm_conv"] == pytest.approx(fconv)
+    assert hw == max(
+        int(np.ceil(2.5 * fconv)), int(np.ceil(1.5 * 10.0))
+    )
+
+    # The constraint budget caps EVERY field, not just sparse ones:
+    # 8 sources afford hw<=13 at 100 px/source, pulling a hw~24 request
+    # down.  The physical minimum is a hard floor that can override the
+    # budget when they conflict (a kernel below the transform core fails
+    # regardless of constraint count).
+    hw, info = auto_kernel_half_width(
+        10.0, 3.0, multiplier=2.5, n_constraints=8
+    )
+    uncapped = max(int(np.ceil(2.5 * fconv)), int(np.ceil(1.5 * 10.0)))
+    budget = int(np.floor((np.sqrt(100 * 8) - 1.0) / 2.0))
+    assert hw < uncapped
+    assert hw == max(info["phys_min"], min(uncapped, budget))
+
+    # When even the broad floor exceeds the quality budget the minimum
+    # re-anchors to 1.5*FWHM_conv (the transform core).
+    hw, info = auto_kernel_half_width(
+        30.0, 2.0, multiplier=2.5, n_constraints=5
+    )
+    assert info["phys_min"] == int(np.ceil(1.5 * info["fwhm_conv"]))
+    assert hw >= info["phys_min"]
+
+    # Clamps (undersampled boost disabled to isolate the low clamp).
+    hw, _ = auto_kernel_half_width(
+        2.0, 2.0, hw_min=3, hw_max=50, undersampled_fwhm_threshold=0.0
+    )
+    assert hw == 3
+    hw, _ = auto_kernel_half_width(80.0, 2.0, multiplier=5.0, hw_max=50)
+    assert hw == 50
+
+
+def test_resolve_forceconv_convolves_the_narrower_image():
+    from autophot.subtraction._kernel_size import resolve_forceconv
+
+    # AUTO: convolve the narrower PSF up to the broader one (SFFT's own
+    # ConvdSide convention); equal FWHMs keep the REF convention.
+    assert resolve_forceconv("AUTO", 3.0, 6.0)[0] == "SCI"
+    assert resolve_forceconv("AUTO", 6.0, 3.0)[0] == "REF"
+    assert resolve_forceconv("AUTO", 5.0, 5.0)[0] == "REF"
+
+    # The deconvolution veto covers explicit directions too: a REF
+    # request when the template is broader must flip to SCI (and note it).
+    d, note = resolve_forceconv("REF", 3.0, 6.0)
+    assert d == "SCI" and note and "sharpen" in note
+    d, note = resolve_forceconv("SCI", 6.0, 3.0)
+    assert d == "REF" and note and "sharpen" in note
+
+    # Well-posed explicit requests stand.
+    d, note = resolve_forceconv("REF", 6.0, 3.0)
+    assert d == "REF" and note is None
+    d, note = resolve_forceconv("SCI", 3.0, 6.0)
+    assert d == "SCI" and note is None
 
 
 def test_compact_core_dipole_mask_finds_local_shift_artifact():
@@ -2677,3 +2749,162 @@ class TestSuppliedNoiseMap:
         assert _supplied_noise_map(p, 2.0, "science") is None
         assert _supplied_noise_map(p, 0.0, "science") is None
         assert _supplied_noise_map(p, np.nan, "science") is None
+
+
+class TestSfftEndToEnd:
+    """End-to-end SFFT subtraction on a synthetic pair with known PSFs.
+
+    Exercises the real SFFT stack (SExtractor detection, ESP kernel solve,
+    difference production) so that header metrics and recovered flux can be
+    checked against injected truth.  Requires sfft and the ``sex`` binary;
+    skipped otherwise.
+    """
+
+    @staticmethod
+    def _write_pair(tmp_path, fwhm_ref, fwhm_sci):
+        H, W = 180, 240
+        yy, xx = np.mgrid[0:H, 0:W]
+        pos = np.array(
+            [(ix, iy) for iy in range(12, H - 12, 36) for ix in range(12, W - 12, 34)]
+        )
+
+        def make(seed, fwhm):
+            rng = np.random.default_rng(seed)
+            img = rng.normal(0.0, 7.0, (H, W))
+            s = fwhm / 2.3548
+            for ix, iy in pos:
+                img += 5000.0 * np.exp(-((xx - ix) ** 2 + (yy - iy) ** 2) / (2 * s * s))
+            return img
+
+        ref = make(11, fwhm_ref)
+        sci = make(22, fwhm_sci)
+        transient = (120.0, 90.0)
+        s = fwhm_sci / 2.3548
+        sci += 8000.0 * np.exp(
+            -((xx - transient[0]) ** 2 + (yy - transient[1]) ** 2) / (2 * s * s)
+        )
+
+        def write(path, data, fwhm):
+            hdr = fits.Header({"FWHM": fwhm, "GAIN": 1.0, "SATURATE": 1e10})
+            fits.writeto(path, data, hdr)
+
+        sci_path = tmp_path / "sci.fits"
+        ref_path = tmp_path / "ref.fits"
+        write(sci_path, sci, fwhm_sci)
+        write(ref_path, ref, fwhm_ref)
+        return sci_path, ref_path, pos, transient
+
+    @staticmethod
+    def _run_and_verify(tmp_path, fwhm_ref, fwhm_sci, expected_convd):
+        pytest.importorskip("sfft")
+        if shutil.which("sex") is None:
+            pytest.skip("SExtractor binary 'sex' not on PATH")
+
+        sci_path, ref_path, pos, transient = TestSfftEndToEnd._write_pair(
+            tmp_path, fwhm_ref, fwhm_sci
+        )
+        diff_path = tmp_path / "diff.fits"
+        script = ROOT / "autophot" / "subtraction" / "run_sfft.py"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "-sci",
+                str(sci_path),
+                "-ref",
+                str(ref_path),
+                "-diff",
+                str(diff_path),
+                "-kernel_half_width",
+                "9",
+                "-num_threads",
+                "2",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            cwd=str(tmp_path),
+        )
+        assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
+        assert diff_path.exists()
+
+        hdr = fits.getheader(diff_path)
+        assert hdr["CONVD"] == expected_convd
+        # Kernel flux scaling should match the PSF area transform
+        # (broader/narrower)^2 regardless of which side is convolved.
+        broad, narrow = max(fwhm_sci, fwhm_ref), min(fwhm_sci, fwhm_ref)
+        assert hdr["FSCAL_CONV"] == pytest.approx((broad / narrow) ** 2, rel=0.15)
+        assert hdr["NKERSRC"] >= 15
+        for key in ("KERNOISE", "KERNEG", "KEREDGE", "KERCOH"):
+            assert key in hdr
+
+        diff = fits.getdata(diff_path)
+        # Injected transient must survive subtraction at ~full flux.
+        tx, ty = int(transient[0]), int(transient[1])
+        stamp = diff[ty - 3 : ty + 4, tx - 3 : tx + 4]
+        assert np.nanmax(stamp) > 0.85 * 8000.0
+        assert np.nanmax(stamp) < 1.30 * 8000.0
+        # Stellar positions subtract to a few sigma of the background noise.
+        res = []
+        for x, y in pos:
+            xi, yi = int(round(x)), int(round(y))
+            res.append(np.nanmax(np.abs(diff[yi - 2 : yi + 3, xi - 2 : xi + 3])))
+        assert np.median(res) < 8.0 * np.nanstd(diff[160:178, 200:238])
+        return hdr
+
+    @pytest.mark.slow
+    def test_sfft_recovers_injected_transient(self, tmp_path):
+        # REF is narrower (3 < 5 pix): it must be the convolved side.
+        hdr = self._run_and_verify(tmp_path, 3.0, 5.0, "REF")
+        assert hdr["FORCECON"] == "REF"
+
+    @pytest.mark.slow
+    def test_sfft_convolves_sci_when_narrower(self, tmp_path):
+        # SCI is narrower (3 < 5 pix): AUTO must convolve SCI, never
+        # deconvolve REF.
+        hdr = self._run_and_verify(tmp_path, 5.0, 3.0, "SCI")
+        assert hdr["FORCECON"] == "SCI"
+
+
+class TestSfftHoldoutSplit:
+    """The retry-adoption gates must evaluate residuals on sources the
+    kernel was not fit to; the split must be deterministic, spatially
+    spread, and safe on small fields."""
+
+    def _srcs(self, n):
+        return [{"x": float(i * 7), "y": float(50 + (i % 3))} for i in range(n)]
+
+    def test_split_reserves_spread_subset(self):
+        from autophot.subtraction.templates import _sfft_holdout_split
+
+        fit, hold = _sfft_holdout_split(self._srcs(30), frac=0.2)
+        assert len(hold) >= 3
+        assert len(fit) == 30 - len(hold)
+        # no overlap, union covers all sources
+        hx = {s["x"] for s in hold}
+        assert all(s["x"] not in hx for s in fit)
+        # held-out sources are spread across x, not clustered
+        xs = sorted(s["x"] for s in hold)
+        assert xs[-1] - xs[0] > 0.6 * (29 * 7)
+
+    def test_small_field_disables_holdout(self):
+        from autophot.subtraction.templates import _sfft_holdout_split
+
+        srcs = self._srcs(6)
+        fit, hold = _sfft_holdout_split(srcs, frac=0.2, fit_min=5, holdout_min=3)
+        assert fit == srcs and hold == []
+
+    def test_zero_frac_is_noop(self):
+        from autophot.subtraction.templates import _sfft_holdout_split
+
+        srcs = self._srcs(20)
+        fit, hold = _sfft_holdout_split(srcs, frac=0.0)
+        assert fit == srcs and hold == []
+
+    def test_tuple_sources_and_determinism(self):
+        from autophot.subtraction.templates import _sfft_holdout_split
+
+        srcs = [(float(i * 11), float(i % 5)) for i in range(40)]
+        f1, h1 = _sfft_holdout_split(srcs, frac=0.25)
+        f2, h2 = _sfft_holdout_split(list(srcs), frac=0.25)
+        assert h1 == h2 and f1 == f2
