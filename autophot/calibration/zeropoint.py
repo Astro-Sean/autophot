@@ -643,6 +643,24 @@ class Zeropoint:
             & np.isfinite(catmag_err)
             & (catmag_err > 0)
         )
+
+        # Minimum S/N floor against positive-flux selection bias.  Near the
+        # detection floor, calibrators enter the fit preferentially on
+        # positive noise fluctuations (the downward-fluctuated ones fail
+        # flux > 0), so their measured fluxes are biased high and the
+        # recovered zeropoint biased with them.  Injection tests measure
+        # the dose response: +0.09 mag at S/N 2-5, +0.026 at 5-8, +0.009 at
+        # 8-12, <0.005 beyond S/N 10 - the bias is not a scatter property
+        # and no downstream fit machinery can see it, so it must be
+        # excluded here.  tests/test_injection_recovery.py and
+        # tests/test_zeropoint_injection.py pin the evidence.
+        _zp_cfg = self.input_yaml.get("zeropoint", {}) or {}
+        _min_snr = float(_zp_cfg.get("min_calibrator_snr", 10.0) or 0.0)
+        if _min_snr > 0:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                _snr = flux / flux_err
+            vmask &= np.isfinite(_snr) & (_snr >= _min_snr)
+
         if vmask.sum() < 2:
             logger.warning(
                 "%s: only %s valid sources; skipping model fit.",
@@ -1595,6 +1613,48 @@ class Zeropoint:
         # Under-dispersed formal errors would deflate the positional
         # covariance, so the scale is floored at chi2/dof = 1.
         sigma2 = max(chi2_after / dof, 1.0)
+
+        # Held-out validation of the variance scale.  chi2_after is
+        # computed on the same clipped inliers that set both the fit and
+        # the clip gate, so it is pinned toward dof by construction and
+        # cannot diagnose an honestly wrong error model.  Split the
+        # inliers in spatial halves, fit each half independently, and
+        # evaluate chi2 of the opposite half: those points neither fit
+        # nor clipped the surface, so their chi2 is an honest test of
+        # the variance.  Requires enough inliers to fit both halves.
+        n_in = int(keep.sum())
+        if n_in >= 2 * (ncoeff + 2):
+            idx_in = np.flatnonzero(keep)
+            order_xy = np.argsort(xp[idx_in] + yp[idx_in])
+            half_a = idx_in[order_xy[::2]]
+            half_b = idx_in[order_xy[1::2]]
+            chi2_holdout = 0.0
+            dof_holdout = 0
+            for fit_half, test_half in ((half_a, half_b), (half_b, half_a)):
+                Af = A[fit_half] * np.sqrt(w[fit_half])[:, None]
+                rf = r[fit_half] * np.sqrt(w[fit_half])
+                try:
+                    coef_h, _, _, _ = np.linalg.lstsq(Af, rf, rcond=None)
+                except np.linalg.LinAlgError:
+                    continue
+                r_test = r[test_half] - A[test_half] @ coef_h
+                chi2_holdout += float(np.sum(w[test_half] * r_test**2))
+                dof_holdout += len(test_half)
+            if dof_holdout > ncoeff:
+                chi2_ho_dof = chi2_holdout / max(1, dof_holdout - ncoeff)
+                # The held-out chi2 includes genuine prediction variance
+                # (the half-fit is noisier than the full fit), so treat
+                # it as a floor rather than a replacement: it can only
+                # inflate sigma2 beyond the in-sample estimate, never
+                # shrink it.
+                if chi2_ho_dof > sigma2:
+                    logger.debug(
+                        "spatial ZP: held-out chi2/dof %.2f exceeds "
+                        "in-sample %.2f; inflating covariance scale",
+                        chi2_ho_dof,
+                        sigma2,
+                    )
+                    sigma2 = chi2_ho_dof
         try:
             cov = np.linalg.inv(Aw.T @ Aw) * sigma2
         except np.linalg.LinAlgError:
