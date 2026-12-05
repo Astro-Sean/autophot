@@ -219,6 +219,10 @@ from ..core.log_format import (
     reset_run_state,
     run_header,
 )
+from ..core.quality_flags import (
+    QualityFlag,
+    aggregate_epoch_flags,
+)
 
 # Clamp third-party chatter before the heavy imports below trigger it
 # (arviz backend detection via emcee in photometry.psf, reproject/dask
@@ -851,7 +855,8 @@ def _header_numeric_value(cfg_value, header):
     Resolve a telescope.yml keyword entry to a numeric value, or None.
 
     The entry is either a FITS keyword name ('RDNOISE') or a numeric literal
-    ('8.2' / 8.2) - check.py accepts both at the confirmation prompts. Returns
+    ('8.2' / 8.2) - autophot-inspect-telescope accepts both at the confirmation
+    prompts. Returns
     None when there is nothing usable: unknown keyword, non-numeric literal,
     or a header value that is not a number (MaxIm writes junk strings into
     RDNOISE/SATURATE on some cameras).
@@ -1966,8 +1971,21 @@ def run_photometry():
     start = time.time()
     start_mem = _process_memory_gb()
 
-    # Keep Astropy warnings out of the log.
-    warnings.filterwarnings("ignore", category=AstropyWarning, append=True)
+    # Astropy warnings stay off the console but are preserved in the
+    # per-image log: a bare "ignore" filter would drop them everywhere,
+    # hiding which FITS cards were silently fixed.
+    _prev_showwarning = warnings.showwarning
+
+    def _showwarning(message, category, filename, lineno, file=None, line=None):
+        if issubclass(category, AstropyWarning):
+            logging.getLogger("py.warnings").debug(
+                "%s:%d: %s: %s", filename, lineno, category.__name__, message
+            )
+            return
+        _prev_showwarning(message, category, filename, lineno, file, line)
+
+    warnings.showwarning = _showwarning
+    warnings.filterwarnings("default", category=AstropyWarning, append=True)
 
     try:
         with open(input_yaml_loc, "r") as file:
@@ -2526,7 +2544,7 @@ def run_photometry():
         if telescope_config is None:
             raise ValueError(
                 f"No telescope.yml entry found for telescope '{telescope}' and instrument '{instrument}'. "
-                f"Please add an entry to telescope.yml or use check.py to build the database. "
+                f"Please add an entry to telescope.yml or run `autophot-inspect-telescope` to build the database. "
                 f"Supported telescopes/instruments can be found in telescope.yml."
             )
 
@@ -4328,7 +4346,16 @@ def run_photometry():
         defects_mask = np.asarray(result["defects_mask"], dtype=bool)
         hardware_defects_mask = np.asarray(result["hardware_defects_mask"], dtype=bool)
         maximask_spike_mask = result.get("maximask_spike_mask")
+        background_fallback = bool(result.get("background_fallback"))
         del result
+
+        if background_fallback:
+            logging.warning(
+                "Background mesh fit failed on this image; a flat global-median "
+                "surface was subtracted and the RMS map is a single constant. "
+                "Per-pixel error models and detection thresholds on this frame "
+                "are approximate - inspect masked fraction and residuals."
+            )
 
         # OR the cosmic-ray defect mask (flagged pixels + small margin) into
         # the hardware defects mask so that downstream photometry (aperture,
@@ -4383,12 +4410,17 @@ def run_photometry():
 
         safe_fits_write(fpath, image, header)
         # Weight-map filename convention: '.weight' inserted before the suffix.
+        # External consumers (HOTPANTS -ini, SFFT/ZOGY internals, SExtractor
+        # MAP_RMS) read this map as delivered: it is per-pixel scatter of
+        # possibly resampled, noise-correlated data - not independent-pixel
+        # variance.  The pipeline's own error inflation (empirical noise
+        # factor, DIFFAINF) is applied to photometric errors, not to this file.
         base, ext = os.path.splitext(fpath)
         weight_fpath = f"{base}.weight{ext}"
         weight_header = header.copy()
         weight_header["MAPTYPE"] = (
             "RMS",
-            "RMS sigma map (ADU)",
+            "per-pixel sigma (ADU); scatter of possibly correlated data",
         )
         safe_fits_write(weight_fpath, background_rms, weight_header)
         # Stage-closing summary for the masked background pass.
@@ -4914,6 +4946,11 @@ def run_photometry():
                 result["hardware_defects_mask"], dtype=bool
             )
             maximask_spike_mask = result.get("maximask_spike_mask")
+            if bool(result.get("background_fallback")):
+                logging.warning(
+                    "Background mesh fit failed on the resampled image; "
+                    "flat global-median fallback applied."
+                )
             del result
 
             # Re-apply cosmic ray defect mask to the new hardware defects
@@ -4935,12 +4972,14 @@ def run_photometry():
                 background_rms = _folded
 
         # Weight-map filename convention: '.weight' inserted before the suffix.
+        # Same caveat as the earlier write: per-pixel scatter of possibly
+        # correlated data, delivered raw to external consumers.
         base, ext = os.path.splitext(fpath)
         weight_fpath = f"{base}.weight{ext}"
         weight_header = header.copy()
         weight_header["MAPTYPE"] = (
             "RMS",
-            "RMS sigma map (ADU)",
+            "per-pixel sigma (ADU); scatter of possibly correlated data",
         )
         safe_fits_write(weight_fpath, background_rms, weight_header)
         # Stage-closing summary for the calibration stage.
@@ -7404,7 +7443,14 @@ def run_photometry():
             n_segments = 1
         elif not apply_colorterms:
             logging.info(
-                "Color term correction disabled (photometry.apply_colorterms=False)."
+                "Color term correction disabled (photometry.apply_colorterms=False); "
+                "the zeropoint is anchored to the field-star locus. For targets whose "
+                "SED differs from that locus (e.g. hot/emission-line transients), "
+                "magnitudes carry an unmodelled bandpass term C*(color_target - "
+                "color_locus) that is time-variable as the target color evolves - "
+                "use catalog.transmission_curve_map (Gaia XP through the measured "
+                "bandpass) or an external S-correction for publication-critical "
+                "absolute photometry."
             )
             ImageColorTerm, ImageColorTermError = None, None
             color_coeffs, color_coeff_errors = None, None
@@ -14342,6 +14388,22 @@ def run_photometry():
             except Exception as _tmd_exc:
                 logging.warning("Target mask diagnostics failed: %s", _tmd_exc)
 
+        # The subtraction mask-builder drops the whole dilated saturated
+        # component containing a target (keeps it unmasked so the transient
+        # is not erased); such epochs carry residual contamination risk that
+        # the finite-pixel checks above cannot see.
+        _mask_drops = input_yaml.get("subtraction_target_mask_drops") or []
+        if _mask_drops and "target_on_dropped_mask_component" not in (
+            _target_phot_flags or []
+        ):
+            _target_phot_flags.append("target_on_dropped_mask_component")
+            logging.warning(
+                "Target lies inside a saturated component that was left "
+                "unmasked to preserve it (%d component(s)); this epoch may "
+                "carry residual contamination (flagged in output).",
+                len(_mask_drops),
+            )
+
         # Centroid-refinement box: ~1xFWHM, forced odd for a central pixel.
         boxsize = int(np.ceil(ImageFWHM))
         if boxsize % 2 == 0:
@@ -15576,6 +15638,56 @@ def run_photometry():
                                 float(_tsy),
                                 _sv,
                             )
+                            # Same verdict as the scalar-path footprint
+                            # check below: extrapolated ZP is not
+                            # trustworthy at the target position.
+                            _zp_info.setdefault(
+                                "reliability_flags", []
+                            ).append(
+                                "target outside spatial ZP calibrator "
+                                "footprint: applied surface correction "
+                                "is an extrapolation"
+                            )
+                            _zp_info["reliable"] = False
+                # Scalar-path footprint check: the field-mean ZP is only
+                # constrained where inlier calibrators exist.  A target
+                # outside that box gets an extrapolated ZP; flag it rather
+                # than inflating the error (the bias size is unknown).
+                _fp = _zp_info.get("zp_calibrator_footprint")
+                if isinstance(_fp, (list, tuple)) and len(_fp) == 4:
+                    _fpx_ok = all(np.isfinite(float(v)) for v in _fp)
+                    _ftx = input_yaml.get("target_x_pix")
+                    _fty = input_yaml.get("target_y_pix")
+                    if (
+                        _fpx_ok
+                        and _ftx is not None
+                        and _fty is not None
+                        and np.isfinite(float(_ftx))
+                        and np.isfinite(float(_fty))
+                        and not (
+                            _fp[0] - 1e-6 <= float(_ftx) <= _fp[1] + 1e-6
+                            and _fp[2] - 1e-6 <= float(_fty) <= _fp[3] + 1e-6
+                        )
+                    ):
+                        logging.warning(
+                            "%s: target (%.1f, %.1f) lies outside the inlier "
+                            "calibrator footprint x=[%.1f, %.1f] "
+                            "y=[%.1f, %.1f]; the field-mean zeropoint is an "
+                            "extrapolation at the target position.",
+                            method,
+                            float(_ftx),
+                            float(_fty),
+                            float(_fp[0]),
+                            float(_fp[1]),
+                            float(_fp[2]),
+                            float(_fp[3]),
+                        )
+                        _zp_info.setdefault("reliability_flags", []).append(
+                            "target outside inlier calibrator footprint: "
+                            "field-mean ZP extrapolated"
+                        )
+                        _zp_info["reliable"] = False
+
                 # Rescaled diff aperture: inst_AP encloses a different PSF
                 # fraction than the science aperture ZP_AP was fitted on.
                 # The residual bridges the two so inst + ZP stays on the
@@ -16122,13 +16234,122 @@ def run_photometry():
                     # occupies the pixel and injecting there would measure
                     # stacked sources, not depth.  Sub-threshold flux
                     # (including negative S/N) is the case the stream is for.
+                    # The classification must be the pipeline's REAL
+                    # detection decision, not the raw S/N: the AP/matched-
+                    # filter rescue branches can promote a sub-threshold
+                    # source to a detection (injecting on top of it would
+                    # measure a divergent "additional flux to trip the
+                    # gate", reported as a spuriously deep limit), and the
+                    # vetoes demote marginal ones the other way.
+                    _lim_inverted = False
                     try:
-                        _lim_target_nondet = bool(
-                            np.isfinite(snr_val)
-                            and float(snr_val) < float(detection_snr_limit)
+                        _lim_snr_ap = float(snr_val)
+                        _lim_snr_psf = np.nan
+                        if (
+                            not do_aperture_ONLY
+                            and "flux_PSF" in TargetPosition.columns
+                            and "flux_PSF_err" in TargetPosition.columns
+                            and np.isfinite(
+                                TargetPosition.at[idx, "flux_PSF_err"]
+                            )
+                            and TargetPosition.at[idx, "flux_PSF_err"] > 0
+                        ):
+                            _lim_snr_psf = float(
+                                np.abs(TargetPosition.at[idx, "flux_PSF"])
+                                / TargetPosition.at[idx, "flux_PSF_err"]
+                            )
+                        _lim_det = {
+                            # Same primary-SNR choice the output dict uses
+                            # below (PSF preferred, AP fallback).
+                            "snr": (
+                                _lim_snr_psf
+                                if np.isfinite(_lim_snr_psf)
+                                else _lim_snr_ap
+                            ),
+                            "snr_ap": _lim_snr_ap,
+                            "separation": (
+                                separation
+                                if "separation" in locals()
+                                else np.nan
+                            ),
+                        }
+                        for _col, _key in (
+                            ("flux_PSF", "flux_psf"),
+                            ("flux_AP", "flux_ap"),
+                            ("reduced_chi2", "reduced_chi2"),
+                            ("prob_detect", "prob_detect"),
+                            ("mf_snr", "mf_snr"),
+                            ("delta_chi2", "delta_chi2"),
+                            ("empirical_p_false", "empirical_p_false"),
+                        ):
+                            if _col in TargetPosition.columns:
+                                _lim_det[_key] = float(
+                                    TargetPosition.at[idx, _col]
+                                )
+                        _lim_inverted = bool(
+                            "_inverted_fit" in TargetPosition.columns
+                            and TargetPosition.at[idx, "_inverted_fit"]
+                        )
+                        _lim_target_nondet = not _decide_detection(
+                            _lim_det,
+                            input_yaml.get("photometry", {}) or {},
+                            float(detection_snr_limit),
+                            bool(do_aperture_ONLY),
+                            _lim_inverted,
                         )
                     except Exception:
-                        _lim_target_nondet = None
+                        try:
+                            _lim_target_nondet = bool(
+                                np.isfinite(snr_val)
+                                and float(snr_val) < float(detection_snr_limit)
+                            )
+                        except Exception:
+                            _lim_target_nondet = None
+                    # Method-matched measured flux at the target pixel
+                    # (e-/s): the residual the target-stream depth must add
+                    # back to its conditional crossing to form the
+                    # total-flux bound.
+                    _lim_rec_method = (
+                        str(lim_cfg.get("recovery_method", "PSF"))
+                        .strip()
+                        .upper()
+                    )
+                    _lim_target_flux = np.nan
+                    _lim_target_flux_err = np.nan
+                    # Inverted-fit epochs carry a deliberately negative
+                    # flux convention; a total-flux bound does not apply.
+                    if not _lim_inverted:
+                        try:
+                            # Keep the residual on the recovery method's
+                            # own flux scale; a mismatched scale is worse
+                            # than no bound (NaN falls back to the
+                            # conditional crossing / control median).
+                            if (
+                                _lim_rec_method in {"PSF", "EMCEE", "MCMC"}
+                                and "flux_PSF" in TargetPosition.columns
+                            ):
+                                _lim_target_flux = float(
+                                    TargetPosition.at[idx, "flux_PSF"]
+                                )
+                                if "flux_PSF_err" in TargetPosition.columns:
+                                    _lim_target_flux_err = float(
+                                        TargetPosition.at[idx, "flux_PSF_err"]
+                                    )
+                            elif (
+                                _lim_rec_method == "AP"
+                                and "flux_AP" in TargetPosition.columns
+                            ):
+                                _lim_target_flux = float(
+                                    TargetPosition.at[idx, "flux_AP"]
+                                )
+                                if "flux_AP_err" in TargetPosition.columns:
+                                    _lim_target_flux_err = float(
+                                        TargetPosition.at[idx, "flux_AP_err"]
+                                    )
+                        except Exception:
+                            _lim_target_flux = np.nan
+                            _lim_target_flux_err = np.nan
+                    _lim_target_snr = float(snr_val) if np.isfinite(snr_val) else np.nan
                     # Injection needs a PSF-shaped stamp even for aperture-only
                     # recovery; when no empirical ePSF was built (build failure
                     # or too few PSF stars), substitute an analytic Moffat at
@@ -16423,6 +16644,9 @@ def run_photometry():
                                         fitted_position=_lim_fitted_position,
                                         mask=_lim_site_mask,
                                         target_is_nondetection=_lim_target_nondet,
+                                        target_flux=_lim_target_flux,
+                                        target_flux_err=_lim_target_flux_err,
+                                        target_snr=_lim_target_snr,
                                     )
                                 )
 
@@ -16487,6 +16711,9 @@ def run_photometry():
                                     fitted_position=_lim_fitted_position,
                                     mask=_lim_site_mask,
                                     target_is_nondetection=_lim_target_nondet,
+                                    target_flux=_lim_target_flux,
+                                    target_flux_err=_lim_target_flux_err,
+                                    target_snr=_lim_target_snr,
                                 )
                                 if isinstance(_lim_details, dict):
                                     InjectedLimit = float(
@@ -16772,11 +16999,13 @@ def run_photometry():
                 "zp_ap_reliable": False,
                 "zp_ap_neff": np.nan,
                 "zp_ap_flags": "",
+                "zp_ap_unassessed": "",
                 "zp_psf": np.nan,
                 "zp_psf_err": np.nan,
                 "zp_psf_reliable": False,
                 "zp_psf_neff": np.nan,
                 "zp_psf_flags": "",
+                "zp_psf_unassessed": "",
                 "zp_ap_psf_offset": np.nan,
                 "zp_ap_psf_offset_err": np.nan,
                 "zp_ref": "",
@@ -17270,15 +17499,31 @@ def run_photometry():
                         # Epoch-level ZP quality: without these columns the
                         # merged lightcurve cannot distinguish a flagged fit
                         # (spatially-correlated calibrators, minority locus)
-                        # from a clean one.
-                        output[f"zp_{m_low}_reliable"] = bool(
-                            image_zeropoint[method].get("reliable", True)
+                        # from a clean one.  A missing "reliable" key means
+                        # the fit never ran the gate: report pessimistically
+                        # rather than claiming a check that did not happen.
+                        _rel = image_zeropoint[method].get("reliable")
+                        output[f"zp_{m_low}_reliable"] = (
+                            bool(_rel) if _rel is not None else False
                         )
                         output[f"zp_{m_low}_neff"] = float(
                             image_zeropoint[method].get("n_eff", np.nan) or np.nan
                         )
-                        output[f"zp_{m_low}_flags"] = "; ".join(
-                            image_zeropoint[method].get("reliability_flags", []) or []
+                        _rel_flags = list(
+                            image_zeropoint[method].get("reliability_flags") or []
+                        )
+                        if _rel is None:
+                            _rel_flags.append("reliability not assessed")
+                        output[f"zp_{m_low}_flags"] = "; ".join(_rel_flags)
+                        # Reliability checks that could not run (e.g.
+                        # too few inliers for the gradient/trend
+                        # diagnostics).  An unrun check is not a pass -
+                        # the coverage gap is surfaced explicitly.
+                        output[f"zp_{m_low}_unassessed"] = "; ".join(
+                            image_zeropoint[method].get(
+                                "checks_unassessed"
+                            )
+                            or []
                         )
                         output[f"color_term_{m_low}"] = image_zeropoint[method].get(
                             "color_term", np.nan
@@ -17286,8 +17531,12 @@ def run_photometry():
                         output[f"color_term_{m_low}_err"] = image_zeropoint[method].get(
                             "color_term_error", np.nan
                         )
-                except Exception:
-                    pass
+                except Exception as _zp_col_exc:
+                    logging.debug(
+                        "Skipping ZP output columns for %s: %s",
+                        method,
+                        _zp_col_exc,
+                    )
 
         # Measured AP-to-PSF flux-scale bridge (shared-inlier median of
         # inst_PSF - inst_AP).  flux_PSF is normalised on the ePSF cutout
@@ -17490,6 +17739,30 @@ def run_photometry():
         except Exception:
             output["limit_consistent"] = np.nan
 
+        # Unified per-epoch quality bitmask (core/quality_flags.py): the
+        # single integer light-curve consumers filter on, aggregating the
+        # fitter flags, mask fractions, and ZP reliability already
+        # recorded in dedicated columns.  Claimed-measurement gates (S/N,
+        # chi2, flux sign) apply only to rows claimed as detections - a
+        # correct upper limit must never read as fatal.  Best-effort: on
+        # failure the column is NaN rather than absent, so its presence is
+        # never mistaken for a clean epoch.
+        try:
+            output["quality_flags"] = int(
+                aggregate_epoch_flags(
+                    output,
+                    fitter_flags=(
+                        TargetPosition.at[idx, "flags"]
+                        if "flags" in TargetPosition.columns
+                        else None
+                    ),
+                    photometry_flags=_target_phot_flags,
+                )
+            )
+        except Exception as _qf_exc:
+            logging.debug("quality_flags aggregation failed: %s", _qf_exc)
+            output["quality_flags"] = np.nan
+
         # Normalise column headers to lowercase for consistent downstream use (lightcurve, etc.).
         output_normalised = {str(k).strip().lower(): v for k, v in output.items()}
 
@@ -17524,6 +17797,7 @@ def run_photometry():
             "target_mask_frac",
             "target_annulus_mask_frac",
             "photometry_flags",
+            "quality_flags",
             # fluxes
             "flux_psf",
             "flux_psf_err",
@@ -17536,12 +17810,14 @@ def run_photometry():
             "zp_psf_reliable",
             "zp_psf_neff",
             "zp_psf_flags",
+            "zp_psf_unassessed",
             "zp_ap",
             "zp_ap_err",
             "zp_ap_nsrc",
             "zp_ap_reliable",
             "zp_ap_neff",
             "zp_ap_flags",
+            "zp_ap_unassessed",
             "zp_ref",
             "magsys",
             # PSF / seeing
@@ -17835,6 +18111,28 @@ def run_photometry():
                         _at_out[f"zp_{_m_low}_nsrc"] = int(
                             image_zeropoint[_method].get("n_sources", 0) or 0
                         )
+                        # The ZP fit is image-level: its reliability verdict
+                        # applies to every target on the frame, so copy the
+                        # same pessimistic contract as the primary row.
+                        _rel_at = image_zeropoint[_method].get("reliable")
+                        _at_out[f"zp_{_m_low}_reliable"] = (
+                            bool(_rel_at) if _rel_at is not None else False
+                        )
+                        _at_out[f"zp_{_m_low}_neff"] = float(
+                            image_zeropoint[_method].get("n_eff", np.nan) or np.nan
+                        )
+                        _at_rel_f = list(
+                            image_zeropoint[_method].get("reliability_flags") or []
+                        )
+                        if _rel_at is None:
+                            _at_rel_f.append("reliability not assessed")
+                        _at_out[f"zp_{_m_low}_flags"] = "; ".join(_at_rel_f)
+                        _at_out[f"zp_{_m_low}_unassessed"] = "; ".join(
+                            image_zeropoint[_method].get(
+                                "checks_unassessed"
+                            )
+                            or []
+                        )
 
                     # Detection flag.  snr_psf is unsigned (|flux|/err), so
                     # a negative dip would otherwise pass the threshold -
@@ -17861,6 +18159,25 @@ def run_photometry():
                         if _matched_filter_rescue(_at_mf_in, _det_cfg_at):
                             _is_det = True
                     _at_out["is_detection"] = _is_det
+                    _at_out["diff_quality"] = str(
+                        input_yaml.get("_sub_diffqual", "") or ""
+                    )
+                    # Same per-epoch verdict contract as the primary row.
+                    try:
+                        _at_out["quality_flags"] = int(
+                            aggregate_epoch_flags(
+                                _at_out,
+                                fitter_flags=_at_row.get("flags", None),
+                                photometry_flags=(),
+                            )
+                        )
+                    except Exception as _at_qf_exc:
+                        logging.debug(
+                            "quality_flags aggregation failed for %s: %s",
+                            _at_name,
+                            _at_qf_exc,
+                        )
+                        _at_out["quality_flags"] = np.nan
                 else:
                     # Target outside image: write NaN row with expected position
                     _at_out["xpix"] = _at_entry["x_pix"]
@@ -17871,6 +18188,7 @@ def run_photometry():
                     _at_out["snr_psf"] = np.nan
                     _at_out["snr_ap"] = np.nan
                     _at_out["is_detection"] = False
+                    _at_out["quality_flags"] = np.nan
 
                 # Normalise and order columns (same schema as primary output)
                 _at_norm = {str(k).strip().lower(): v for k, v in _at_out.items()}
@@ -18198,8 +18516,45 @@ def run_photometry():
             ("AP flux", _fnum(output.get("flux_ap"))),
             ("Reduced chi2", _fnum(output.get("reduced_chi2"), 2)),
             ("Limiting mag", _fnum(output.get("limiting_mag"))),
+            ("Limit consistent", str(output.get("limit_consistent", "-"))),
             ("PSF model", str(output.get("psf_model") or "none")),
             ("Image FWHM", f"{_fnum(output.get('image_fwhm'), 2)} px"),
+        ]
+
+        # Quality verdicts on the card: the calibrated columns stay
+        # populated even when a ZP is flagged, so this row is the only
+        # place the verdict is unmissable.
+        def _zp_rel_tag(m):
+            if not np.isfinite(output.get(f"zp_{m}", np.nan)):
+                return "-"
+            if not output.get(f"zp_{m}_reliable"):
+                return "FLAGGED"
+            # Fully assessed "ok" vs partially assessed "ok (partial)":
+            # zp_*_unassessed lists checks that could not run.
+            return (
+                "ok"
+                if not str(output.get(f"zp_{m}_unassessed") or "").strip()
+                else "ok (partial)"
+            )
+
+        _flag_txt = "; ".join(
+            s
+            for s in (
+                str(output.get("photometry_flags") or ""),
+                "; ".join(
+                    QualityFlag(int(output["quality_flags"])).flag_names()
+                )
+                if np.isfinite(output.get("quality_flags", np.nan))
+                else "",
+            )
+            if s
+        )
+        _res_pairs += [
+            (
+                "ZP reliable",
+                f"PSF {_zp_rel_tag('psf')} / AP {_zp_rel_tag('ap')}",
+            ),
+            ("Flags", _flag_txt or "none"),
         ]
         log_status(ascii_kv("PHOTOMETRY", _res_pairs, framed=True), ui=True)
 
