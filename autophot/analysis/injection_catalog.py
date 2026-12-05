@@ -18,6 +18,10 @@ This catalog can be saved to disk (CSV/FITS) for:
 Scientific motivation:  Without a persistent injection catalog, the
 injection/recovery results cannot be independently verified.  The catalog
 makes the validation reproducible and auditable.
+
+Status: dormant infrastructure.  The injection/recovery code in
+``analysis/limits.py`` does not currently emit this catalog; it is kept
+for a planned audit-trail feature.
 """
 
 from __future__ import annotations
