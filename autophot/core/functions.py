@@ -1351,7 +1351,7 @@ NON_PHOTOMETRIC_FILTER_KEYS = {
 
 # FITS header keywords that can carry the photometric band, in priority
 # order.  Includes ESO HIERARCH names (astropy strips the 'HIERARCH' prefix)
-# and NOT/ALFOSC filter-wheel names.  Single source of truth so check.py,
+# and NOT/ALFOSC filter-wheel names.  Single source of truth so inspect-telescope,
 # prepare.py, main.py and autophot.py do not diverge on which keywords count.
 FILTER_HEADER_CANDIDATES = (
     "FILTER",
@@ -1967,6 +1967,31 @@ def drop_mask_components_at_positions(
     out = mask.copy()
     out[to_drop[lab]] = False
     return out, dropped
+
+
+def contiguous_zero_mask(data, min_block_px=25):
+    """True where an exact-zero pixel belongs to a sizeable contiguous block.
+
+    Resampling/padding writes large connected regions of exact zeros, while
+    a genuine zero-valued pixel on a float image is isolated.  Treating
+    every zero as no-data punches NaN holes into real pixels - especially
+    on integer-quantized frames where sky-level zeros are common - so only
+    zero components of ``min_block_px`` or more are flagged.  This mirrors
+    the largest-zero-block rule the aperture worker applies per aperture.
+    """
+    from scipy.ndimage import label as _ndi_label
+
+    data = np.asarray(data)
+    zero = np.isfinite(data) & (data == 0)
+    if not zero.any():
+        return np.zeros(data.shape, dtype=bool)
+    lab, n_lab = _ndi_label(zero)
+    if n_lab == 0:
+        return np.zeros(data.shape, dtype=bool)
+    sizes = np.bincount(lab.ravel(), minlength=n_lab + 1)
+    big = np.zeros(n_lab + 1, dtype=bool)
+    big[1:] = sizes[1:] >= int(min_block_px)
+    return big[lab]
 
 
 def set_size(width, aspect=1, fraction=1):
