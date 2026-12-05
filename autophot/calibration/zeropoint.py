@@ -710,6 +710,35 @@ class Zeropoint:
             clean_catalog[use_filter], errors="coerce"
         ).to_numpy(dtype=float)
         ok = np.isfinite(flux) & (flux > 0) & np.isfinite(catmag)
+
+        # Apply the same min_calibrator_snr gate as _finite_vmask: this
+        # path exists for sparse fields, which are exactly the shallow
+        # fields where the positive-fluctuation selection bias the gate
+        # excludes would otherwise slip back in.
+        ecol = f"flux_{flux_type}_err"
+        _min_snr = float(
+            (self.input_yaml.get("zeropoint", {}) or {}).get(
+                "min_calibrator_snr", 10.0
+            )
+            or 0.0
+        )
+        _relaxed = False
+        if _min_snr > 0 and ecol in clean_catalog.columns:
+            flux_err = pd.to_numeric(
+                clean_catalog[ecol], errors="coerce"
+            ).to_numpy(dtype=float)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                _snr = flux / flux_err
+            ok_gated = ok & np.isfinite(_snr) & (_snr >= _min_snr)
+            if np.any(ok_gated):
+                ok = ok_gated
+            elif np.any(ok):
+                # Gating would leave no calibrator at all: keep the
+                # sources (a biased-but-finite sparse ZP beats no ZP on
+                # single-calibrator fields) but flag the relaxation so
+                # the bias is visible downstream instead of silent.
+                _relaxed = True
+
         if not np.any(ok):
             return None, None
         entry = (
@@ -720,6 +749,21 @@ class Zeropoint:
         )
         if not np.isfinite(entry.get("zeropoint", np.nan)):
             return None, None
+        if _relaxed:
+            logger.warning(
+                "Sparse-field %s zeropoint anchored on calibrators below "
+                "min_calibrator_snr=%.1f (gate relaxed: no surviving "
+                "calibrator otherwise) - expect the documented low-S/N "
+                "selection bias (~+0.03-0.09 mag) on this zeropoint.",
+                flux_type,
+                _min_snr,
+            )
+            flags = list(entry.get("reliability_flags") or [])
+            flags.append(
+                f"snr gate relaxed: all calibrators below S/N {_min_snr:g}"
+            )
+            entry["reliability_flags"] = flags
+            entry["reliable"] = False
         return entry, ok
 
     # -----------------------------------------------------------------------
