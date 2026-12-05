@@ -230,6 +230,12 @@ class TestChi2Shift:
         monkeypatch.setattr(
             templates, "compute_alignment_rms", lambda *a, **k: None
         )
+        # The unverified-commit discrimination is exercised separately in
+        # TestUnverifiedCommit; stub it so this test stays about mask
+        # propagation on synthetic noise fields.
+        monkeypatch.setattr(
+            templates, "_unverified_commit_reason", lambda *a, **k: None
+        )
 
         sci_p, tpl_p, sci, tpl, _ = fits_pair
         tpl[:10, :10] = np.nan  # chip-gap-style invalid corner
@@ -776,3 +782,151 @@ class TestSpalipyTargetQuadFlux:
         assert stats["worst"]["n"] == 4
         assert stats["worst"]["median"] == pytest.approx(1.0)
         assert len(stats["per_target"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# Unverified-commit discrimination: unmeasurable vs unmatchable
+# ---------------------------------------------------------------------------
+
+
+def _star_field(positions, n=96, sky=100.0):
+    """Deterministic field: one bright pixel per listed position."""
+    img = np.full((n, n), sky, dtype=np.float64)
+    for x, y in positions:
+        img[int(round(y)), int(round(x))] += 5000.0
+    return img
+
+
+def _peak_detect(data, **kw):
+    """Content-based stand-in for _detect_sextractor_sources returning the
+    >10-sigma bright-pixel positions, so tests stay deterministic without
+    the SExtractor binary."""
+    d = np.asarray(data, float)
+    thr = float(np.nanmedian(d)) + 10.0 * float(np.nanstd(d))
+    ys, xs = np.where(d > thr)
+    if len(xs) == 0:
+        return (None, None, None)
+    return (np.column_stack([xs, ys]).astype(float), None, None)
+
+
+class TestUnverifiedCommit:
+    """Sources that exist but cannot be matched under the committed
+    registration are evidence of misregistration, not absence of evidence:
+    'unverified' must reject them rather than commit."""
+
+    _sci_xy = np.array(
+        [[10.0, 10.0], [40, 10], [70, 10], [10, 40], [40, 40], [70, 40]]
+    )
+
+    def test_unmatchable_mutual_zero_rejects(self, monkeypatch):
+        sci = _star_field(self._sci_xy)
+        ref = _star_field(self._sci_xy + [20.0, 0.0])
+        monkeypatch.setattr(
+            templates, "_detect_sextractor_sources", _peak_detect
+        )
+        reason = templates._unverified_commit_reason(sci, ref, 3.0, {})
+        assert reason is not None
+        assert "unmatchable" in reason
+
+    def test_matched_catalogs_accept(self, monkeypatch):
+        sci = _star_field(self._sci_xy)
+        ref = _star_field(self._sci_xy + 0.3)
+        monkeypatch.setattr(
+            templates, "_detect_sextractor_sources", _peak_detect
+        )
+        assert (
+            templates._unverified_commit_reason(sci, ref, 3.0, {}) is None
+        )
+
+    def test_unmatchable_can_be_disabled(self, monkeypatch):
+        sci = _star_field(self._sci_xy)
+        ref = _star_field(self._sci_xy + [20.0, 0.0])
+        monkeypatch.setattr(
+            templates, "_detect_sextractor_sources", _peak_detect
+        )
+        iy = {"template_subtraction": {"alignment_reject_unmatchable": False}}
+        assert templates._unverified_commit_reason(sci, ref, 3.0, iy) is None
+
+    def test_phase_bound_rejects_gross_shift(self, monkeypatch):
+        """No sources to match, but a verified bulk translation above the
+        cap is still positive evidence of misregistration."""
+        monkeypatch.setattr(
+            templates,
+            "_detect_sextractor_sources",
+            lambda *a, **k: (None, None, None),
+        )
+        monkeypatch.setattr(
+            templates,
+            "_zogy_residual_shift",
+            lambda *a, **k: (0.0, 0.0, {"applied": True, "magnitude": 19.0}),
+        )
+        reason = templates._unverified_commit_reason(
+            _star_field(self._sci_xy[:2]),
+            _star_field(self._sci_xy[:2]),
+            3.0,
+            {},
+        )
+        assert reason is not None and "phase" in reason
+
+    def test_phase_bound_inconclusive_accepts(self, monkeypatch):
+        """A spurious cross-power peak (applied=False) is inconclusive, not
+        evidence - source-free fields keep the old fallback behaviour."""
+        monkeypatch.setattr(
+            templates,
+            "_detect_sextractor_sources",
+            lambda *a, **k: (None, None, None),
+        )
+        monkeypatch.setattr(
+            templates,
+            "_zogy_residual_shift",
+            lambda *a, **k: (
+                0.0,
+                0.0,
+                {
+                    "applied": False,
+                    "magnitude": 30.0,
+                    "reason": "correction did not verify",
+                },
+            ),
+        )
+        assert (
+            templates._unverified_commit_reason(
+                _star_field(self._sci_xy[:2]),
+                _star_field(self._sci_xy[:2]),
+                3.0,
+                {},
+            )
+            is None
+        )
+
+    def test_unmatchable_commits_nothing_end_to_end(
+        self, tmp_path, monkeypatch
+    ):
+        """End-to-end: an unverified product whose detected sources cannot
+        be reconciled must fail the cascade, not be subtracted."""
+        _disable_all_backends(monkeypatch)
+        _fake_imgreg(monkeypatch, xoff=2.0, yoff=1.0)
+        monkeypatch.setattr(
+            templates, "compute_alignment_rms", lambda *a, **k: None
+        )
+        monkeypatch.setattr(
+            templates, "_detect_sextractor_sources", _peak_detect
+        )
+
+        sci = _star_field(self._sci_xy)
+        tpl = np.roll(sci, 20, axis=1)  # committed registration is 20 px off
+        hdr = _tan_header(150.0, 20.0, nx=96)
+        sci_p = tmp_path / "sci.fits"
+        tpl_p = tmp_path / "tpl.fits"
+        _write_fits(sci_p, sci, hdr)
+        _write_fits(tpl_p, tpl, hdr)
+
+        res = _templates_obj().align(
+            scienceFpath=str(sci_p),
+            templateFpath=str(tpl_p),
+            method="spalipy",
+        )
+        assert res.success is False
+        assert res.quality == "fail"
+        rec = json.loads((tmp_path / "Alignment_sci.json").read_text())
+        assert all(a["success"] is False for a in rec["attempts"])
