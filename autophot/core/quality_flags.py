@@ -18,7 +18,9 @@ measurement quality without parsing multiple independent flag systems.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from enum import IntFlag, auto
+from typing import Iterable, Optional
 
 
 class QualityFlag(IntFlag):
@@ -60,9 +62,11 @@ class QualityFlag(IntFlag):
     POSTERIOR_DEGENERACY = 1 << 25    # Strong parameter degeneracy detected
 
     # ---- Pipeline / calibration (0x1000000+) ----
-    NO_ZEROPPOINT = 1 << 26           # No zeropoint available
-    ZEROPPOINT_FEW_STARS = 1 << 27    # Too few stars for zeropoint
-    ALIGNMENT_POOR = 1 << 30          # Template alignment quality poor
+    NO_ZEROPOINT = 1 << 26            # No zeropoint available
+    ZEROPOINT_FEW_STARS = 1 << 27     # Too few stars for zeropoint
+    ZP_UNRELIABLE = 1 << 28           # Zeropoint fit flagged unreliable
+    ZP_UNASSESSED = 1 << 29           # Some ZP reliability checks could not run
+    ALIGNMENT_POOR = 1 << 30          # Template/difference-image quality poor
     # Bit 31 reserved (sign bit in some contexts)
 
     # ---- Convenience groupings ----
@@ -95,8 +99,10 @@ class QualityFlag(IntFlag):
             | cls.CROWDED
             | cls.MCMC_FALLBACK
             | cls.POSTERIOR_DEGENERACY
-            | cls.NO_ZEROPPOINT
-            | cls.ZEROPPOINT_FEW_STARS
+            | cls.NO_ZEROPOINT
+            | cls.ZEROPOINT_FEW_STARS
+            | cls.ZP_UNRELIABLE
+            | cls.ZP_UNASSESSED
             | cls.ALIGNMENT_POOR
         )
 
@@ -234,3 +240,97 @@ def from_mcmc_diagnostics(
 
 
 import numpy as np  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Per-epoch aggregation
+# ---------------------------------------------------------------------------
+
+def _coerce_float(value) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return np.nan
+
+
+def aggregate_epoch_flags(
+    out: Mapping,
+    *,
+    fitter_flags: Optional[int] = None,
+    photometry_flags: Iterable[str] = (),
+) -> "QualityFlag":
+    """Combine per-epoch verdicts into a single ``QualityFlag`` bitmask.
+
+    Gates fall into two classes:
+
+    - ``claimed-measurement gates`` (``LOW_SN``, ``SUSPICIOUS_RESIDUALS``,
+      ``NEGATIVE_FLUX``): applied only when ``out["is_detection"]`` is
+      true.  On non-detections the product is the limiting magnitude, not
+      the flux; a low or negative forced flux there is the expected noise
+      realisation, not a defect - flagging it would mark routine upper
+      limits as fatal and teach consumers to drop the designed product.
+    - ``structural gates`` (fitter flags, mask fraction, background,
+      zeropoint availability/reliability, subtraction quality): applied
+      to every row, because they compromise the upper limit as much as a
+      detection.
+
+    Missing inputs are skipped (that aspect cannot be assessed); present
+    but non-finite inputs keep the pessimistic semantics inside the
+    ``from_*`` helpers.
+    """
+    qf = QualityFlag.OK
+
+    if fitter_flags is not None:
+        try:
+            qf |= from_photutils_flags(int(fitter_flags))
+        except (TypeError, ValueError):
+            pass
+
+    if out.get("is_detection"):
+        try:
+            thr = float(out.get("threshold", 3.0))
+        except (TypeError, ValueError):
+            thr = 3.0
+        if not np.isfinite(thr):
+            thr = 3.0
+        qf |= from_snr(
+            _coerce_float(out.get("snr")), detection_limit=thr
+        )
+        chi2 = _coerce_float(out.get("reduced_chi2"))
+        # Only gate on chi2 when an LSQ chi2 exists: the MCMC/Poisson
+        # fitters legitimately produce no LSQ metrics.
+        if np.isfinite(chi2):
+            qf |= from_chi2(chi2)
+        for fc in ("flux_psf", "flux_ap"):
+            fv = _coerce_float(out.get(fc))
+            if np.isfinite(fv) and fv <= 0:
+                qf |= QualityFlag.NEGATIVE_FLUX
+                break
+
+    tmf = _coerce_float(out.get("target_mask_frac"))
+    if np.isfinite(tmf) and tmf > 0.2:
+        qf |= QualityFlag.HIGH_MASK_FRACTION
+    if "target_annulus_mask_gt50" in set(photometry_flags or ()):
+        qf |= QualityFlag.BAD_BACKGROUND
+    zp_finite = any(
+        np.isfinite(_coerce_float(out.get(zk))) for zk in ("zp_psf", "zp_ap")
+    )
+    if not zp_finite:
+        qf |= QualityFlag.NO_ZEROPOINT
+    else:
+        if not any(
+            out.get(zr) == True
+            for zr in ("zp_psf_reliable", "zp_ap_reliable")
+        ):
+            qf |= QualityFlag.ZP_UNRELIABLE
+        # zp_*_unassessed lists reliability checks that could not run on
+        # this epoch - an assessment gap, not a detected defect, so it
+        # degrades rather than flags the ZP outright.
+        if any(
+            str(out.get(zu) or "").strip()
+            for zu in ("zp_psf_unassessed", "zp_ap_unassessed")
+        ):
+            qf |= QualityFlag.ZP_UNASSESSED
+    if str(out.get("diff_quality") or "") in ("downgrade", "fail"):
+        qf |= QualityFlag.ALIGNMENT_POOR
+    return qf
