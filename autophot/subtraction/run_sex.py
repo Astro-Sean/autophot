@@ -32,7 +32,6 @@ from astropy.table import Table
 from scipy.spatial import cKDTree
 
 from ..core.functions import (
-    STATUS,
     fwhm_outlier_clip,
     log_result,
     log_step,
@@ -322,6 +321,10 @@ class SExtractorWrapper:
         self.config = config
         # FWHM uncertainty (SE of median), set by calculate_robust_fwhm().
         self.fwhm_err = np.nan
+        # FWHM actually used to size the convolution kernel and DETECT_MINAREA
+        # on the last run() call; lets callers detect a kernel/PSF mismatch
+        # and re-detect with the measured FWHM.
+        self.fwhm_for_kernel = np.nan
         # FWHM estimated inside filter_sextractor_sources from the
         # quality-filtered bright-source subset; run() prefers it over a
         # pooled median that faint/junk sources drag low on sparse fields.
@@ -922,10 +925,15 @@ class SExtractorWrapper:
             fwhm_sources = high_snr if len(high_snr) >= 5 else fwhm_sources
             fwhm_est = self.calculate_robust_fwhm(fwhm_sources["fwhm"].values)
             fwhm_std = np.nanstd(fwhm_sources["fwhm"].values)
-            logger.log(
-                STATUS,
-                f"Estimated FWHM: {fwhm_est:.2f} pixels (sigma = {fwhm_std:.2f} pixels, "
-                f"from {len(fwhm_sources)} sources, SNR >= {fwhm_snr_min if len(high_snr) >= 5 else 3.0})",
+            # INFO rather than STATUS: the stage-closing [OK] line already
+            # reports the adopted robust FWHM at console level.
+            logger.info(
+                "Estimated FWHM: %.2f pixels (sigma = %.2f pixels, "
+                "from %d sources, SNR >= %.1f)",
+                fwhm_est,
+                fwhm_std,
+                len(fwhm_sources),
+                fwhm_snr_min if len(high_snr) >= 5 else 3.0,
             )
 
         # Record the estimate actually used here (bright-source subset when
@@ -1354,11 +1362,17 @@ class SExtractorWrapper:
                 except ImportError:
                     SATURATE_SENTINEL_MIN = 1e8
                 if saturation >= SATURATE_SENTINEL_MIN:
-                    logger.info(
-                        "SATURATE=%s is a no-limit placeholder; using default %d for SExtractor",
-                        saturation_raw,
-                        60000,
-                    )
+                    # Repeat SExtractor calls on the same frame re-read the
+                    # same header; the placeholder note only needs to print
+                    # once per file+mode.
+                    if dedup(
+                        ("saturate_placeholder", fits_path.name, mode_label), "sex"
+                    ):
+                        logger.info(
+                            "SATURATE=%s is a no-limit placeholder; using default %d for SExtractor",
+                            saturation_raw,
+                            60000,
+                        )
                     saturation = 60000
                 # Cap at reasonable maximum (65535 = max for 16-bit unsigned).
                 # Header values like 1e30 cause "SATUR_LEVEL keyword out of
@@ -1427,6 +1441,7 @@ class SExtractorWrapper:
                     if np.isfinite(vv) and vv > 0:
                         fwhm_for_kernel = vv
                         break
+            self.fwhm_for_kernel = fwhm_for_kernel
             if fwhm_for_kernel > 0:
                 if dedup(("sex_fwhm", round(fwhm_for_kernel, 3)), "sex"):
                     logger.debug(
