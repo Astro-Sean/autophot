@@ -86,6 +86,11 @@ class QualityMetrics:
     # Residual autocorrelation
     autocorr_scale_px: float = 0.0  # spatial scale of correlated noise
     autocorr_peak: float = 0.0  # peak autocorrelation (excluding lag 0)
+    # Empirical noise-correlation correction: ratio of measured aperture-sum
+    # noise to the white-noise prediction, at the photometric aperture scale.
+    # 1.0 = white noise; >1 means white-noise aperture errors are optimistic.
+    aperture_noise_inflation: float = 0.0
+    aperture_noise_inflation_radius: float = 0.0
     autocorr_peak_signed: float = 0.0  # signed value at the peak lag
     # Kernel-implied levels reported by the backend (0 = unknown): positive
     # correlation from the broadening convolution is expected physics and
@@ -127,6 +132,10 @@ class QualityMetrics:
     flux_scale_conv: float = 0.0
     flux_scale_phot: float = 0.0
     flux_scale_discrep_pct: float = 0.0
+    flux_scale_src: str = ""
+    alignment_quality: str = ""
+    alignment_verification_src: str = ""
+    band_status: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -592,6 +601,129 @@ def compute_autocorrelation(
     return peak_val, scale, peak_signed
 
 
+def measure_aperture_noise_inflation(
+    diff_data: np.ndarray,
+    quality_mask: np.ndarray,
+    radii: Tuple[float, ...] = (2.0, 3.0, 4.0, 6.0),
+    n_positions: int = 200,
+    seed: int = 42,
+) -> Dict[float, float]:
+    """Empirically measure noise correlation via aperture-sum statistics.
+
+    Convolution and resampling correlate neighbouring pixels, so the noise
+    in an aperture sum grows faster than the white-noise prediction
+    sigma*sqrt(N_pix).  Measure the actual RMS of circular-aperture sums at
+    blank-sky positions and compare with the independent-pixel prediction.
+    The returned ratio per radius is the factor by which white-noise
+    aperture errors underestimate the truth:
+
+        ratio 1.0   -> noise is white at that scale
+        ratio > 1.0 -> correlated; multiply white-noise aperture errors
+                       by this factor at the matching radius
+
+    Positions are sampled on a jittered grid over the central region,
+    skipping apertures that overlap masked/invalid pixels.  Returns an
+    empty dict when too few clean positions exist.
+    """
+    ny, nx = diff_data.shape
+    valid = (~quality_mask) & np.isfinite(diff_data)
+    edge = int(np.ceil(max(radii))) + 2
+    if ny < 4 * edge or nx < 4 * edge:
+        return {}
+
+    rng = np.random.default_rng(seed)
+    data = np.asarray(diff_data, dtype=np.float64)
+
+    # Marginal pixel variance, estimated once from moderately sized patches
+    # and median-combined across the field.  Within-aperture variance must
+    # NOT be used: for positively correlated noise the spread inside a
+    # small aperture is reduced because variance lives in the
+    # aperture-scale mean fluctuation that var() subtracts out, which
+    # biases the white-noise prediction low and inflates the measured
+    # inflation.  Patch variance over hundreds of correlated pixels is
+    # nearly unbiased - subtracting one patch mean removes little power at
+    # correlation lengths of a few pixels - while patch-to-patch median
+    # combination tolerates spatially varying depth.
+    _patch = 25
+    _patch_vars = []
+    for _py in range(edge, ny - edge - _patch, _patch):
+        for _px in range(edge, nx - edge - _patch, _patch):
+            _pv = data[_py : _py + _patch, _px : _px + _patch]
+            _pm = valid[_py : _py + _patch, _px : _px + _patch]
+            _pv = _pv[_pm]
+            if _pv.size < _patch * _patch // 2:
+                continue
+            # Sigma-clip inside the patch against contaminating sources:
+            # clipped variance underestimates the marginal variance of the
+            # noise core only slightly, while unclipped variance is ruined
+            # by a single faint source.
+            _med = np.median(_pv)
+            _mad = 1.4826 * np.median(np.abs(_pv - _med))
+            if _mad > 0:
+                _core = _pv[np.abs(_pv - _med) < 3.0 * _mad]
+            else:
+                _core = _pv
+            if _core.size > 50:
+                # Correct the clipping loss for a Gaussian core (3 sigma
+                # clipping keeps ~99.9% of mass but trims the variance).
+                _patch_vars.append(float(_core.var(ddof=1)) / 0.989)
+    if len(_patch_vars) < 2:
+        return {}
+    sigma_pix2 = float(np.median(_patch_vars))
+    if not np.isfinite(sigma_pix2) or sigma_pix2 <= 0:
+        return {}
+
+    results: Dict[float, float] = {}
+    for radius in radii:
+        r = float(radius)
+        hw = int(np.ceil(r))
+        yy, xx = np.mgrid[-hw : hw + 1, -hw : hw + 1]
+        circ = (xx**2 + yy**2) <= r * r
+        npix = int(circ.sum())
+        if npix < 5:
+            continue
+        # Positions must keep the full aperture footprint inside the frame.
+        margin = hw + edge
+        cand_y = np.arange(margin, ny - margin, max(2 * hw, 4))
+        cand_x = np.arange(margin, nx - margin, max(2 * hw, 4))
+        if len(cand_y) == 0 or len(cand_x) == 0:
+            continue
+        gy, gx = np.meshgrid(cand_y, cand_x, indexing="ij")
+        positions = list(zip(gy.ravel(), gx.ravel()))
+        rng.shuffle(positions)
+        sums = []
+        for cy, cx in positions[: max(n_positions, 30)]:
+            stamp = data[cy - hw : cy + hw + 1, cx - hw : cx + hw + 1]
+            smask = valid[cy - hw : cy + hw + 1, cx - hw : cx + hw + 1]
+            if stamp.shape != circ.shape:
+                continue
+            use = circ & smask
+            # Require the full aperture clean: partial coverage changes the
+            # effective N_pix and biases the comparison.
+            if use.sum() < npix:
+                continue
+            vals = stamp[use]
+            sums.append(float(vals.sum()))
+        if len(sums) < 10:
+            continue
+        sums = np.asarray(sums)
+        # Sigma-clip against source-contaminated apertures: a real residual
+        # inside one aperture inflates only that aperture's sum, so clipping
+        # the ENSEMBLE of sums is the right guard.
+        med = np.median(sums)
+        mad = 1.4826 * np.median(np.abs(sums - med))
+        keep = np.abs(sums - med) < max(4.0 * mad, 1e-12)
+        if keep.sum() < 8:
+            continue
+        meas_var = float(sums[keep].var(ddof=1))
+        # White-noise prediction: variance of the aperture sum is
+        # N_pix * sigma_pix^2 with sigma_pix^2 the MARGINAL pixel variance.
+        pred_var = npix * sigma_pix2
+        if pred_var > 0 and meas_var > 0:
+            results[r] = float(np.sqrt(meas_var / pred_var))
+    return results
+
+
 # ===========================================================================
 # Quality score computation
 # ===========================================================================
@@ -800,6 +932,55 @@ def compute_quality_score(metrics: QualityMetrics, cfg: QualityConfig) -> None:
         if metrics.quality_class == "pass":
             metrics.quality_class = "downgrade"
 
+    # Provenance caps: a clean-looking difference image is not a calibrated
+    # measurement when the inputs were compromised.  These do not reject the
+    # product - they prevent a residual-only pass from overstating it.
+    _compromised_scale = metrics.flux_scale_src in (
+        "assumed-unity",
+        "exptime-gain",
+        "pixel-ratio-override",
+        "aperture-sparse",
+    )
+    if _compromised_scale and metrics.quality_class == "pass":
+        metrics.quality_class = "downgrade"
+        logger.warning(
+            "Difference-image quality capped at 'downgrade': flux scale "
+            "estimator '%s' is not a validated photometric measurement - "
+            "treat subtraction photometry as uncalibrated.",
+            metrics.flux_scale_src,
+        )
+    if (
+        metrics.alignment_quality in ("warn", "unverified", "fail")
+        and metrics.quality_class == "pass"
+    ):
+        metrics.quality_class = "downgrade"
+        logger.warning(
+            "Difference-image quality capped at 'downgrade': alignment "
+            "quality is '%s' - the subtraction inherits alignment risk.",
+            metrics.alignment_quality,
+        )
+    if (
+        metrics.alignment_verification_src
+        and metrics.alignment_verification_src not in ("holdout", "wcs")
+        and metrics.quality_class == "pass"
+    ):
+        metrics.quality_class = "downgrade"
+        logger.warning(
+            "Difference-image quality capped at 'downgrade': alignment "
+            "verification source '%s' is not independent of the fit - "
+            "alignment accuracy between anchors is unverified.",
+            metrics.alignment_verification_src,
+        )
+
+    if metrics.band_status == "mismatch" and metrics.quality_class == "pass":
+        metrics.quality_class = "downgrade"
+        logger.warning(
+            "Difference-image quality capped at 'downgrade': science and "
+            "template bandpasses differ - a scalar flux scale cannot "
+            "correct sources of all colours, so subtraction photometry is "
+            "systematically uncertain."
+        )
+
 
 # ===========================================================================
 # Main entry point
@@ -885,6 +1066,12 @@ def assess_difference_image(
     metrics.flux_scale_conv = float(metadata.get("flux_scale_conv", 0.0))
     metrics.flux_scale_phot = float(metadata.get("flux_scale_phot", 0.0))
     metrics.flux_scale_discrep_pct = float(metadata.get("flux_scale_discrep_pct", 0.0))
+    metrics.flux_scale_src = str(metadata.get("flux_scale_src", ""))
+    metrics.alignment_quality = str(metadata.get("alignment_quality", ""))
+    metrics.alignment_verification_src = str(
+        metadata.get("alignment_verification_src", "")
+    )
+    metrics.band_status = str(metadata.get("band_status", ""))
     metrics.autocorr_expected_pos = float(expected_autocorr_pos or 0.0)
     metrics.autocorr_expected_neg = float(expected_autocorr_neg or 0.0)
 
@@ -1018,6 +1205,35 @@ def assess_difference_image(
         metrics.metric_failures.append("autocorrelation")
         logger.warning("Autocorrelation computation failed: %s", e)
 
+    # --- Aperture noise inflation (empirical covariance correction) ---
+    # Resampling and matching-kernel convolution correlate neighbouring
+    # pixels.  The per-pixel variance is still right marginally, but the
+    # noise in any multi-pixel aperture sum grows faster than
+    # sigma*sqrt(N_pix).  Measure the inflation directly rather than
+    # modelling the covariance: the ratio is exactly the correction
+    # aperture errors need.
+    try:
+        _infl = measure_aperture_noise_inflation(diff_data, quality_mask)
+        if _infl:
+            # Report the radius closest to a typical photometric aperture
+            # (~1.5x FWHM), falling back to the geometric mean over radii.
+            _target_r = max(1.5 * float(fwhm or 3.0), 2.0)
+            _best_r = min(_infl, key=lambda r: abs(r - _target_r))
+            metrics.aperture_noise_inflation = float(_infl[_best_r])
+            metrics.aperture_noise_inflation_radius = float(_best_r)
+            if metrics.aperture_noise_inflation > 1.2:
+                logger.warning(
+                    "Difference-image noise is correlated: aperture-sum "
+                    "noise at r=%.1f px is %.2fx the white-noise prediction. "
+                    "White-noise photometric errors on this image "
+                    "underestimate the truth by that factor.",
+                    _best_r,
+                    metrics.aperture_noise_inflation,
+                )
+    except Exception as e:
+        metrics.metric_failures.append("aperture_noise_inflation")
+        logger.warning("Aperture noise inflation measurement failed: %s", e)
+
     # --- Compute quality score ---
     compute_quality_score(metrics, cfg)
 
@@ -1109,6 +1325,9 @@ def write_quality_to_fits_header(
             hdr["DIFFBGST"] = float(metrics.background_spatial_std)
             hdr["DIFFEDGR"] = float(metrics.edge_std_ratio)
             hdr["DIFFACOR"] = float(metrics.autocorr_peak)
+            if metrics.aperture_noise_inflation > 0:
+                hdr["DIFFAINF"] = float(metrics.aperture_noise_inflation)
+                hdr["DIFFAIR"] = float(metrics.aperture_noise_inflation_radius)
             hdr["DIFFBSR"] = float(metrics.bright_star_residual_rms)
             hdr["DIFFBSN"] = int(metrics.bright_star_count)
             hdul.flush()
