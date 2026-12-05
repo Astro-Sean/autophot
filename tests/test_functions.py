@@ -18,8 +18,6 @@ from autophot.core.functions import (
     mag,
     flux_upper_limit,
     classify_sampling_regime,
-    adaptive_aperture_radius,
-    adaptive_annulus_radii,
     snr,
     snr_err,
     gauss_1d,
@@ -299,41 +297,6 @@ class TestClassifySamplingRegime:
         """Custom thresholds from input_yaml."""
         yaml = {"photometry": {"undersampled_fwhm_threshold": 3.0}}
         assert classify_sampling_regime(2.5, yaml) == "undersampled"
-
-
-# ---------------------------------------------------------------------------
-# adaptive_aperture_radius
-# ---------------------------------------------------------------------------
-
-class TestAdaptiveApertureRadius:
-    """Test the FWHM-adaptive aperture radius function."""
-
-    def test_undersampled(self):
-        """Undersampled: max(4, 2.5*FWHM)."""
-        result = adaptive_aperture_radius(2.0)
-        assert result == pytest.approx(max(4.0, 2.5 * 2.0))
-
-    def test_critical(self):
-        """Critical: 2.0*FWHM."""
-        result = adaptive_aperture_radius(2.7)
-        assert result == pytest.approx(2.0 * 2.7)
-
-    def test_well_sampled(self):
-        """Well-sampled: 1.5*FWHM."""
-        result = adaptive_aperture_radius(4.0)
-        assert result == pytest.approx(1.5 * 4.0)
-
-    def test_oversampled(self):
-        """Oversampled: 1.8*FWHM."""
-        result = adaptive_aperture_radius(6.0)
-        assert result == pytest.approx(1.8 * 6.0)
-
-    def test_monotonic_increase(self):
-        """Aperture radius should generally increase with FWHM."""
-        fwhms = [1.5, 2.0, 2.7, 4.0, 6.0, 8.0]
-        radii = [adaptive_aperture_radius(f) for f in fwhms]
-        # Check general trend (allowing for regime transitions)
-        assert radii[-1] > radii[0]
 
 
 # ---------------------------------------------------------------------------
