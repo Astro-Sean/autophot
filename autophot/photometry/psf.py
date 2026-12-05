@@ -4242,6 +4242,34 @@ class MCMCFitter:
         chain = self.sampler.get_chain(discard=discard, thin=thin, flat=True)
         logp = self.sampler.get_log_prob(discard=discard, thin=thin, flat=True)
 
+        # Split-chain Gelman-Rubin R-hat on the UNDISCARDED chain.  The
+        # autocorrelation time measures mixing efficiency but is blind to
+        # multimodality and stuck sub-ensembles - walkers can split across
+        # modes (common at low S/N with boundary-piled posteriors) while
+        # tau looks healthy.  compute_split_rhat lived only in the test
+        # suite; wiring it here makes cross-walker convergence a per-source
+        # production diagnostic.  Burn-in is part of what R-hat tests, so
+        # use the full chain, not the discarded one.
+        rhat_arr = np.full(len(fitted_model.param_names), np.nan)
+        rhat_max = np.nan
+        try:
+            from ..analysis.mcmc_diagnostics import compute_rhat_all_params
+            full_chain = self.sampler.get_chain()  # (n_steps, n_walkers, ndim)
+            if full_chain.shape[0] >= 8:
+                rhat_arr = compute_rhat_all_params(
+                    np.transpose(full_chain, (1, 0, 2))
+                )
+                rhat_max = float(np.nanmax(rhat_arr))
+                if np.isfinite(rhat_max) and rhat_max > 1.1:
+                    log.warning(
+                        "[MCMC] R-hat max %.2f > 1.1: walker ensemble has "
+                        "NOT converged (between-chain variance exceeds "
+                        "within-chain) - posterior summaries unreliable.",
+                        rhat_max,
+                    )
+        except Exception as exc:
+            log.debug("[MCMC] R-hat computation failed: %s", exc)
+
         # Warn when the effective sample size is too low for reliable contours.
         if chain.shape[0] > 0 and tau_arr is not None:
             tau_max_post = float(np.nanmax(tau_arr))
@@ -4315,6 +4343,8 @@ class MCMCFitter:
             "p84": per84.copy(),
             "param_errs": perr_sym.copy(),
             "fit_failed": bool(chain.shape[0] == 0),
+            "rhat": rhat_arr.copy(),
+            "rhat_max": rhat_max,
         }
         self.fit_info["per_source"].append(record)
         if chain.shape[0] == 0:
@@ -4334,6 +4364,8 @@ class MCMCFitter:
         self.fit_info["acceptance_fraction"] = float(
             np.mean(self.sampler.acceptance_fraction)
         )
+        self.fit_info["rhat_max"] = rhat_max
+        self.fit_info["rhat"] = rhat_arr
         self.fit_info["total_steps"] = int(self.sampler.iteration)
         # Release the sampler object so its internal chain buffer
         # (n_walkers x n_steps x n_params) is freed for each source.
