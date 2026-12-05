@@ -1452,7 +1452,41 @@ written as \code{plot\_format};
 The \code{quality\_flags} integer combines per-epoch conditions
 (Table~\ref{tab:qflags}); \code{is\_fatal()} and \code{is\_degraded()}
 classify unusable versus cautionary measurements for light-curve
-consumers.
+consumers. It is aggregated from the per-channel diagnostics already in
+the row: the photometric fitter's own flags, mask and annulus fractions,
+the zeropoint reliability verdict, and the difference-image quality
+class, plus - for rows claimed as detections - the S/N,
+reduced-$\chi^2$, and flux-sign gates. Claimed-measurement gates apply
+only to claimed detections, so a routine upper limit is never counted
+fatal; calibration and subtraction verdicts apply to every row because
+they compromise the limit too. Additional targets carry the same
+column; epochs written before these columns existed parse their missing
+verdicts pessimistically (an absent \code{zp\_*\_reliable} reads as
+unreliable, an absent \code{quality\_flags} as unassessed).
+
+Flags travel with the values they qualify rather than masking them:
+calibrated magnitudes and fluxes stay populated even for flagged epochs
+(the ZTF forced-photometry convention), so consumers must select on the
+flag columns and not infer quality from NaNs. The columns a light-curve
+consumer should consult are \code{quality\_flags} (the combined
+verdict), \code{photometry\_flags} (pipeline veto tokens such as
+\code{target\_mask\_gt90}), \code{zp\_psf\_reliable} /
+\code{zp\_ap\_reliable} with \code{zp\_*\_flags} (the per-channel
+zeropoint verdict and its reasons, e.g.\ spatially correlated
+calibrators or a magnitude-dependent trend), \code{zp\_*\_unassessed}
+(the reliability checks that could not run on that epoch - an
+assessment gap is recorded, never read as a pass; the same gate set is
+applied identically on the model-fit, sigma-clip and median-fallback
+estimators, and MCMC convergence failures enter the flag list), the
+\code{ZP\_UNASSESSED} bitmask bit marks such epochs as degraded, and
+\code{zp\_*\_neff} and \code{zp\_*\_nsrc} (calibrator counts behind
+that verdict),
+\code{diff\_quality} (\code{pass}/\code{downgrade}/\code{fail} for the
+subtracted epoch), and \code{limit\_consistent} (agreement between the
+injection-based and analytic depth estimates). The merged light-curve
+plot carries these through: epochs with a flagged zeropoint are marked
+with an open red ring, and the photometry table's \code{Flags} column
+joins the per-epoch tokens and zeropoint reasons for each row.
 
 \begin{table}[ht]
 \centering\small
@@ -1466,7 +1500,7 @@ Bit range & Flags \\
 8--12 & PSF: few stars, poor fit, spatial variation, undersampled, model mismatch \\
 16--25 & fitting: low S/N, non-convergence (LSQ/MCMC), low ESS, at bound, \\
        & \hspace{1em} suspicious residuals, crowded, negative flux, MCMC fallback, degeneracy \\
-26+ & pipeline: no/few-star zero-point, poor alignment \\
+26--30 & pipeline: no/few-star zero-point, unreliable or partially assessed zero-point fit, poor alignment \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -1557,10 +1591,13 @@ and the driver warns when the product exceeds the core count.
 \code{false} reuses intermediate outputs (except
 \code{photometry.redo\_sources}). \code{wdir} holds the telescope
 database, catalogue caches (\code{gaia\_cache\_ttl\_days}), template
-products, and the empirical-noise-factor ledger. External tool failures
-are logged and quality-flagged rather than swallowed by broad exception
-handlers; every stage writes to the per-image log regardless of console
-verbosity.
+products, and the empirical-noise-factor ledger. The pipeline favours
+degrading gracefully over aborting an image: where an optional product
+fails (a diagnostic plot, a secondary catalogue, a cosmetic stage) the
+exception is caught and the run continues, with most such events
+recorded in the per-image log and the consequential ones surfaced as
+warnings or quality flags. Every stage writes to the per-image log
+regardless of console verbosity.
 
 %======================================================================
 \appendix
