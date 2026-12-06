@@ -64,8 +64,6 @@ class QualityFlag(IntFlag):
     # ---- Pipeline / calibration (0x1000000+) ----
     NO_ZEROPOINT = 1 << 26            # No zeropoint available
     ZEROPOINT_FEW_STARS = 1 << 27     # Too few stars for zeropoint
-    ZP_UNRELIABLE = 1 << 28           # Zeropoint fit flagged unreliable
-    ZP_UNASSESSED = 1 << 29           # Some ZP reliability checks could not run
     ALIGNMENT_POOR = 1 << 30          # Template/difference-image quality poor
     # Bit 31 reserved (sign bit in some contexts)
 
@@ -101,8 +99,6 @@ class QualityFlag(IntFlag):
             | cls.POSTERIOR_DEGENERACY
             | cls.NO_ZEROPOINT
             | cls.ZEROPOINT_FEW_STARS
-            | cls.ZP_UNRELIABLE
-            | cls.ZP_UNASSESSED
             | cls.ALIGNMENT_POOR
         )
 
@@ -270,7 +266,7 @@ def aggregate_epoch_flags(
       realisation, not a defect - flagging it would mark routine upper
       limits as fatal and teach consumers to drop the designed product.
     - ``structural gates`` (fitter flags, mask fraction, background,
-      zeropoint availability/reliability, subtraction quality): applied
+      zeropoint availability, subtraction quality): applied
       to every row, because they compromise the upper limit as much as a
       detection.
 
@@ -317,20 +313,6 @@ def aggregate_epoch_flags(
     )
     if not zp_finite:
         qf |= QualityFlag.NO_ZEROPOINT
-    else:
-        if not any(
-            out.get(zr) == True
-            for zr in ("zp_psf_reliable", "zp_ap_reliable")
-        ):
-            qf |= QualityFlag.ZP_UNRELIABLE
-        # zp_*_unassessed lists reliability checks that could not run on
-        # this epoch - an assessment gap, not a detected defect, so it
-        # degrades rather than flags the ZP outright.
-        if any(
-            str(out.get(zu) or "").strip()
-            for zu in ("zp_psf_unassessed", "zp_ap_unassessed")
-        ):
-            qf |= QualityFlag.ZP_UNASSESSED
     if str(out.get("diff_quality") or "") in ("downgrade", "fail"):
         qf |= QualityFlag.ALIGNMENT_POOR
     return qf
