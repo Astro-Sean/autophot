@@ -608,7 +608,7 @@ default_input:
     variable_source_match_radius_pix: 5.0 # float --- Matching radius (pixels) for removing known variable sources (from SIMBAD) from the ZP calibration catalog. Sources within this distance of a known variable are excluded from the zeropoint fit.
     defect_exclusion_fwhm: 2.0 # float --- Calibrators within this distance (in FWHM units) of hardware_defects_mask pixels (trails, bad columns, saturation, MaxiMask classes) get a defect_flag and are rejected from the ZP fit: masked pixels in the aperture/PSF footprint bias measured flux even when the fit converged. The flag is kept on the CALIB output catalog. Set to 0 to disable flagging.
     reject_defect_sources: True # bool --- Drop defect_flagged calibrators in Zeropoint.clean() (see defect_exclusion_fwhm). When False the flag is still written to the CALIB catalog but not used as a rejection.
-    defect_reject_min_keep: 3 # int --- Keep-floor for reject_defect_sources: if dropping defect-flagged calibrators would leave fewer than this, the highest-S/N flagged sources are kept instead. Prevents the defect veto from emptying the ZP calibrator pool on sparse fields; rescued sources still produce a ZP flagged unreliable.
+    defect_reject_min_keep: 3 # int --- Keep-floor for reject_defect_sources: if dropping defect-flagged calibrators would leave fewer than this, the highest-S/N flagged sources are kept instead. Prevents the defect veto from emptying the ZP calibrator pool on sparse fields.
     clean_min_keep: 3 # int --- Keep-floor for the combined quality mask in Zeropoint.clean(): if the union of all cuts would leave fewer than this, the highest-S/N rejected sources with a finite catalog magnitude are rescued (saturated rows stay excluded). Prevents sparse fields from losing all calibrators to a pile-up of soft cuts.
     min_source_no: 3 # int --- Minimum number of sources required for color-term fitting.
     mcmc_n_walkers: 32 # int --- Number of emcee walkers for ZP MCMC fit. 32 is sufficient for the 2-parameter (ZP + f_out) model. Increase for better posterior sampling.
@@ -621,12 +621,6 @@ default_input:
     fast_path_max_mad: 0.3 # float --- Maximum allowed calibrator scatter (mag, MAD of catalog - instrumental delta) for which the ZP fast-path robust median (per-source errors ignored) may replace the MCMC mixture fit. Above this the data are not clean regardless of the formal per-source errors.
     min_calibrator_snr: 10.0 # float --- Minimum flux S/N (flux/flux_err) for a calibrator to enter the zeropoint fit. Near the detection floor calibrators enter preferentially on positive noise fluctuations (downward ones fail flux > 0), biasing measured fluxes high and the recovered ZP with them; injection tests measure +0.09 mag bias at S/N 2-5, +0.026 at 5-8, +0.009 at 8-12, <0.005 beyond 10. The bias is a selection effect, not scatter, so no fit machinery can detect it - it must be excluded here. Set 0 to disable (not recommended).
     psf_fit_reject_sigma: 4.0 # float --- Upper-tail MAD sigma-clip on PSF fit-quality columns (qfit, |cfit|, reduced_chi2) in Zeropoint.clean(): rejects blended, contaminated, or non-converged fits that bias the zeropoint. Set <= 0 to disable.
-    min_inlier_fraction: 0.5 # float --- Reliability gate: if the ZP fit's inlier set is smaller than this fraction of the finite calibrators, the fit did not find a dominant 1:1 locus (mis-stacked image or contaminated catalog) and is flagged unreliable in fit_params + a warning.
-    max_inlier_mad: 0.3 # float --- Reliability gate: inlier delta MAD (mag) above this means no tight 1:1 locus exists; the ZP is flagged unreliable. Larger values tolerate noisier calibrator sets but risk accepting bogus-locus fits.
-    spatial_gradient_min_mag: 0.1 # float --- Reliability gate: minimum ZP residual tilt (mag) across the detector that flags a spatial gradient (signature of mis-stacking or mis-registration) when the fitted slope is >3 sigma significant.
-    ap_psf_disagree_min_mag: 0.05 # float --- Reliability gate: absolute floor (mag) for the AP-vs-PSF zeropoint disagreement flag; the >3-sigma test alone fires on honest ~0.03-0.1 mag method systematics when statistical errors are ~0.01 mag.  Set 0 to use sigma alone.
-    spatial_corr_min_neff_frac: 0.25 # float --- Reliability gate: when the spatial block-bootstrap shows calibrator residuals are correlated enough that the effective calibrator count drops below this fraction of the inlier count, the fit is flagged unreliable - calibrators sharing a smooth field-dependent deviation do not provide N independent measurements. 0.25 corresponds to a block-bootstrap SE > 2x the iid SE, roughly the 99% significance region for 4-9 blocks; looser values false-flag clean fields. The correlated error always floors the statistical error when significant (>1.5x), regardless of this flag threshold.
-    max_reliable_zp_err: 0.5 # float --- Reliability gate: a zeropoint whose total reported error (statistical + systematic_err, after color-term and spatial-correction terms) exceeds this is flagged unreliable - it cannot support even half-magnitude absolute photometry. Locus-coherence gates bound the scatter; this bounds the delivered uncertainty itself. Set <= 0 to disable.
     bootstrap_resamples: 512 # int --- Bootstrap resamples of the inlier locus used to check the reported ZP error nonparametrically (SE of the bootstrap medians floors the statistical error). Seeded by zeropoint.random_state. Set 0 to disable.
     random_state: 42 # int --- Seed for the MCMC zeropoint fit's walker initialisation and sampler draws. The same image then yields a bit-identical zeropoint and error across runs; set to null for the old non-deterministic behaviour.
     systematic_err: 0.02 # float --- Field-level zeropoint systematic (mag) folded in quadrature into the reported zeropoint_error. The fit statistical error (scatter/sqrt(N)) only sees per-source dispersion; calibration systematics that correlate across the field - reference-catalog ties, bandpass mismatch, spatially correlated flat-field residuals - do not average down with N and would otherwise be invisible. Typical single-epoch ground-based value: 0.01-0.03 mag. Set 0 to disable.
@@ -649,22 +643,7 @@ default_input:
       sigma_clip: 4.0 # float --- Iterative clip width (MAD units) on the weighted surface fit - keeps a few discrepant calibrators from pulling the surface.
       min_improvement_frac: 0.10 # float --- Minimum fractional reduction in weighted inlier RMS the surface must achieve to be applied. Below this the correction is not worth the extra degrees of freedom.
       min_f_stat: 4.0 # float --- Minimum F-statistic for the added surface terms (weighted chi2 reduction per coefficient over residual chi2/dof). Guards against fitting noise-level wiggles; ~4 approximates a 2-sigma improvement.
-      max_correction_mag: 0.3 # float --- Maximum |s(x,y)| over the calibrator footprint (mag). Larger fits are rejected: a genuine field correction is rarely more than a few tenths of a magnitude, and a bigger surface signals a broken calibration the reliability gates should catch, not smooth over.
-
-    # --- Magnitude-dependent ZP check ---
-    # Bins calibrators in instrumental magnitude and measures ZP in each bin.
-    # A significant ZP trend vs magnitude indicates detector non-linearity,
-    # an unapplied colour term, or PSF model brightness dependence - the
-    # slope=1 fit assumption fails at some magnitudes.  Flagged via
-    # reliability_flags and the mag_dependent_zp_significant key.
-    magnitude_dependent_zp:
-      enabled: True # bool --- Run the magnitude-dependent ZP trend check.
-      n_bins: 5 # int --- Number of magnitude bins (equal-count).  Fewer bins
-        # for sparse fields; must be >= 2.
-      min_per_bin: 3 # int --- Minimum calibrators per bin to use it.
-      max_zp_trend_mag: 0.05 # float --- Maximum allowed |ZP trend| per
-        # magnitude (mag/mag).  A trend larger than this, or a slope >3 sigma
-        # from zero, flags magnitude-dependent ZP.
+      max_correction_mag: 0.3 # float --- Maximum |s(x,y)| over the calibrator footprint (mag). Larger fits are rejected: a genuine field correction is rarely more than a few tenths of a magnitude, and a bigger surface signals a broken calibration rather than a smooth gradient.
 
   cosmic_rays:
     remove_cmrays: False # bool --- Enable cosmic-ray removal (astroscrappy) in preprocessing. Astroscrappy is the single CR detector: it interpolates CR pixels and its detection mask (plus cr_defect_margin_px) is unioned into the defect mask (an interpolated pixel is not real data). MaxiMask's default classes exclude CR for this reason.
