@@ -7549,11 +7549,6 @@ def run_photometry():
                         if np.isfinite(_slope if _slope is not None else np.nan)
                         else "-"
                     ),
-                    (
-                        "yes"
-                        if _zpd.get("reliable", True)
-                        else "NO: " + "; ".join(_zpd.get("reliability_flags", []))
-                    ),
                 ]
             )
         if _zp_rows:
@@ -7561,11 +7556,8 @@ def run_photometry():
             log_status(
                 ascii_table(
                     f"Zeropoint ({_zp_sys})" if _zp_sys else "Zeropoint",
-                    ["Method", "ZP +/- err", "Scatter", "N cal", "Slope", "Reliable"],
+                    ["Method", "ZP +/- err", "Scatter", "N cal", "Slope"],
                     _zp_rows,
-                    # Reliability flags are long free text; 90 is the
-                    # console wrap budget, so the column wraps whole
-                    # words instead of hitting the formatter mid-word.
                     width=90,
                 )
             )
@@ -7602,14 +7594,6 @@ def run_photometry():
                 _zp_neff = image_zeropoint[m].get("n_eff", np.nan)
                 if np.isfinite(_zp_neff):
                     header[f"ZP_{m}_NEFF"] = float(_zp_neff)
-
-                # Reliability flag from the fit diagnostics (minority
-                # inlier locus, excessive scatter, spatial gradient,
-                # free-slope deviation): a finite ZP that failed these
-                # checks must not read as trustworthy downstream.
-                _rel = image_zeropoint[m].get("reliable")
-                if _rel is not None:
-                    header[f"ZP_{m}_OK"] = bool(_rel)
 
                 # Shared-inlier AP-to-PSF scale bridge: flux_PSF is
                 # normalised on the ePSF cutout while flux_AP stops at
@@ -15638,20 +15622,9 @@ def run_photometry():
                                 float(_tsy),
                                 _sv,
                             )
-                            # Same verdict as the scalar-path footprint
-                            # check below: extrapolated ZP is not
-                            # trustworthy at the target position.
-                            _zp_info.setdefault(
-                                "reliability_flags", []
-                            ).append(
-                                "target outside spatial ZP calibrator "
-                                "footprint: applied surface correction "
-                                "is an extrapolation"
-                            )
-                            _zp_info["reliable"] = False
                 # Scalar-path footprint check: the field-mean ZP is only
                 # constrained where inlier calibrators exist.  A target
-                # outside that box gets an extrapolated ZP; flag it rather
+                # outside that box gets an extrapolated ZP; warn rather
                 # than inflating the error (the bias size is unknown).
                 _fp = _zp_info.get("zp_calibrator_footprint")
                 if isinstance(_fp, (list, tuple)) and len(_fp) == 4:
@@ -15682,11 +15655,6 @@ def run_photometry():
                             float(_fp[2]),
                             float(_fp[3]),
                         )
-                        _zp_info.setdefault("reliability_flags", []).append(
-                            "target outside inlier calibrator footprint: "
-                            "field-mean ZP extrapolated"
-                        )
-                        _zp_info["reliable"] = False
 
                 # Rescaled diff aperture: inst_AP encloses a different PSF
                 # fraction than the science aperture ZP_AP was fitted on.
@@ -16996,16 +16964,10 @@ def run_photometry():
                 "inst_mag_psf_err": np.nan,
                 "zp_ap": np.nan,
                 "zp_ap_err": np.nan,
-                "zp_ap_reliable": False,
                 "zp_ap_neff": np.nan,
-                "zp_ap_flags": "",
-                "zp_ap_unassessed": "",
                 "zp_psf": np.nan,
                 "zp_psf_err": np.nan,
-                "zp_psf_reliable": False,
                 "zp_psf_neff": np.nan,
-                "zp_psf_flags": "",
-                "zp_psf_unassessed": "",
                 "zp_ap_psf_offset": np.nan,
                 "zp_ap_psf_offset_err": np.nan,
                 "zp_ref": "",
@@ -17496,34 +17458,8 @@ def run_photometry():
                         output[f"zp_{m_low}_nsrc"] = int(
                             image_zeropoint[method].get("n_sources", 0)
                         )
-                        # Epoch-level ZP quality: without these columns the
-                        # merged lightcurve cannot distinguish a flagged fit
-                        # (spatially-correlated calibrators, minority locus)
-                        # from a clean one.  A missing "reliable" key means
-                        # the fit never ran the gate: report pessimistically
-                        # rather than claiming a check that did not happen.
-                        _rel = image_zeropoint[method].get("reliable")
-                        output[f"zp_{m_low}_reliable"] = (
-                            bool(_rel) if _rel is not None else False
-                        )
                         output[f"zp_{m_low}_neff"] = float(
                             image_zeropoint[method].get("n_eff", np.nan) or np.nan
-                        )
-                        _rel_flags = list(
-                            image_zeropoint[method].get("reliability_flags") or []
-                        )
-                        if _rel is None:
-                            _rel_flags.append("reliability not assessed")
-                        output[f"zp_{m_low}_flags"] = "; ".join(_rel_flags)
-                        # Reliability checks that could not run (e.g.
-                        # too few inliers for the gradient/trend
-                        # diagnostics).  An unrun check is not a pass -
-                        # the coverage gap is surfaced explicitly.
-                        output[f"zp_{m_low}_unassessed"] = "; ".join(
-                            image_zeropoint[method].get(
-                                "checks_unassessed"
-                            )
-                            or []
                         )
                         output[f"color_term_{m_low}"] = image_zeropoint[method].get(
                             "color_term", np.nan
@@ -17807,17 +17743,11 @@ def run_photometry():
             "zp_psf",
             "zp_psf_err",
             "zp_psf_nsrc",
-            "zp_psf_reliable",
             "zp_psf_neff",
-            "zp_psf_flags",
-            "zp_psf_unassessed",
             "zp_ap",
             "zp_ap_err",
             "zp_ap_nsrc",
-            "zp_ap_reliable",
             "zp_ap_neff",
-            "zp_ap_flags",
-            "zp_ap_unassessed",
             "zp_ref",
             "magsys",
             # PSF / seeing
@@ -18111,27 +18041,8 @@ def run_photometry():
                         _at_out[f"zp_{_m_low}_nsrc"] = int(
                             image_zeropoint[_method].get("n_sources", 0) or 0
                         )
-                        # The ZP fit is image-level: its reliability verdict
-                        # applies to every target on the frame, so copy the
-                        # same pessimistic contract as the primary row.
-                        _rel_at = image_zeropoint[_method].get("reliable")
-                        _at_out[f"zp_{_m_low}_reliable"] = (
-                            bool(_rel_at) if _rel_at is not None else False
-                        )
                         _at_out[f"zp_{_m_low}_neff"] = float(
                             image_zeropoint[_method].get("n_eff", np.nan) or np.nan
-                        )
-                        _at_rel_f = list(
-                            image_zeropoint[_method].get("reliability_flags") or []
-                        )
-                        if _rel_at is None:
-                            _at_rel_f.append("reliability not assessed")
-                        _at_out[f"zp_{_m_low}_flags"] = "; ".join(_at_rel_f)
-                        _at_out[f"zp_{_m_low}_unassessed"] = "; ".join(
-                            image_zeropoint[_method].get(
-                                "checks_unassessed"
-                            )
-                            or []
                         )
 
                     # Detection flag.  snr_psf is unsigned (|flux|/err), so
@@ -18521,22 +18432,6 @@ def run_photometry():
             ("Image FWHM", f"{_fnum(output.get('image_fwhm'), 2)} px"),
         ]
 
-        # Quality verdicts on the card: the calibrated columns stay
-        # populated even when a ZP is flagged, so this row is the only
-        # place the verdict is unmissable.
-        def _zp_rel_tag(m):
-            if not np.isfinite(output.get(f"zp_{m}", np.nan)):
-                return "-"
-            if not output.get(f"zp_{m}_reliable"):
-                return "FLAGGED"
-            # Fully assessed "ok" vs partially assessed "ok (partial)":
-            # zp_*_unassessed lists checks that could not run.
-            return (
-                "ok"
-                if not str(output.get(f"zp_{m}_unassessed") or "").strip()
-                else "ok (partial)"
-            )
-
         _flag_txt = "; ".join(
             s
             for s in (
@@ -18550,10 +18445,6 @@ def run_photometry():
             if s
         )
         _res_pairs += [
-            (
-                "ZP reliable",
-                f"PSF {_zp_rel_tag('psf')} / AP {_zp_rel_tag('ap')}",
-            ),
             ("Flags", _flag_txt or "none"),
         ]
         log_status(ascii_kv("PHOTOMETRY", _res_pairs, framed=True), ui=True)
