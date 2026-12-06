@@ -4,7 +4,7 @@ zeropoint.spatial_zp_surface models the zeropoint as
 ZP(x, y) = ZP_0 + s(x, y) with s a low-order polynomial in detector
 position.  A smooth residual pattern (vignetting, flat-field residuals,
 mis-registration) should correct the calibration at the target position
-instead of only flagging a spatial gradient / inflated error.
+instead of only inflating the reported error.
 """
 
 import numpy as np
@@ -152,18 +152,11 @@ class TestSurfaceFitHelpers:
 
 
 class TestFitZeropointIntegration:
-    def test_tilted_field_surface_applied_and_gradient_cleared(
-        self, tmp_path
-    ):
-        # Without the surface this same catalog trips the
-        # spatial-gradient reliability gate (0.4 mag tilt, >>3 sigma).
+    def test_tilted_field_surface_applied(self, tmp_path):
         zp = Zeropoint(_yaml(tmp_path, enabled=True))
         _, params = zp.fit_zeropoint(_tilted_catalog())
         ap = params["AP"]
         assert ap["zp_surface_applied"] is True
-        assert not any(
-            "gradient" in f for f in ap.get("reliability_flags", [])
-        )
         # Surface at the field edges should be ~ +/-0.2 mag.
         v_lo, _, _ = Zeropoint.eval_spatial_zp_surface(
             ap["zp_surface"], 0.0, 500.0
@@ -177,14 +170,13 @@ class TestFitZeropointIntegration:
         # raw tilt amplitude.
         assert ap["zeropoint_scatter"] < 0.1
 
-    def test_same_tilt_flags_gradient_when_disabled(self, tmp_path):
+    def test_same_tilt_not_applied_when_disabled(self, tmp_path):
         zp = Zeropoint(_yaml(tmp_path, enabled=False))
         _, params = zp.fit_zeropoint(_tilted_catalog())
         ap = params["AP"]
         assert ap["zp_surface_applied"] is False
-        assert any(
-            "gradient" in f for f in ap.get("reliability_flags", [])
-        )
+        # The tilt stays in the residuals: scatter remains elevated.
+        assert ap["zeropoint_scatter"] > 0.05
 
     def test_flat_field_not_applied(self, tmp_path):
         # iid residuals: the surface must not chase noise-level RMS
@@ -209,11 +201,9 @@ class TestFitZeropointIntegration:
 
     def test_huge_correction_rejected(self, tmp_path):
         # A 1.0 mag tilt exceeds max_correction_mag: pathological, the
-        # reliability gates must still see it, not have it smoothed away.
+        # surface must not smooth a broken calibration away.
         zp = Zeropoint(_yaml(tmp_path, enabled=True))
         _, params = zp.fit_zeropoint(_tilted_catalog(tilt_x=1.0, seed=13))
         ap = params["AP"]
         assert ap["zp_surface_applied"] is False
-        assert any(
-            "gradient" in f for f in ap.get("reliability_flags", [])
-        )
+        assert ap["zeropoint_scatter"] > 0.1
