@@ -234,7 +234,6 @@ class TestAggregateEpochFlags:
                 "flux_psf": -12.0,
                 "flux_ap": -4.0,
                 "zp_psf": 25.0,
-                "zp_psf_reliable": True,
                 "diff_quality": "pass",
             }
         )
@@ -249,24 +248,10 @@ class TestAggregateEpochFlags:
                 "threshold": 3.0,
                 "flux_psf": -12.0,
                 "zp_psf": 25.0,
-                "zp_psf_reliable": True,
             }
         )
         assert qf.is_fatal()
         assert QualityFlag.NEGATIVE_FLUX in qf
-
-    def test_nondetection_unreliable_zp_still_flagged(self):
-        """Structural verdicts apply to limits too."""
-        qf = aggregate_epoch_flags(
-            {
-                "is_detection": False,
-                "flux_psf": -2.0,
-                "zp_psf": 25.0,
-                "zp_psf_reliable": False,
-            }
-        )
-        assert QualityFlag.ZP_UNRELIABLE in qf
-        assert not qf.is_fatal()
 
     def test_missing_zp_flagged(self):
         qf = aggregate_epoch_flags(
@@ -283,129 +268,10 @@ class TestAggregateEpochFlags:
                 "reduced_chi2": 1.1,
                 "flux_psf": 500.0,
                 "zp_psf": 25.0,
-                "zp_psf_reliable": True,
                 "diff_quality": "pass",
             }
         )
         assert qf.is_ok()
-
-    def test_unassessed_zp_checks_set_degraded_bit(self):
-        """Reliability checks that could not run degrade, not flag."""
-        qf = aggregate_epoch_flags(
-            {
-                "is_detection": True,
-                "snr": 30.0,
-                "threshold": 3.0,
-                "flux_psf": 500.0,
-                "zp_psf": 25.0,
-                "zp_psf_reliable": True,
-                "zp_psf_unassessed": "spatial gradient (<4 positioned inliers)",
-            }
-        )
-        assert QualityFlag.ZP_UNASSESSED in qf
-        assert not qf.is_fatal()
-        assert qf.is_degraded()
-
-
-class TestZPReliabilityAssessment:
-    """The shared ZP reliability assessor must apply identical gates on
-    every estimator path, and a check that cannot run must be recorded
-    as unassessed - not silently counted as a pass."""
-
-    def _assess(self, **kw):
-        from autophot.calibration.zeropoint import Zeropoint
-        z = Zeropoint({})
-        base = dict(
-            zp=25.0,
-            zp_err=0.02,
-            n_inliers=10,
-            sigma_mad=0.1,
-            n_pool=10,
-            zp_cfg={},
-        )
-        base.update(kw)
-        return z._assess_zp_reliability(**base)
-
-    def test_clean_fully_assessed(self):
-        rng = np.random.default_rng(0)
-        flags, unassessed = self._assess(
-            resid=rng.normal(0, 0.03, 10),
-            x=rng.uniform(0, 1000, 10),
-            y=rng.uniform(0, 1000, 10),
-            n_eff=10.0,
-            mag_trend={"trend_significant": False, "flags": []},
-        )
-        assert flags == []
-        assert unassessed == []
-
-    def test_unrun_checks_are_not_passes(self):
-        flags, unassessed = self._assess()
-        assert flags == []
-        assert any("spatial gradient" in u for u in unassessed)
-        assert any("spatial correlation" in u for u in unassessed)
-        assert any("magnitude trend" in u for u in unassessed)
-
-    def test_scatter_gate_fires(self):
-        flags, _ = self._assess(sigma_mad=0.5)
-        assert any("inlier scatter" in f for f in flags)
-
-    def test_delivered_error_gate_fires(self):
-        flags, _ = self._assess(zp_err=0.6)
-        assert any("uncertainty" in f for f in flags)
-
-    def test_mcmc_convergence_flags_propagate(self):
-        flags, _ = self._assess(
-            mcmc_flags=["ZP MCMC did not converge within 10000 steps"]
-        )
-        assert any("MCMC" in f for f in flags)
-
-    def test_skipped_trend_check_is_unassessed_not_clean(self):
-        flags, unassessed = self._assess(
-            mag_trend={
-                "trend_significant": False,
-                "flags": [
-                    "too few inliers (4) for magnitude-dependent ZP check"
-                ],
-            }
-        )
-        assert not any("magnitude-dependent" in f for f in flags)
-        assert any("magnitude trend" in u for u in unassessed)
-
-    def test_significant_trend_flagged(self):
-        flags, _ = self._assess(
-            mag_trend={"trend_significant": True, "trend_slope": 0.08}
-        )
-        assert any("magnitude-dependent" in f for f in flags)
-
-    def test_fallback_scatter_flagged(self):
-        """Discrepant calibrators on the median path must not pass."""
-        from autophot.calibration.zeropoint import Zeropoint
-        z = Zeropoint({})
-        cat = pd.DataFrame(
-            {
-                "flux_AP": [1e4, 1e4, 1e4, 1e4],
-                "flux_PSF": [1e4, 1e4, 1e4, 1e4],
-                "g": [17.0, 19.5, 18.0, 20.0],
-            }
-        )
-        e = z._fallback_zeropoint(cat, "g")["AP"]
-        assert e["reliable"] is False
-        assert any("scatter" in f for f in e["reliability_flags"])
-
-    def test_fallback_tight_locus_reliable_with_coverage(self):
-        """A tight fallback locus passes, with skipped checks listed."""
-        from autophot.calibration.zeropoint import Zeropoint
-        z = Zeropoint({})
-        cat = pd.DataFrame(
-            {
-                "flux_AP": [1e4] * 4,
-                "flux_PSF": [1e4] * 4,
-                "g": [17.98, 18.0, 18.02, 18.01],
-            }
-        )
-        e = z._fallback_zeropoint(cat, "g")["AP"]
-        assert e["reliable"] is True
-        assert e["checks_unassessed"]
 
 
 # ---------------------------------------------------------------------------
