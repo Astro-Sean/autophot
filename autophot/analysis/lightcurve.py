@@ -397,11 +397,6 @@ def _inverted_fit_series_to_bool(series: pd.Series) -> pd.Series:
     return pd.Series(out, index=idx)
 
 
-# Generic CSV-safe boolean parser shared by flag columns such as
-# zp_<method>_reliable.
-_series_to_bool = _inverted_fit_series_to_bool
-
-
 def _mask_implausible_limit(limiting_mag: pd.Series, col_label: str) -> pd.Series:
     """NaN-out finite values outside the [15, 30] mag plausibility window.
 
@@ -456,38 +451,14 @@ def _epoch_flags(df: pd.DataFrame, method: str, zp_col: str) -> pd.Series:
 
     Assembles every quality verdict a row carries into one cell: the
     decoded ``quality_flags`` bitmask names first (the canonical
-    verdict), then the pipeline ``photometry_flags`` tokens, the
-    matching-method ``zp_*_flags`` reasons, and the
+    verdict), then the pipeline ``photometry_flags`` tokens and the
     ``limit_consistent``/``diff_quality`` outcomes.  Empty when clean.
     """
-    m_low = str(method).strip().lower()
-    flag_col = next(
-        (c for c in (f"{zp_col}_flags", f"zp_{m_low}_flags") if c in df.columns),
-        None,
-    )
-    rel_col = next(
-        (
-            c
-            for c in (f"{zp_col}_reliable", f"zp_{m_low}_reliable")
-            if c in df.columns
-        ),
-        None,
-    )
     n = len(df)
     phot = (
         df["photometry_flags"].fillna("").astype(str)
         if "photometry_flags" in df.columns
         else pd.Series([""] * n, index=df.index)
-    )
-    zpf = (
-        df[flag_col].fillna("").astype(str)
-        if flag_col
-        else pd.Series([""] * n, index=df.index)
-    )
-    rel_ok = (
-        _series_to_bool(df[rel_col])
-        if rel_col is not None
-        else None
     )
     if "quality_flags" in df.columns:
         qfn = []
@@ -513,46 +484,13 @@ def _epoch_flags(df: pd.DataFrame, method: str, zp_col: str) -> pd.Series:
         if "diff_quality" in df.columns
         else pd.Series([""] * n, index=df.index)
     )
-    un_col = next(
-        (
-            c
-            for c in (f"{zp_col}_unassessed", f"zp_{m_low}_unassessed")
-            if c in df.columns
-        ),
-        None,
-    )
-    unas = (
-        df[un_col].fillna("").astype(str)
-        if un_col
-        else pd.Series([""] * n, index=df.index)
-    )
     out = []
-    for i, (p, z, q, lb, d, u) in enumerate(
-        zip(phot, zpf, qfn, lc_bad, dq, unas)
-    ):
+    for p, q, lb, d in zip(phot, qfn, lc_bad, dq):
         toks = []
         if q:
             toks.append(q)
         if p.strip():
             toks.append(p.strip())
-        if z.strip():
-            toks.append(z.strip())
-        # Only synthesize a ZP verdict when neither the bitmask names nor
-        # a flag reason already say it.
-        if (
-            rel_ok is not None
-            and not rel_ok.iloc[i]
-            and not z.strip()
-            and not q
-        ):
-            toks.append("zp unreliable")
-        # ZP checks that could not run are an assessment gap, not a
-        # detected defect - recorded as coverage, not a failure verdict.
-        if u.strip():
-            _un = ", ".join(
-                s.split(" (")[0].strip() for s in u.split(";") if s.strip()
-            )
-            toks.append(f"zp unassessed: {_un}")
         if lb:
             toks.append("limit inconsistent")
         if d in ("downgrade", "fail"):
@@ -1180,7 +1118,6 @@ def plot_lightcurve(
     plotted_inverted_hatch = False
     plotted_positive_flux_marker = False
     plotted_marginal_chi2_marker = False
-    plotted_zp_flag_marker = False
     mid_idx = (
         len(bands_in_data) - 1
     ) // 2  # reference band (offset 0) is the middle one
@@ -1511,38 +1448,6 @@ def plot_lightcurve(
                     ax.scatter([], [], s=get_marker_size('medium'), c=c, marker='o', edgecolors='black',
                              linewidth=0.8, label=leg_label if leg_label else "")
 
-            # Flagged-zeropoint epochs keep their detection marker (the
-            # calibrated columns stay populated by design) but get an open
-            # red ring so they cannot read as clean points.
-            _rel_col = next(
-                (
-                    c2
-                    for c2 in (
-                        f"{zp_col}_reliable",
-                        f"zp_{str(method).strip().lower()}_reliable",
-                    )
-                    if c2 in all_detects.columns
-                ),
-                None,
-            )
-            _unrel = (
-                ~_series_to_bool(all_detects[_rel_col])
-                if _rel_col is not None
-                else pd.Series(False, index=all_detects.index)
-            )
-            if bool(_unrel.any()):
-                plotted_zp_flag_marker = True
-                ax.scatter(
-                    x_transform(all_detects[_unrel].mjd),
-                    all_detects[_unrel]["plot_mag"],
-                    s=get_marker_size('medium') * 2.5,
-                    facecolors='none',
-                    edgecolors='red',
-                    linewidth=1.0,
-                    marker='o',
-                    zorder=4,
-                )
-
         if show_limits and not nondetects.empty:
             has_limits_plotted = True
             # Use ZTF-style SNU (5sigma) upper limit for non-detections where available
@@ -1563,35 +1468,6 @@ def plot_lightcurve(
                 alpha=0.85,
                 zorder=1,
             )
-            # Flagged ZPs also compromise the upper limits they calibrate.
-            _nd_rel_col = next(
-                (
-                    c2
-                    for c2 in (
-                        f"{zp_col}_reliable",
-                        f"zp_{str(method).strip().lower()}_reliable",
-                    )
-                    if c2 in nondetects.columns
-                ),
-                None,
-            )
-            _nd_unrel = (
-                ~_series_to_bool(nondetects[_nd_rel_col])
-                if _nd_rel_col is not None
-                else pd.Series(False, index=nondetects.index)
-            )
-            if bool(_nd_unrel.any()):
-                plotted_zp_flag_marker = True
-                ax.scatter(
-                    x_transform(nondetects[_nd_unrel].mjd),
-                    nondetects[_nd_unrel][limit_col] + band_offset,
-                    s=get_marker_size('medium') * 2.5,
-                    facecolors='none',
-                    edgecolors='red',
-                    linewidth=1.0,
-                    marker='o',
-                    zorder=4,
-                )
             # If this filter has only non-detections, still include it in the legend
             # as a standard detection marker (circle) so users can see the filter list.
             if all_detects.empty and leg_label:
@@ -1710,21 +1586,6 @@ def plot_lightcurve(
         )
         handles.append(marginal_handle)
         labels.append(f"Marginal (high chi^2, >{chi2_marginal_threshold:g})")
-    if plotted_zp_flag_marker and "ZP flagged unreliable" not in labels:
-        zp_flag_handle = Line2D(
-            [0],
-            [0],
-            color="black",
-            marker="o",
-            markersize=get_marker_size('medium'),
-            markerfacecolor="none",
-            markeredgecolor="red",
-            markeredgewidth=1.0,
-            ls="",
-            label="ZP flagged unreliable",
-        )
-        handles.append(zp_flag_handle)
-        labels.append("ZP flagged unreliable")
 
     # Choose number of legend columns so that the legend is taller than wide.
     n_labels = len(labels)
