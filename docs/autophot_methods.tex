@@ -138,7 +138,7 @@ vetting-heavy empirical PSF construction with an analytic composite-Moffat
 fallback and optional spatially varying gridded models, a least-squares /
 Poisson / MCMC family of PSF fitters with adaptive forced-photometry
 centroid windows, MCMC or robust zero-point fits with colour terms and
-optional spatial and magnitude-dependent corrections, template subtraction
+optional spatial corrections, template subtraction
 through SFFT \citep{russell2022sfft,hu2022sfft}, HOTPANTS
 \citep{becker2015hotpants}, or a self-contained ZOGY implementation
 \citep{zackay2016proper}, a matched-filter detection statistic with an
@@ -1109,18 +1109,13 @@ regression; \citealp{boggs1987odr}), and \code{ransac} (robust inlier
 search; \citealp{fischler1981ransac}). Calibrator
 outliers are rejected by iterative sigma clipping capped at
 \code{sigma\_clip\_max} seeded at a robust mode; a fast path accepts a
-clean fit early (\code{fast\_path\_max\_mad}); a PSF-vs-AP disagreement
-gate (\code{ap\_psf\_disagree\_min\_mag}) and a minimum inlier fraction
-(\code{min\_inlier\_fraction}, \code{max\_inlier\_mad}) guard against
-systematic loci.
+clean fit early (\code{fast\_path\_max\_mad}).
 
 \textbf{Extensions.} An optional spatial ZP surface
 (\code{spatial\_zp\_surface}: low-order polynomial in detector
 coordinates adopted only on a significant F-test improvement and bounded
 by \code{max\_correction\_mag}) models vignetting/illumination
-residuals, and a magnitude-dependent diagnostic
-(\code{magnitude\_dependent\_zp}) bins the residual locus to flag
-nonlinear response beyond \code{max\_zp\_trend\_mag}.
+residuals.
 
 \textbf{Zero-point error model.} The reported
 \code{zeropoint\_error} combines in quadrature the statistical error on
@@ -1132,9 +1127,9 @@ for field-correlated calibration systematics;
 $\mathrm{MAD}\times1.4826$ of the inlier locus and
 \code{zeropoint\_error\_stat} the pre-systematic component. Bootstrap
 resampling (\code{bootstrap\_resamples}) provides the sampling
-distribution. When a spatial surface is used, the effective number of
-independent calibrators (\code{spatial\_corr\_min\_neff\_frac}) inflates
-the error.
+distribution. A spatial block-bootstrap estimates the effective number
+of independent calibrators (\code{n\_eff}) and inflates the error when
+residuals correlate across the detector.
 
 \textbf{Target magnitudes.} For each photometry channel,
 $m_{\rm cal}=m_{\rm inst}+\mathrm{ZP}+c\,(C_{\rm target})$. When the
@@ -1454,15 +1449,13 @@ The \code{quality\_flags} integer combines per-epoch conditions
 classify unusable versus cautionary measurements for light-curve
 consumers. It is aggregated from the per-channel diagnostics already in
 the row: the photometric fitter's own flags, mask and annulus fractions,
-the zeropoint reliability verdict, and the difference-image quality
+the zeropoint availability, and the difference-image quality
 class, plus - for rows claimed as detections - the S/N,
 reduced-$\chi^2$, and flux-sign gates. Claimed-measurement gates apply
 only to claimed detections, so a routine upper limit is never counted
 fatal; calibration and subtraction verdicts apply to every row because
 they compromise the limit too. Additional targets carry the same
-column; epochs written before these columns existed parse their missing
-verdicts pessimistically (an absent \code{zp\_*\_reliable} reads as
-unreliable, an absent \code{quality\_flags} as unassessed).
+column.
 
 Flags travel with the values they qualify rather than masking them:
 calibrated magnitudes and fluxes stay populated even for flagged epochs
@@ -1470,23 +1463,13 @@ calibrated magnitudes and fluxes stay populated even for flagged epochs
 flag columns and not infer quality from NaNs. The columns a light-curve
 consumer should consult are \code{quality\_flags} (the combined
 verdict), \code{photometry\_flags} (pipeline veto tokens such as
-\code{target\_mask\_gt90}), \code{zp\_psf\_reliable} /
-\code{zp\_ap\_reliable} with \code{zp\_*\_flags} (the per-channel
-zeropoint verdict and its reasons, e.g.\ spatially correlated
-calibrators or a magnitude-dependent trend), \code{zp\_*\_unassessed}
-(the reliability checks that could not run on that epoch - an
-assessment gap is recorded, never read as a pass; the same gate set is
-applied identically on the model-fit, sigma-clip and median-fallback
-estimators, and MCMC convergence failures enter the flag list), the
-\code{ZP\_UNASSESSED} bitmask bit marks such epochs as degraded, and
-\code{zp\_*\_neff} and \code{zp\_*\_nsrc} (calibrator counts behind
-that verdict),
+\code{target\_mask\_gt90}),
+\code{zp\_*\_neff} and \code{zp\_*\_nsrc} (effective and raw calibrator
+counts behind the zeropoint),
 \code{diff\_quality} (\code{pass}/\code{downgrade}/\code{fail} for the
 subtracted epoch), and \code{limit\_consistent} (agreement between the
-injection-based and analytic depth estimates). The merged light-curve
-plot carries these through: epochs with a flagged zeropoint are marked
-with an open red ring, and the photometry table's \code{Flags} column
-joins the per-epoch tokens and zeropoint reasons for each row.
+injection-based and analytic depth estimates). The photometry table's
+\code{Flags} column joins the per-epoch tokens for each row.
 
 \begin{table}[ht]
 \centering\small
@@ -1500,7 +1483,7 @@ Bit range & Flags \\
 8--12 & PSF: few stars, poor fit, spatial variation, undersampled, model mismatch \\
 16--25 & fitting: low S/N, non-convergence (LSQ/MCMC), low ESS, at bound, \\
        & \hspace{1em} suspicious residuals, crowded, negative flux, MCMC fallback, degeneracy \\
-26--30 & pipeline: no/few-star zero-point, unreliable or partially assessed zero-point fit, poor alignment \\
+26--30 & pipeline: no/few-star zero-point, poor alignment \\
 \bottomrule
 \end{tabular}
 \end{table}
