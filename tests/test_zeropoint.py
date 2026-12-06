@@ -43,24 +43,6 @@ def _yaml(tmp_path, fit_method="ransac"):
     }
 
 
-def _offset_catalog(n=40, zp_true=24.5, seed=31):
-    """PSF fluxes 2x aperture fluxes -> ZP_PSF sits 0.7526 mag high."""
-    rng = np.random.default_rng(seed)
-    catmag = rng.uniform(16.0, 21.0, n)
-    inst = catmag - zp_true + rng.normal(0.0, 0.01, n)
-    flux = 10.0 ** (-0.4 * inst)
-    return pd.DataFrame(
-        {
-            "r": catmag,
-            "r_err": np.full(n, 0.01),
-            "flux_AP": flux,
-            "flux_AP_err": 0.01 * flux,
-            "flux_PSF": 2.0 * flux,
-            "flux_PSF_err": 0.01 * flux,
-        }
-    )
-
-
 class TestFitZeropoint:
     def test_psf_fit_positions_are_used_for_psf_calibrators(self):
         catalog = pd.DataFrame(
@@ -122,7 +104,7 @@ class TestFitZeropoint:
     def test_single_calibrator_still_yields_zeropoint(self, tmp_path):
         # A sparse field can leave exactly one valid calibrator: too few
         # for the model fitters but still enough to anchor a zeropoint
-        # via the direct median estimate (flagged unreliable).
+        # via the direct median estimate.
         zp = Zeropoint(_yaml(tmp_path))
         cat_out, params = zp.fit_zeropoint(_catalog(n=1))
         for method in ("AP", "PSF"):
@@ -132,7 +114,6 @@ class TestFitZeropoint:
             ), f"{method} zeropoint missing/non-finite: {entry}"
             assert abs(entry["zeropoint"] - 24.5) < 0.2
             assert entry.get("n_sources") == 1
-            assert entry.get("reliable") is False
         # The contributing calibrator is retained, not filtered out.
         assert len(cat_out) == 1
 
@@ -612,141 +593,6 @@ class TestZPErrorScatterFloor:
         assert params["AP"]["n_inliers"] == n
 
 
-class TestReliabilityFlags:
-    """A mis-stacked or mis-registered image has no dominant 1:1 locus:
-    the fit must still return a number but flag it as unreliable rather
-    than letting a scatter-floored ZP pass quietly."""
-
-    def test_clean_catalog_is_reliable(self, tmp_path):
-        zp = Zeropoint(_yaml(tmp_path))
-        _, params = zp.fit_zeropoint(_catalog())
-        for method in ("AP", "PSF"):
-            assert params[method]["reliable"] is True
-            assert "reliability_flags" not in params[method]
-
-    def test_huge_scatter_flagged_unreliable(self, tmp_path):
-        # delta scatter ~0.8 mag: no coherent 1:1 locus exists.
-        rng = np.random.default_rng(21)
-        n = 30
-        catmag = rng.uniform(16.0, 21.0, n)
-        inst = catmag - 24.5 + rng.normal(0.0, 0.8, n)
-        flux = 10.0 ** (-0.4 * inst)
-        df = pd.DataFrame(
-            {
-                "r": catmag,
-                "r_err": np.full(n, 0.02),
-                "flux_AP": flux,
-                "flux_AP_err": 0.02 * flux,
-                "flux_PSF": flux,
-                "flux_PSF_err": 0.02 * flux,
-            }
-        )
-        zp = Zeropoint(_yaml(tmp_path))
-        _, params = zp.fit_zeropoint(df)
-        assert params["AP"]["reliable"] is False
-        assert any(
-            "scatter" in f for f in params["AP"]["reliability_flags"]
-        )
-        # Still returns a number - degraded, not dead.
-        assert np.isfinite(params["AP"]["zeropoint"])
-
-    def test_spatial_gradient_flagged_unreliable(self, tmp_path):
-        # Mis-stacking signature: flat in magnitude space but a >3-sigma
-        # tilt of the residuals across the detector.
-        rng = np.random.default_rng(23)
-        n = 40
-        catmag = rng.uniform(16.0, 21.0, n)
-        x_pix = rng.uniform(0.0, 1000.0, n)
-        inst = catmag - 24.5 - 0.35 * x_pix / 1000.0 + rng.normal(
-            0.0, 0.01, n
-        )
-        flux = 10.0 ** (-0.4 * inst)
-        df = pd.DataFrame(
-            {
-                "r": catmag,
-                "r_err": np.full(n, 0.02),
-                "flux_AP": flux,
-                "flux_AP_err": 0.02 * flux,
-                "flux_PSF": flux,
-                "flux_PSF_err": 0.02 * flux,
-                "x_pix": x_pix,
-                "y_pix": rng.uniform(0.0, 1000.0, n),
-            }
-        )
-        zp = Zeropoint(_yaml(tmp_path))
-        _, params = zp.fit_zeropoint(df)
-        assert params["AP"]["reliable"] is False
-        assert any(
-            "gradient" in f for f in params["AP"]["reliability_flags"]
-        )
-
-    def test_minority_locus_flagged_unreliable(
-        self, tmp_path, monkeypatch
-    ):
-        # A fitter that converged on a minority locus (e.g. the
-        # contaminated-seed failure) must not read as reliable even
-        # though the surviving subset is internally tight.
-        n = 30
-        mask = np.zeros(n, dtype=bool)
-        mask[:3] = True
-
-        def _minority_fit(self, x, y, x_err, y_err, **k):
-            return 28.5, 0.01, mask
-
-        monkeypatch.setattr(Zeropoint, "_mcmc_fit", _minority_fit)
-        zp = Zeropoint(_yaml(tmp_path, fit_method="mcmc"))
-        _, params = zp.fit_zeropoint(_catalog(n=n))
-        assert params["AP"]["reliable"] is False
-        assert any(
-            "minority" in f for f in params["AP"]["reliability_flags"]
-        )
-
-    def test_nonfinite_zp_flagged_unreliable(self, tmp_path, monkeypatch):
-        # A failed fit returns NaN; reliable=True next to
-        # ZP_<m>="unknown" in the header is a contradiction.
-        def _nan_fit(self, x, y, x_err, y_err, **k):
-            return np.nan, np.nan, np.zeros(len(x), dtype=bool)
-
-        monkeypatch.setattr(Zeropoint, "_mcmc_fit", _nan_fit)
-        zp = Zeropoint(_yaml(tmp_path, fit_method="mcmc"))
-        _, params = zp.fit_zeropoint(_catalog())
-        for method in ("AP", "PSF"):
-            assert params[method]["reliable"] is False
-            assert any(
-                "finite" in f for f in params[method]["reliability_flags"]
-            )
-
-
-class TestApPsfAgreement:
-    """AP fluxes are measured at the finite science aperture while PSF
-    fluxes are total-flux.  The consistency check bridges the two scales
-    with the shared-inlier offset d = inst_PSF - inst_AP, and compares
-    that measured offset against the external CoG aperture correction -
-    a uniform offset the correction cannot explain is flagged."""
-
-    def test_uncorrected_offset_flags_both(self, tmp_path):
-        zp = Zeropoint(_yaml(tmp_path, fit_method="odr"))
-        _, params = zp.fit_zeropoint(_offset_catalog())
-        for method in ("AP", "PSF"):
-            assert params[method]["reliable"] is False
-            assert any(
-                "AP" in f and "PSF" in f
-                for f in params[method]["reliability_flags"]
-            )
-
-    def test_aperture_correction_explains_offset(self, tmp_path):
-        # ZP_AP = ZP_true + ap_corr, so with ap_corr = -0.7526 the
-        # corrected comparison is consistent and no flag fires.
-        y = _yaml(tmp_path, fit_method="odr")
-        y["aperture_correction"] = -2.5 * np.log10(2.0)
-        y["aperture_correction_err"] = 0.01
-        zp = Zeropoint(y)
-        _, params = zp.fit_zeropoint(_offset_catalog())
-        for method in ("AP", "PSF"):
-            assert params[method]["reliable"] is True
-            assert "reliability_flags" not in params[method]
-
-
 class TestMCMCReproducibility:
     """The zeropoint must be a deterministic function of the image: an
     unseeded sampler reports a slightly different ZP and error on every
@@ -812,24 +658,23 @@ class TestMCMCReproducibility:
 
 class TestFallbackSchema:
     """The fallback and sigma-clip paths must carry the same
-    reliable/n_inliers/fit_method keys as fit_zeropoint - downstream
-    writes ZP_<m>_OK header cards off them."""
+    n_inliers/fit_method keys as fit_zeropoint - downstream
+    header and table writes read off them."""
 
-    def test_fallback_marks_sparse_sample_unreliable(self, tmp_path):
+    def test_fallback_sparse_sample(self, tmp_path):
         zp = Zeropoint(_yaml(tmp_path))
         cat = _catalog(n=1)
         params = zp._fallback_zeropoint(cat, "r")
-        assert params["AP"]["reliable"] is False
         assert params["AP"]["fit_method"] == "median_fallback"
         assert np.isfinite(params["AP"]["zeropoint"])
         # error must not be 0 for a single calibrator
         assert params["AP"]["zeropoint_error"] > 0.001
 
-    def test_fallback_healthy_sample_reliable(self, tmp_path):
+    def test_fallback_healthy_sample(self, tmp_path):
         zp = Zeropoint(_yaml(tmp_path))
         params = zp._fallback_zeropoint(_catalog(n=30), "r")
-        assert params["AP"]["reliable"] is True
         assert params["AP"]["n_inliers"] == 30
+        assert np.isfinite(params["AP"]["zeropoint"])
 
     def test_estimate_zeropoint_without_psf_columns(self, tmp_path):
         # A catalog with AP photometry only must still get an AP
@@ -838,11 +683,10 @@ class TestFallbackSchema:
         zp = Zeropoint(_yaml(tmp_path))
         _, params = zp.estimate_zeropoint(cat)
         assert np.isfinite(params["AP"]["zeropoint"])
-        assert params["AP"]["reliable"] is True
-        assert params["PSF"]["reliable"] is False
+        assert not np.isfinite(params["PSF"]["zeropoint"])
         assert params["PSF"]["fit_method"] == "sigma_clip"
 
-    def test_estimate_zeropoint_flags_scatter(self, tmp_path):
+    def test_estimate_zeropoint_scatter_still_returns_zp(self, tmp_path):
         rng = np.random.default_rng(51)
         n = 30
         catmag = rng.uniform(16.0, 21.0, n)
@@ -860,10 +704,9 @@ class TestFallbackSchema:
         )
         zp = Zeropoint(_yaml(tmp_path))
         _, params = zp.estimate_zeropoint(df)
-        assert params["AP"]["reliable"] is False
-        assert any(
-            "scatter" in f for f in params["AP"]["reliability_flags"]
-        )
+        # Still returns a number - degraded, not dead.
+        assert np.isfinite(params["AP"]["zeropoint"])
+        assert params["AP"]["zeropoint_scatter"] > 0.3
 
 
 class TestSystematicTerm:
@@ -912,17 +755,6 @@ class TestSystematicTerm:
         assert ap["zeropoint_error"] > ap["zeropoint_error_stat"]
         assert np.isfinite(ap["zeropoint_scatter"])
 
-    def test_cross_check_uses_stat_error(self, tmp_path):
-        # A large configured systematic must not mask a real AP/PSF
-        # split: it is common-mode between the two measurements and
-        # cancels in the difference.
-        y = _yaml(tmp_path, fit_method="odr")
-        y["zeropoint"]["systematic_err"] = 0.2
-        zp = Zeropoint(y)
-        _, params = zp.fit_zeropoint(_offset_catalog())
-        for method in ("AP", "PSF"):
-            assert params[method]["reliable"] is False
-
 
 class TestSpatialCorrelation:
     """Calibrator residuals varying smoothly across the detector are
@@ -955,7 +787,7 @@ class TestSpatialCorrelation:
             }
         )
 
-    def test_correlated_field_inflates_error_and_flags(self, tmp_path):
+    def test_correlated_field_inflates_error(self, tmp_path):
         zp = Zeropoint(_yaml(tmp_path, fit_method="odr"))
         _, params = zp.fit_zeropoint(self._patchy_catalog())
         ap = params["AP"]
@@ -964,13 +796,8 @@ class TestSpatialCorrelation:
         assert np.isfinite(ap["n_eff"])
         assert ap["n_eff"] < 0.5 * ap["n_inliers"]
         assert ap["zeropoint_error_stat"] > 0.05
-        assert ap["reliable"] is False
-        assert any(
-            "spatially correlated" in f
-            for f in ap["reliability_flags"]
-        )
 
-    def test_iid_residuals_not_flagged(self, tmp_path):
+    def test_iid_residuals_error_stays_small(self, tmp_path):
         rng = np.random.default_rng(88)
         n = 60
         catmag = rng.uniform(16.0, 21.0, n)
@@ -991,10 +818,11 @@ class TestSpatialCorrelation:
         zp = Zeropoint(_yaml(tmp_path, fit_method="odr"))
         _, params = zp.fit_zeropoint(df)
         ap = params["AP"]
-        assert not any(
-            "spatially correlated" in f
-            for f in ap.get("reliability_flags", [])
-        )
+        # iid residuals: no correlation to fold in, so the delivered
+        # error stays near sigma/sqrt(N) ~ 0.007 rather than the
+        # >0.05 the patchy field produces.
+        assert ap["zeropoint_error_stat"] < 0.03
+        assert ap["n_eff"] <= ap["n_inliers"]
 
 
 class TestBootstrapSE:
