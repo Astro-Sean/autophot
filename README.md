@@ -127,7 +127,7 @@ e.g. `from autophot.analysis.lightcurve import plot_lightcurve`.
 <h2 align="center">Citation</h2>
 
 
-It has been used in <!-- citation-count -->85<!-- /citation-count --> papers so far (updated: <!-- citation-date -->05-12-2026<!-- /citation-date -->; [full list on SciX](https://scixplorer.org/search?q=citations%28bibcode%3A2022A%26A...667A..62B%29&sort=date%20desc)).
+It has been used in <!-- citation-count -->86<!-- /citation-count --> papers so far (updated: <!-- citation-date -->07-12-2026<!-- /citation-date -->; [full list on SciX](https://scixplorer.org/search?q=citations%28bibcode%3A2022A%26A...667A..62B%29&sort=date%20desc)).
 
 
 ![Cumulative count of papers citing AutoPhOT](figures/citations_over_time.png)
