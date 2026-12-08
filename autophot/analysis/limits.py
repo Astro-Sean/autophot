@@ -1604,6 +1604,11 @@ class Limits:
             # Validate the S/N detection gate: it must be a finite, positive
             # number -- a NaN or non-positive threshold would trivially "detect"
             # (or never detect) every trial and corrupt the limit.
+            if detection_limit is None:
+                # Direct callers: honor limiting_magnitude.detection_limit so
+                # the config key is not silently ignored (main.py resolves
+                # it against photometry.detection_limit and passes the arg).
+                detection_limit = lim_cfg.get("detection_limit", None)
             try:
                 effective_snr_limit = (
                     float(detection_limit) if detection_limit is not None else 3.0
@@ -3633,6 +3638,11 @@ class Limits:
             inject_lmag_err = np.nan
             inject_lmag_raw = np.nan  # pre-calibration crossing when the S/N gate is scaled
             _snr_gate_factor = 1.0    # empirical error-scale applied to the detection gate
+            # The factor the calibration actually measured, before the
+            # corrected-crossing solve may roll the gate back to 1.0 --
+            # recorded so the details can distinguish "k measured ~1"
+            # from "k measured, applied, then reverted".
+            _cal_factor_measured = np.nan
             bracket_steps: list[tuple] = []
             bisect_steps: list[tuple] = []
             # Per-magnitude probe history for the INFO-level injection
@@ -3890,24 +3900,17 @@ class Limits:
                 # ---- Bracket phase ------------------------------------------
                 step = 0.5
                 max_steps = 30
-                plot_injection_recovery = (self.input_yaml.get("limiting_magnitude") or {}).get("plot_injection_recovery", False)
 
-                if plot_injection_recovery:
-                    # Start artificially bright so the plot spans the full curve.
-                    m_bright = -10.0
-                    c_bright, _, f_bright, _ = run_trials_at_mag(m_bright, pool=pool)
-                    going_faint = c_bright >= completeness_target
-                    m_faint, c_faint = m_bright, c_bright
-                    f_faint = f_bright
-                    bracket_steps.append((m_bright, c_bright, f_bright, np.nan))
-                else:
-                    # Skip the -10.0 trial; start from the initial guess.
-                    m_bright = float(initialGuess) if np.isfinite(initialGuess) else -5.0
-                    c_bright, _, f_bright, _ = run_trials_at_mag(m_bright, pool=pool)
-                    going_faint = c_bright >= completeness_target
-                    m_faint, c_faint = m_bright, c_bright
-                    f_faint = f_bright
-                    bracket_steps.append((m_bright, c_bright, f_bright, np.nan))
+                # Start from the initial guess.  (The old plot-mode sweep
+                # from m=-10 re-ran the science search on a cosmetic grid:
+                # hundreds of extra trials whose saturated-regime z-scores
+                # then dominated the gate-calibration sample.)
+                m_bright = float(initialGuess) if np.isfinite(initialGuess) else -5.0
+                c_bright, _, f_bright, _ = run_trials_at_mag(m_bright, pool=pool)
+                going_faint = c_bright >= completeness_target
+                m_faint, c_faint = m_bright, c_bright
+                f_faint = f_bright
+                bracket_steps.append((m_bright, c_bright, f_bright, np.nan))
 
                 for _ in range(max_steps):
                     m_test = m_faint + step if going_faint else m_bright - step
@@ -4111,6 +4114,7 @@ class Limits:
                             _kc = float(
                                 getattr(_cal_res, "calibration_factor", np.nan)
                             )
+                            _cal_factor_measured = _kc
                             _clip = lim_cfg.get("uncal_factor_clip", [0.5, 2.0])
                             _c_lo, _c_hi = float(_clip[0]), float(_clip[1])
                             # Same heavy-tail guard as the output-column
@@ -4439,69 +4443,6 @@ class Limits:
                                 float(err_boot),
                             )
 
-                # ---- Extended injection trials for plotting ----
-                # Bracket/bisect steps already span the magnitude range.
-                extended_steps = []
-
-                # ---- Plot completeness curve (still inside pool context) -----
-                # Plotting must never discard a successfully computed limit:
-                # any failure here is logged and the limit is still returned.
-                if plot:
-                    try:
-                        self._plot_completeness(
-                            None,  # No sample_mags
-                            None,  # No completeness_groups
-                            None,  # No medians
-                            bracket_steps,
-                            bisect_steps,
-                            inject_lmag,
-                            completeness_target,
-                            zeropoint,
-                            recovery_method,
-                            position=position,
-                            counts_ref=counts_ref,
-                            exposure_time=exposure_time,
-                            extended_steps=extended_steps,
-                            image_zeropoint=image_zeropoint,
-                            snr_limit=effective_snr_limit,
-                            snr_gate_factor=_snr_gate_factor,
-                            inject_lmag_err=inject_lmag_err,
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "Completeness plot failed (%s); limiting magnitude result unaffected.",
-                            exc,
-                        )
-
-                    # Detection-limit demo plot removed by request.
-
-                # Optional: EMCEE diagnostic plot for one representative injected trial.
-                if (
-                    plot
-                    and recovery_method == "EMCEE"
-                    and bool((lim_cfg.get("emcee_save_diagnostic_plot", True)))
-                    and np.isfinite(inject_lmag)
-                ):
-                    try:
-                        self._save_emcee_recovery_diagnostic(
-                            cutout=cutout,
-                            background_rms=background_rms,
-                            epsf_model=epsf_model,
-                            position=position,
-                            m_inj=float(inject_lmag),
-                            flux_for_mag=flux_for_mag,
-                            avoid_positions=_avoid_positions_cutout(),
-                        )
-                    except Exception:
-                        # Diagnostic figure only - never let it kill the
-                        # limit solve, but log why it failed: a bare pass
-                        # here hid a store_samples misconfiguration that
-                        # made this figure silently never appear.
-                        logger.warning(
-                            "EMCEE recovery diagnostic figure failed",
-                            exc_info=True,
-                        )
-
             # =================================================================
             # Log result
             # =================================================================
@@ -4615,6 +4556,9 @@ class Limits:
             inject_lmag_target = np.nan
             inject_lmag_err_target = np.nan
             inject_lmag_target_n = 0
+            # None = interpolated crossing; "faint"/"bright" = grid-edge
+            # bound on that side (the curve never straddled the target).
+            inject_lmag_target_bounded = None
             if _target_stream_on and _target_flag_cache:
                 try:
                     _tc = {
@@ -4670,30 +4614,72 @@ class Limits:
                                 abs(hi_t - lo_t) * s_w
                             )
                     else:
-                        # No straddle: completeness at the faintest evaluated
-                        # magnitude is already below target, or the curve is
-                        # non-monotone at one position.  The bound is the
-                        # shallow end of the evaluated grid.
+                        # No straddling pair: the target-pixel completeness
+                        # never crosses completeness_target on the evaluated
+                        # grid (an empty _tpairs means every evaluated point
+                        # sits on the same side of the target).  Report the
+                        # probed edge as a flagged BOUND, not an interpolated
+                        # crossing.  All-detects means the true crossing is
+                        # deeper than the faintest evaluated magnitude
+                        # ("faint" bound); all-misses means it is brighter
+                        # than the brightest evaluated magnitude ("bright"
+                        # bound - the gate effectively fails at this pixel).
                         if _tms:
-                            inject_lmag_target = float(_tms[-1])
+                            if _tc[_tms[-1]] >= completeness_target:
+                                inject_lmag_target = float(_tms[-1])
+                                inject_lmag_target_bounded = "faint"
+                            else:
+                                inject_lmag_target = float(_tms[0])
+                                inject_lmag_target_bounded = "bright"
                             inject_lmag_target_n = int(
-                                len(_target_flag_cache[f"{_tms[-1]:.12f}"])
+                                len(
+                                    _target_flag_cache[
+                                        f"{inject_lmag_target:.12f}"
+                                    ]
+                                )
+                            )
+                            logger.warning(
+                                "Target-position completeness does not "
+                                "bracket %.0f%%: reporting the %s grid edge "
+                                "m=%.3f as a bound, not a crossing.",
+                                100.0 * completeness_target,
+                                inject_lmag_target_bounded,
+                                inject_lmag_target,
                             )
                 except Exception:
                     inject_lmag_target = np.nan
+                    inject_lmag_target_bounded = None
                 if np.isfinite(inject_lmag_target):
-                    _dmsg = (
-                        "Target-position depth: m50=%.4f over %d trials/mag "
-                        "(field-annulus m50=%.4f)."
-                    )
-                    logger.info(
-                        _dmsg,
-                        inject_lmag_target,
-                        inject_lmag_target_n,
-                        float(inject_lmag)
-                        if np.isfinite(inject_lmag)
-                        else np.nan,
-                    )
+                    if inject_lmag_target_bounded:
+                        _dmsg = (
+                            "Target-position depth: m50=%.4f (%s-side bound, "
+                            "%d trials at the edge mag; field-annulus "
+                            "m50=%.4f)."
+                        )
+                    else:
+                        _dmsg = (
+                            "Target-position depth: m50=%.4f over %d trials/mag "
+                            "(field-annulus m50=%.4f)."
+                        )
+                    if inject_lmag_target_bounded:
+                        logger.info(
+                            _dmsg,
+                            inject_lmag_target,
+                            inject_lmag_target_bounded,
+                            inject_lmag_target_n,
+                            float(inject_lmag)
+                            if np.isfinite(inject_lmag)
+                            else np.nan,
+                        )
+                    else:
+                        logger.info(
+                            _dmsg,
+                            inject_lmag_target,
+                            inject_lmag_target_n,
+                            float(inject_lmag)
+                            if np.isfinite(inject_lmag)
+                            else np.nan,
+                        )
 
             # Total-flux bound at the target pixel.  The conditional
             # crossing inject_lmag_target measures the ADDITIONAL flux
@@ -4858,9 +4844,14 @@ class Limits:
             _prefer_target = bool(
                 lim_cfg.get("inject_prefer_target_depth", True)
             )
+            # A "bright" bound means the gate detected NOTHING at the
+            # target pixel even at the brightest evaluated magnitude -
+            # adopting that number would silently report a shallower
+            # field edge, not a target depth, so it is refused.
             if (
                 _prefer_target
                 and np.isfinite(_adopt_target_depth)
+                and inject_lmag_target_bounded != "bright"
                 and inject_lmag_target_n
                 >= int(lim_cfg.get("inject_target_min_trials", 8))
             ):
@@ -4894,9 +4885,77 @@ class Limits:
                             _dm_resid,
                         )
                     )
+                if inject_lmag_target_bounded:
+                    logger.warning(
+                        "Adopted target depth %.3f is a %s-side grid bound, "
+                        "not an interpolated crossing: the target-pixel "
+                        "completeness curve never straddled the target on "
+                        "the evaluated grid.  Reported error is a floor; "
+                        "treat the depth as >= this value.",
+                        float(inject_lmag),
+                        inject_lmag_target_bounded,
+                    )
             else:
                 inject_lmag_field = np.nan
                 inject_lmag_err_field = np.nan
+
+            # ---- Diagnostic plots (after target-stream adoption) -----------
+            # Drawn after adoption so the figure's "adopted limit" is the
+            # value actually reported; previously it rendered the
+            # pre-adoption annulus crossing and disagreed with the record.
+            # Plot failures must never discard a computed limit.
+            if plot:
+                try:
+                    self._plot_completeness(
+                        bracket_steps,
+                        bisect_steps,
+                        inject_lmag,
+                        completeness_target,
+                        zeropoint,
+                        recovery_method,
+                        position=position,
+                        counts_ref=counts_ref,
+                        exposure_time=exposure_time,
+                        image_zeropoint=image_zeropoint,
+                        snr_limit=effective_snr_limit,
+                        snr_gate_factor=_snr_gate_factor,
+                        inject_lmag_err=inject_lmag_err,
+                        adopted_stream=(
+                            "target" if np.isfinite(inject_lmag_field) else None
+                        ),
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Completeness plot failed (%s); limiting magnitude result unaffected.",
+                        exc,
+                    )
+
+            # Optional: EMCEE diagnostic plot for one representative injected trial.
+            if (
+                plot
+                and recovery_method == "EMCEE"
+                and bool((lim_cfg.get("emcee_save_diagnostic_plot", True)))
+                and np.isfinite(inject_lmag)
+            ):
+                try:
+                    self._save_emcee_recovery_diagnostic(
+                        cutout=cutout,
+                        background_rms=background_rms,
+                        epsf_model=epsf_model,
+                        position=position,
+                        m_inj=float(inject_lmag),
+                        flux_for_mag=flux_for_mag,
+                        avoid_positions=_avoid_positions_cutout(),
+                    )
+                except Exception:
+                    # Diagnostic figure only - never let it kill the
+                    # limit solve, but log why it failed: a bare pass
+                    # here hid a store_samples misconfiguration that
+                    # made this figure silently never appear.
+                    logger.warning(
+                        "EMCEE recovery diagnostic figure failed",
+                        exc_info=True,
+                    )
 
             # ---- Zero-flux false-alarm rate --------------------------------
             # Trial-level analogue of the production empirical-FAP veto:
@@ -5045,6 +5104,29 @@ class Limits:
                     ),
                     "inject_lmag_target_n": int(inject_lmag_target_n),
                     "target_stream_on": bool(_target_stream_on),
+                    # Grid-edge bound direction for the target-stream value:
+                    # "faint" (true crossing deeper than the probed edge -
+                    # the depth is >= this value) or "bright" (no detections
+                    # at any evaluated magnitude; refused for adoption).
+                    # None = an interpolated crossing.
+                    "inject_lmag_target_bounded": inject_lmag_target_bounded,
+                    # Whether the reported inject_lmag itself is a grid-edge
+                    # bound rather than an interpolated crossing.
+                    "inject_lmag_bounded": bool(
+                        np.isfinite(inject_lmag_field)
+                        and inject_lmag_target_bounded is not None
+                    ),
+                    # Gate-calibration provenance: the measured empirical
+                    # factor and whether its re-solved crossing was adopted.
+                    # A failed corrected solve reverts the gate to 1.0 -
+                    # snr_gate_factor alone could not distinguish that
+                    # rollback from a clean k=1 measurement.
+                    "snr_gate_cal_factor": (
+                        float(_cal_factor_measured)
+                        if np.isfinite(_cal_factor_measured)
+                        else np.nan
+                    ),
+                    "snr_gate_cal_applied": bool(_snr_gate_factor != 1.0),
                     # Total-flux bound at the target pixel: the conditional
                     # crossing plus the pre-existing residual flux.  This
                     # is the adopted target depth when finite; it cannot
@@ -5874,9 +5956,6 @@ class Limits:
 
     def _plot_completeness(
         self,
-        sample_mags,
-        completeness_groups,
-        medians,
         bracket_steps,
         bisect_steps,
         inject_lmag,
@@ -5886,18 +5965,23 @@ class Limits:
         position=None,
         counts_ref=None,
         exposure_time=None,
-        extended_steps=None,
         image_zeropoint=None,
         snr_limit=None,
         snr_gate_factor=None,
         multi_snr_details=None,
         inject_lmag_err=None,
+        adopted_stream=None,
     ) -> None:
         """
         Plot the completeness curve.
-        If sample_mags is None, only shows bracket/bisect trajectories (no bar chart).
-        If multi_snr_details is provided, draws all S/N thresholds' trajectories
-        with distinct colors on the same plot.
+
+        Draws the bracket/bisection search trajectories and marks the
+        adopted m50.  When the target-position stream adopted a different
+        depth than the annulus crossing, ``inject_lmag`` is the value
+        actually reported and ``adopted_stream`` says which stream it came
+        from ("target"/"field").  If ``multi_snr_details`` is provided,
+        draws all S/N thresholds' trajectories with distinct colors on the
+        same plot.
         """
         logger = logging.getLogger(__name__.rsplit(".", 1)[-1])
 
@@ -5910,16 +5994,6 @@ class Limits:
                 selected_zeropoint = image_zeropoint.get("AP", {}).get("zeropoint", zeropoint)
         else:
             selected_zeropoint = zeropoint
-        # sample_mags=None -> trajectory only, no bar chart.
-        if sample_mags is not None:
-            order = np.argsort(sample_mags)
-            mags_sorted = sample_mags[order]
-            groups_sorted = [completeness_groups[i] for i in order]
-            medians_sorted = np.asarray([medians[i] for i in order], float)
-        else:
-            mags_sorted = None
-            groups_sorted = None
-            medians_sorted = None
 
         fpath = str(self.input_yaml.get("fpath", "frame"))
         base = os.path.splitext(os.path.basename(fpath))[0]
@@ -5945,40 +6019,6 @@ class Limits:
 
         # Trajectories are drawn as scatter + arrows, not a polyline: a single
         # line makes the bisection look like it "jumps" across large intervals.
-
-        if mags_sorted is not None:
-            # Bar width follows the actual magnitude spacing: a fixed 0.15
-            # leaves gaps on coarse grids and overlaps on fine ones.
-            if len(mags_sorted) > 1:
-                _sp = float(np.median(np.diff(mags_sorted)))
-                widths = float(np.clip(0.8 * abs(_sp), 0.02, 0.3))
-            else:
-                widths = 0.15
-            n_trials = np.array([max(1, len(g)) for g in groups_sorted], dtype=float)
-            p = np.clip(medians_sorted, 0.0, 1.0)
-            p_percent = p * 100
-            # Binomial standard error (normal approx) for visual guidance.
-            p_err = np.sqrt(np.maximum(p * (1.0 - p) / n_trials, 0.0)) * 100
-
-            ax.bar(
-                mags_sorted,
-                p_percent,
-                width=widths,
-                color="#B0C4DE",
-                edgecolor="#4D4D4D",
-                linewidth=0.5,
-                zorder=2,
-            )
-            ax.errorbar(
-                mags_sorted,
-                p_percent,
-                yerr=p_err,
-                fmt="none",
-                ecolor="#4D4D4D",
-                elinewidth=0.5,
-                capsize=get_marker_size('medium') / 4,
-                zorder=3,
-            )
 
         # Adopted limit: use the interpolated m50 (inject_lmag) rather than the
         # last evaluated step (which can be above/below 50%).
@@ -6106,6 +6146,10 @@ class Limits:
                 if inject_lmag_err is not None and np.isfinite(inject_lmag_err)
                 else np.nan
             )
+            _stream_tag = {
+                "target": " [target px]",
+                "field": " [annulus]",
+            }.get(adopted_stream or "", "")
             if np.isfinite(adopted_mag):
                 if np.isfinite(_adopted_err) and _adopted_err > 0:
                     ax.axvspan(
@@ -6115,11 +6159,12 @@ class Limits:
                     )
                     _m50_lab = (
                         f"Adopted limit m50 = {adopted_mag:.2f} "
-                        f"$\\pm$ {_adopted_err:.2f}{snr_label}"
+                        f"$\\pm$ {_adopted_err:.2f}{snr_label}{_stream_tag}"
                     )
                 else:
                     _m50_lab = (
-                        f"Adopted limit m50 = {adopted_mag:.2f}{snr_label}"
+                        f"Adopted limit m50 = {adopted_mag:.2f}"
+                        f"{snr_label}{_stream_tag}"
                     )
                 ax.axvline(adopted_mag, color="k", lw=0.6, ls="--",
                            label=_m50_lab, zorder=6)
@@ -6143,16 +6188,13 @@ class Limits:
 
         # When every injection site was vetoed upstream, none of the data
         # sources below have entries and the panel would save blank.
-        _drew_data = mags_sorted is not None and len(mags_sorted) > 0
         if multi_snr_details is not None and len(multi_snr_details) > 1:
-            _drew_data = _drew_data or any(
+            _drew_data = any(
                 d.get("bracket_steps") or d.get("bisect_steps")
                 for d in multi_snr_details
             )
         else:
-            _drew_data = (
-                _drew_data or bool(bracket_steps) or bool(bisect_steps)
-            )
+            _drew_data = bool(bracket_steps) or bool(bisect_steps)
         if not _drew_data:
             ax.text(
                 0.5,
@@ -6227,31 +6269,25 @@ class Limits:
                 Line2D([0], [0], color="0.35", lw=0.8, ls="--",
                        label="Adopted m50"),
             ]
-            # Matplotlib fills legends column-major: to get thresholds on
-            # the first row and roles on the second, interleave one role
-            # after each of the first three threshold handles.  Beyond four
-            # thresholds there is no clean 2-row grid, so fall back to
-            # thresholds-first ordering with roles in the last column.
-            _n_thr = len(_handles)
-            if _n_thr <= 4:
-                _ordered = []
-                for _i, _h in enumerate(_handles):
-                    _ordered.append(_h)
-                    if _i < len(_role_handles):
-                        _ordered.append(_role_handles[_i])
-                # Roles outnumber thresholds for n_thr < 3 - keep the rest.
-                _ordered.extend(_role_handles[_n_thr:])
-                _handles = _ordered
-                _ncol = 4 if _n_thr == 4 else 3
-            else:
-                _handles = _handles + _role_handles
-                _ncol = 3
-            ax.legend(
+            # Two stacked legends: a threshold row whose width tracks the
+            # number of S/N cuts, and a fixed 3-column role row below.
+            # The old single-legend interleave produced ragged columns for
+            # 2-3 thresholds.
+            _leg_thr = ax.legend(
                 handles=_handles,
                 loc="upper center",
-                bbox_to_anchor=(0.5, -0.13),
+                bbox_to_anchor=(0.5, -0.08),
                 fontsize=8, frameon=False,
-                ncol=_ncol,
+                ncol=min(4, max(1, len(_handles))),
+                handlelength=1.5, columnspacing=1.0,
+            )
+            ax.add_artist(_leg_thr)
+            ax.legend(
+                handles=_role_handles,
+                loc="upper center",
+                bbox_to_anchor=(0.5, -0.16),
+                fontsize=8, frameon=False,
+                ncol=3,
                 handlelength=1.5, columnspacing=1.0,
             )
         else:
@@ -6281,13 +6317,12 @@ class Limits:
         plt.close(fig)
 
         # ---- Plot injection recovery vs magnitude (apparent vs instrumental) ----
-        if bracket_steps or bisect_steps or extended_steps:
+        if bracket_steps or bisect_steps:
             plot_injection_recovery = (self.input_yaml.get("limiting_magnitude") or {}).get("plot_injection_recovery", False)
             if plot_injection_recovery:
                 self._plot_injection_recovery(
                     bracket_steps,
                     bisect_steps,
-                    extended_steps,
                     inject_lmag,
                     zeropoint,
                     selected_zeropoint,
@@ -6297,13 +6332,13 @@ class Limits:
                     counts_ref=counts_ref,
                     exposure_time=exposure_time,
                     recovery_method=recovery_method,
+                    completeness_target=completeness_target,
                 )
 
     def _plot_injection_recovery(
         self,
         bracket_steps,
         bisect_steps,
-        extended_steps,
         inject_lmag,
         zeropoint,
         selected_zeropoint,
@@ -6313,20 +6348,24 @@ class Limits:
         counts_ref=None,
         exposure_time=None,
         recovery_method=None,
+        completeness_target=0.5,
     ) -> None:
         """
         Plot injected vs recovered apparent magnitude.
 
-        Detected sources follow the 1:1 line; non-detections flatten out.
-        Catalog sources are overplotted for comparison.
+        Points classified as detected (recovery fraction >=
+        completeness_target) are drawn as recovered-vs-injected magnitudes;
+        magnitudes that fail the recovery target are drawn as 'x' markers
+        on the 1:1 line with a downward limit arrow, since a median
+        recovered flux cannot distinguish a failed trial.  Catalog sources
+        are overplotted for comparison.
         """
         import matplotlib.pyplot as plt
         from ..core.plotting_utils import get_color, get_marker_size, get_alpha, get_line_width, get_okabe_color
 
         logger = logging.getLogger(__name__.rsplit(".", 1)[-1])
 
-        # Prefer the denser extended grid; bracket/bisect steps are the fallback.
-        all_steps = extended_steps if extended_steps else (bracket_steps + bisect_steps)
+        all_steps = list(bracket_steps) + list(bisect_steps)
         if not all_steps:
             logger.warning("No injection steps to plot")
             return
@@ -6419,25 +6458,13 @@ class Limits:
         else:
             recovered_apparent_err = np.full_like(recovered_apparent, np.nan)
 
-        # Separate detected vs non-detected (use 50% threshold)
-        detected_mask = det_rates >= 0.5
+        # Separate detected vs non-detected magnitudes against the actual
+        # completeness target (previously hardcoded to 0.5).
+        detected_mask = det_rates >= float(completeness_target)
         detected_injected = injected_apparent[detected_mask]
         detected_recovered = recovered_apparent[detected_mask]
         detected_recovered_err = recovered_apparent_err[detected_mask]
         nondet_injected = injected_apparent[~detected_mask]
-        nondet_recovered = recovered_apparent[~detected_mask]
-
-        # Per-magnitude scatter of recovered mags, for the errorbar overlay.
-        unique_mags = np.unique(injected_apparent)
-        recovered_means = []
-        recovered_stds = []
-        for mag in unique_mags:
-            mask = injected_apparent == mag
-            if np.sum(mask) > 0:
-                recovered_means.append(np.mean(recovered_apparent[mask]))
-                recovered_stds.append(np.std(recovered_apparent[mask]))
-        recovered_means = np.array(recovered_means)
-        recovered_stds = np.array(recovered_stds)
 
         catalog = getattr(self, 'catalog', None)
         transient_apparent = None
@@ -6477,7 +6504,6 @@ class Limits:
 
         plt.ioff()
         fig, ax = plt.subplots(figsize=set_size(340, 1))
-        plt.subplots_adjust(left=0.15, right=0.95, top=0.95, bottom=0.15)
 
         if zeropoint_apparent is not None and len(zeropoint_apparent) > 0:
             ax.scatter(
@@ -6520,22 +6546,40 @@ class Limits:
                 elinewidth=0.5,
                 markeredgecolor='black',
                 markeredgewidth=0.5,
-                label=f"Detected injected [{len(detected_injected)}]",
+                label=f"Detected injected [{len(detected_injected)} mags]",
                 zorder=10,
             )
 
         if len(nondet_injected) > 0:
+            # A magnitude that fails the recovery target is not a measured
+            # recovered flux: the gate is S/N-based, so the per-magnitude
+            # median still sits on the 1:1 line and cannot "flatten out".
+            # Draw an 'x' on the diagonal plus a short limit arrow toward
+            # fainter recovered mags - the honest encoding of a bound.
             ax.scatter(
                 nondet_injected,
-                nondet_recovered,
+                nondet_injected,
                 s=get_marker_size('medium'),
                 c=get_okabe_color('red'),
                 alpha=get_alpha('medium'),
                 marker='x',
                 linewidth=1.0,
-                label=f"Non-detected injected [{len(nondet_injected)}]",
+                label=f"Non-detected injected [{len(nondet_injected)} mags]",
                 zorder=8,
             )
+            for _m in nondet_injected:
+                ax.annotate(
+                    "",
+                    xy=(_m, _m + 0.35),
+                    xytext=(_m, _m),
+                    arrowprops=dict(
+                        arrowstyle="-|>",
+                        color=get_okabe_color('red'),
+                        lw=0.6,
+                        alpha=0.7,
+                    ),
+                    zorder=8,
+                )
 
         # 1:1 locus = perfect recovery.
         if len(injected_apparent) > 0:
@@ -6548,20 +6592,6 @@ class Limits:
                 lw=0.5,
                 zorder=15,
                 label="Expected (1:1)",
-            )
-
-        if len(unique_mags) > 0:
-            ax.errorbar(
-                unique_mags,
-                recovered_means,
-                xerr=None,  # injected magnitude is a known value
-                yerr=recovered_stds,  # measured scatter on the recovered magnitude
-                fmt='none',
-                color=get_okabe_color('blue'),
-                alpha=get_alpha('medium'),
-                elinewidth=0.5,
-                capsize=get_marker_size('medium') / 4,
-                zorder=7,
             )
 
         if np.isfinite(inject_lmag):
@@ -6613,7 +6643,8 @@ class Limits:
 
         ax.set_xlabel("Injected Apparent Magnitude [mag]", fontsize=9)
         ax.set_ylabel("Recovered Apparent Magnitude [mag]", fontsize=9)
-        ax.invert_xaxis()
+        # Match the completeness panel's convention: fainter magnitudes go
+        # right on x; the recovered axis stays inverted (brighter at top).
         ax.invert_yaxis()
 
         # Set axis limits based on data range (NaN-tolerant: recovered mags are
@@ -6624,7 +6655,7 @@ class Limits:
             mag_min = np.min(finite_mags)
             mag_max = np.max(finite_mags)
             margin = 0.5
-            ax.set_xlim(mag_max + margin, mag_min - margin)
+            ax.set_xlim(mag_min - margin, mag_max + margin)
             ax.set_ylim(mag_max + margin, mag_min - margin)
         # Deterministic legend order (artist order interleaves scatter and
         # errorbar containers unpredictably): injected populations first,
@@ -6674,9 +6705,6 @@ class Limits:
         # _plot_completeness draw every threshold's trajectory on it.
         primary = all_details[0]
         self._plot_completeness(
-            None,  # No sample_mags
-            None,  # No completeness_groups
-            None,  # No medians
             primary.get("bracket_steps", []),
             primary.get("bisect_steps", []),
             primary.get("inject_lmag", np.nan),
@@ -6690,6 +6718,13 @@ class Limits:
             snr_limit=primary.get("snr_limit"),
             multi_snr_details=all_details,
             inject_lmag_err=primary.get("inject_lmag_err"),
+            adopted_stream=(
+                "target"
+                if np.isfinite(primary.get("inject_lmag_field"))
+                and primary.get("inject_lmag_field")
+                != primary.get("inject_lmag")
+                else None
+            ),
         )
         logger.debug("Combined completeness plot saved for %d threshold(s).", len(all_details))
 
