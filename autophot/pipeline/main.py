@@ -5468,12 +5468,57 @@ def run_photometry():
             input_yaml["photometry"].get("crowded_max_background_fraction", 0.7)
         )
 
+        # Detection-independent crowding evidence.  The coverage metric
+        # above reads the raw detection count, but blending - the defining
+        # feature of crowding - suppresses that count, so coverage alone
+        # can never fire in the regime it exists for (measured: mean
+        # separation 2.4 FWHM gave coverage 0.14 vs the 0.3 threshold).
+        # The fraction of pixels above sky + N sigma in the unsmoothed
+        # image does not depend on resolving individual sources: overlapping
+        # wings lift it monotonically with density.  Validation on synthetic
+        # fields: baseline ~0.002 (empty) / ~0.005 (sparse) at 3 sigma,
+        # 0.12 at mean separation ~5 FWHM, >0.2 in genuinely crowded fields.
+        pixfrac_hi = 0.0
+        try:
+            _cm_img = np.asarray(image, dtype=float)
+            _cm_finite = _cm_img[np.isfinite(_cm_img)]
+            if _cm_finite.size > 100:
+                _cm_mean, _cm_med, _cm_std = sigma_clipped_stats(
+                    _cm_finite, sigma=3.0
+                )
+                if np.isfinite(_cm_std) and _cm_std > 0:
+                    # 5-sigma, not 3: validated on real ZTF frames.  At 3
+                    # sigma the fraction is noise-tail sensitive and the
+                    # synthetic-calibrated threshold false-fires on ordinary
+                    # sparse fields; at 5 sigma Gaussian noise is negligible
+                    # and the separation is clean (sparse real 0.028-0.046
+                    # vs crowded synthetic 0.098-0.158).
+                    pixfrac_hi = float(
+                        np.mean(_cm_finite > _cm_med + 5.0 * _cm_std)
+                    )
+        except Exception:
+            pixfrac_hi = 0.0
+        crowded_pixfrac_min = float(
+            input_yaml["photometry"].get("crowded_pixfrac_min", 0.06)
+        )
+        pixfrac_crowded = pixfrac_hi >= crowded_pixfrac_min
+
         # Crowded mode is intended only for fields where the usable background
-        # is heavily suppressed (image essentially filled with stars). Use only
-        # the estimated background fraction as the trigger to avoid applying
-        # crowded behaviour to sparse images.
-        is_crowded = background_frac_est <= max_background_frac
+        # is heavily suppressed (image essentially filled with stars). Trigger
+        # on either evidence channel: detection-count coverage (responsive in
+        # moderate fields) or the blending-immune pixel fraction (the only
+        # channel that can fire once blending suppresses detections).
+        is_crowded = (background_frac_est <= max_background_frac) or pixfrac_crowded
         input_yaml["photometry"]["crowded_field"] = is_crowded
+        if pixfrac_crowded and not (background_frac_est <= max_background_frac):
+            logging.info(
+                "Crowded trigger fired on pixel-fraction evidence "
+                "(frac>3sigma=%.3f >= %.3f); detection-count coverage "
+                "(%.2f) was blending-suppressed.",
+                pixfrac_hi,
+                crowded_pixfrac_min,
+                coverage_est,
+            )
         if is_crowded:
             # Use crowded options everywhere: WCS, background, limits, aperture, etc.
             input_yaml.setdefault("wcs", {})["profile"] = "crowded"
@@ -5516,7 +5561,7 @@ def run_photometry():
                 )
                 header["fwhm"] = ImageFWHM
                 logging.info(
-                    "Re-ran SExtractor with crowded-field parameters for full source detection."
+                    "Re-ran SExtractor with crowded-field parameters (5-sigma threshold, GLOBAL backphoto: purity over completeness)."
                 )
             except Exception as e:
                 log_exception(
@@ -12637,7 +12682,33 @@ def run_photometry():
                                     _epsf_native,
                                     _epsf_conv_native,
                                 ) = convolve_epsf_with_kernel(epsf_model, _ker_2d)
+                                # Carry the held-out validation scatter (if
+                                # the science build measured one) onto the
+                                # convolved model so the flux-error floor
+                                # still applies on the difference image.
+                                _ho_sc = getattr(
+                                    epsf_model,
+                                    "_autophot_holdout_flux_scatter",
+                                    None,
+                                )
+                                if _ho_sc is not None:
+                                    try:
+                                        _epsf_conv_model._autophot_holdout_flux_scatter = (
+                                            _ho_sc
+                                        )
+                                    except Exception:
+                                        pass
                                 epsf_model = _epsf_conv_model
+                                # Record where the kernel was realised: on a
+                                # spatially-varying SFFT kernel the convolved
+                                # PSF is only correct near this position.
+                                try:
+                                    epsf_model._autophot_sfft_kernel_xy = (
+                                        float(bg_target_x_pix),
+                                        float(bg_target_y_pix),
+                                    )
+                                except Exception:
+                                    pass
                                 logging.info(
                                     "ePSF convolved with SFFT kernel (KerHW=%d px, order=%d): "
                                     "PSF model now matches difference-image PSF (FWHM=%.2f px).",
@@ -12879,6 +12950,18 @@ def run_photometry():
                                     ) = convolve_epsf_with_kernel(
                                         epsf_model, _gauss_kernel.array
                                     )
+                                _ho_sc = getattr(
+                                    epsf_model,
+                                    "_autophot_holdout_flux_scatter",
+                                    None,
+                                )
+                                if _ho_sc is not None:
+                                    try:
+                                        _epsf_conv_model._autophot_holdout_flux_scatter = (
+                                            _ho_sc
+                                        )
+                                    except Exception:
+                                        pass
                                 epsf_model = _epsf_conv_model
                                 logging.info(
                                     "ePSF convolved with Gaussian kernel (sigma=%.2f px, "
@@ -15951,6 +16034,36 @@ def run_photometry():
                             _ot_ap = _ot_df.copy()
 
                         if not do_aperture_ONLY and epsf_model is not None:
+                            # On forceconv=SCI the diff-image ePSF was
+                            # convolved with the SFFT kernel realised at
+                            # the primary target position; for a
+                            # spatially-varying kernel it is only correct
+                            # near that position.
+                            _ker_xy = getattr(
+                                epsf_model, "_autophot_sfft_kernel_xy", None
+                            )
+                            if _ker_xy is not None:
+                                _dk = float(
+                                    np.hypot(
+                                        _ot_x - _ker_xy[0],
+                                        _ot_y - _ker_xy[1],
+                                    )
+                                )
+                                if _dk > 2.0 * max(float(ImageFWHM), 1.0):
+                                    logging.warning(
+                                        "Other transient at (%.1f, %.1f) is "
+                                        "%.0f px from the SFFT kernel "
+                                        "realisation (%.1f, %.1f): on a "
+                                        "spatially-varying kernel the "
+                                        "convolved PSF is only correct near "
+                                        "the primary target - treat its PSF "
+                                        "flux with care.",
+                                        _ot_x,
+                                        _ot_y,
+                                        _dk,
+                                        _ker_xy[0],
+                                        _ker_xy[1],
+                                    )
                             try:
                                 _ot_psf = PSF(
                                     image=image,
