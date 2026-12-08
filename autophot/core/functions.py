@@ -275,14 +275,17 @@ def scamp_vizier_servers(input_yaml=None, scamp_ref_server=None):
     return ordered_vizier_servers(configured or DEFAULT_VIZIER_SERVER)
 
 
-def vizier_query_region(*args, servers=None, **kwargs):
+def vizier_query_region(*args, servers=None, row_limit=-1, **kwargs):
     """Vizier.query_region with failover across the public mirrors.
 
     CDS outages return 404s on /viz-bin/*, which astroquery turns into
     HTTPError - retry the same query on the next mirror instead of
     failing the whole image.  ``servers`` (a host or ordered host list,
     e.g. catalog.vizier_server) leads the order; the host that answered
-    last follows, then the remaining public mirrors.
+    last follows, then the remaining public mirrors.  ``row_limit``
+    defaults to unlimited - each query runs on a configured Vizier
+    instance, so neither the row cap nor the mirror choice leaks onto
+    the shared singleton's later in-process uses.
     """
     from astroquery.vizier import Vizier
 
@@ -320,26 +323,39 @@ def vizier_query_region(*args, servers=None, **kwargs):
             + [h for h in hosts if h in failed_hosts]
         )
 
+    # VIZIER_SERVER and ROW_LIMIT live on the shared Vizier singleton;
+    # save and restore them so the mirror and row cap used here cannot
+    # leak into later in-process VizieR calls.
+    _old_server = Vizier.VIZIER_SERVER
+    _old_row_limit = getattr(Vizier, "ROW_LIMIT", None)
     last_exc = None
-    for host in hosts:
-        Vizier.VIZIER_SERVER = host
-        try:
-            result = Vizier.query_region(*args, **kwargs)
-        except Exception as exc:
-            last_exc = exc
-            failed_hosts.add(host)
+    try:
+        for host in hosts:
+            Vizier.VIZIER_SERVER = host
+            Vizier.ROW_LIMIT = row_limit
+            try:
+                result = Vizier.query_region(*args, **kwargs)
+            except Exception as exc:
+                last_exc = exc
+                failed_hosts.add(host)
+                Vizier._autophot_vizier_failed_hosts = failed_hosts
+                logger.warning(
+                    "VizieR query via %s failed (%s); trying next mirror",
+                    host,
+                    exc,
+                )
+                continue
+            failed_hosts.discard(host)
             Vizier._autophot_vizier_failed_hosts = failed_hosts
-            logger.warning(
-                "VizieR query via %s failed (%s); trying next mirror", host, exc
-            )
-            continue
-        failed_hosts.discard(host)
-        Vizier._autophot_vizier_failed_hosts = failed_hosts
-        Vizier._autophot_vizier_host = host
-        return result
-    if last_exc is not None:
-        raise last_exc
-    raise RuntimeError("No VizieR mirrors configured")
+            Vizier._autophot_vizier_host = host
+            return result
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("No VizieR mirrors configured")
+    finally:
+        Vizier.VIZIER_SERVER = _old_server
+        if _old_row_limit is not None:
+            Vizier.ROW_LIMIT = _old_row_limit
 
 
 def _select_simbad_mirror() -> None:
