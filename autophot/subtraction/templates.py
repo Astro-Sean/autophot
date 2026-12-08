@@ -2940,15 +2940,20 @@ def _mad_clip_mask(d, sigma_mult=3.0, max_rounds=4, min_keep=5):
 
 
 def _local_median_residual(anchor_xy, mag, k=5):
-    """Worst k-nearest-neighbour median residual magnitude (self excluded).
+    """Worst self-supported k-nearest-neighbour median residual.
 
-    A real regional warp failure elevates neighbouring anchors together;
-    an isolated bad pair cannot move the median of its neighbourhood.
-    This is the remaining signature of spatially clustered
-    misregistration after the global MAD clip removes minority outliers.
-    The anchor itself is excluded so the test measures neighbour
-    agreement: at least 3 of the 5 nearest anchors must be elevated
-    before a neighbourhood reads as bad.
+    Each anchor's score is the smaller of its own residual and the
+    median of its k nearest neighbours' residuals.  A real regional
+    warp failure elevates an anchor *and* its neighbourhood together,
+    while an isolated bad pair cannot move the median of its
+    neighbourhood - and a clean anchor encircled by scattered
+    mismatched pairs is itself clean.  This is the remaining signature
+    of spatially clustered misregistration after the global MAD clip
+    removes minority outliers.  At least four clustered bad anchors
+    (a centre plus three of its five nearest neighbours) are needed
+    before a region reads as bad; three clustered false pairs cannot
+    masquerade as a regional failure through a clean centre's
+    neighbourhood.
     """
     anchor_xy = np.asarray(anchor_xy, dtype=float)
     mag = np.asarray(mag, dtype=float)
@@ -2958,7 +2963,8 @@ def _local_median_residual(anchor_xy, mag, k=5):
     k = min(k, n - 1)
     d2 = np.sum((anchor_xy[:, None, :] - anchor_xy[None, :, :]) ** 2, axis=2)
     idx = np.argsort(d2, axis=1)[:, 1 : k + 1]
-    return float(np.max(np.median(mag[idx], axis=1)))
+    nmed = np.median(mag[idx], axis=1)
+    return float(np.max(np.minimum(mag, nmed)))
 
 
 def _anchor_residual_rows(anchor_xy, dx, dy, mag, clip_mask):
@@ -3642,13 +3648,15 @@ def _classify_alignment_quality(
     errors; above ``max_wrms_norm`` the matches are noisier than their
     formal errors allow, which likewise caps the class at 'warn'.
 
-    ``regional_med`` is the worst k-nearest-neighbour median residual.
-    The global MAD clip removes minority populations indiscriminately -
-    both scattered bad pairs and clustered regional warp failures - so
-    an elevated neighbourhood median is the remaining signature of a
-    genuine spatially localised misregistration: a smooth regional
-    failure raises neighbouring anchors together while an isolated bad
-    pair cannot move its neighbourhood's median.  It is gated against
+    ``regional_med`` is the worst self-supported k-nearest-neighbour
+    median residual (see ``_local_median_residual``).  The global MAD
+    clip removes minority populations indiscriminately - both scattered
+    bad pairs and clustered regional warp failures - so an elevated
+    neighbourhood median *at an anchor that is itself elevated* is the
+    remaining signature of a genuine spatially localised
+    misregistration: a smooth regional failure raises an anchor and its
+    neighbours together, while an isolated bad pair or a clean anchor
+    encircled by mismatches cannot move the score.  It is gated against
     ``max_rms``.
     """
     measured = [
@@ -4837,6 +4845,31 @@ def _split_spalipy_holdout(anchor_xy, frac=0.25, min_val=4, min_fit=8):
     val_mask = np.zeros(n, dtype=bool)
     val_mask[order[np.asarray(pick_positions, dtype=int)]] = True
     return val_mask
+
+
+def _drop_detections_near_targets(det, target_points, exclude_px):
+    """Drop detections within ``exclude_px`` of a requested target.
+
+    A detection coincident with a transient target is the transient
+    itself (or a transient/host blend): its centroid carries the
+    transient-host displacement rather than misregistration, so it can
+    never anchor the template transform - pairing it only injects a
+    systematically biased residual into the fit and the held-out
+    verification.  ``target_points`` are pixel coordinates in the
+    detection image's frame.
+    """
+    if det is None or len(det) == 0 or float(exclude_px) <= 0:
+        return det
+    targets = np.asarray(target_points, dtype=float).reshape(-1, 2)
+    targets = targets[np.all(np.isfinite(targets), axis=1)]
+    if len(targets) == 0:
+        return det
+    d = np.hypot(
+        np.asarray(det["x"], float)[:, None] - targets[None, :, 0],
+        np.asarray(det["y"], float)[:, None] - targets[None, :, 1],
+    )
+    keep = np.all(d > float(exclude_px), axis=1)
+    return det[keep] if not np.all(keep) else det
 
 
 def _spalipy_target_quad_flux(det, target_xy, n_quad, target_frac, exclude_px=0.0):
@@ -9739,6 +9772,33 @@ class Templates:
                             len(tpl_det),
                         )
                         return _fail("spalipy", "too few sources")
+
+                    # The transient itself is not an anchor: a science
+                    # detection coincident with a requested target carries
+                    # the transient-host displacement, so pairing it with
+                    # the template source underneath biases the fit and the
+                    # held-out verification.  Same exclusion radius the
+                    # quad-anchor ranking uses for target regions.
+                    if len(_target_points):
+                        _target_exclude = max(
+                            1.0,
+                            float(
+                                _sp_cfg.get("spalipy_quad_target_exclude_fwhm", 2.0)
+                                or 2.0
+                            )
+                            * fwhm_pix,
+                        )
+                        _n_before_exc = len(sci_det)
+                        sci_det = _drop_detections_near_targets(
+                            sci_det, _target_points, _target_exclude
+                        )
+                        if len(sci_det) < _n_before_exc:
+                            logger.info(
+                                "spalipy: excluded %d science detection(s) "
+                                "within %.1f px of a requested target.",
+                                _n_before_exc - len(sci_det),
+                                _target_exclude,
+                            )
 
                     # --- Target-prioritized source ranking (sparse fields) ---
                     # When sources are scarce and target prioritization is
