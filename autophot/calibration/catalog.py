@@ -104,8 +104,9 @@ def _quiet_catalog_log():
 
 
 # Remote backends eligible for `use_catalog: "auto"` optimization. "refcat"
-# and "custom" join the list only when their prerequisites (MAST CasJobs
-# credentials / a catalog file) are configured.
+# and "custom" join the list only when their prerequisites are configured:
+# refcat needs a working backend (local dir, the credential-free VizieR
+# mirror, or MAST CasJobs credentials); custom needs a catalog file.
 AUTO_OPTIMIZE_CATALOGS = (
     "gaia",
     "pan_starrs",
@@ -2993,7 +2994,7 @@ class Catalog:
         target_coords : SkyCoord
             SkyCoord object with the RA and DEC of the target.
         catalogName : str
-            Name of the catalog to fetch ('refcat', 'gaia', 'apass', '2mass', 'sdss', 'skymapper', 'panstarrs'/'pan_starrs', 'custom').
+            Name of the catalog to fetch ('refcat', 'gaia', 'apass', '2mass', 'sdss', 'skymapper', 'panstarrs'/'pan_starrs', 'legacy', 'tic', 'custom').
         radius : float, optional
             Search radius around the target in **arcminutes** (default is 10).
         target_name : str, optional

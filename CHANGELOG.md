@@ -33,3 +33,48 @@ All notable changes to AutoPhOT are documented here. The format follows
   ``from autophot.subtraction.run_sfft import run_sfft``.
 - ``python main.py`` is replaced by ``python -m autophot.pipeline.main``
   (the driver already launches children this way).
+- The ``pan_starrs`` ``w`` band mapping (``w: rMeanPSFMag``) is removed:
+  the PS1 mean-object table carries no ``wMeanPSFMag`` (wP1 exists only
+  in stack data), so w-band images now get an honest "not served" instead
+  of a wrong-band calibration.
+
+### Added
+
+- ``catalog.legacy_nsources`` (default 1000): configurable row cap for
+  Legacy Survey queries, previously a hardcoded library default.
+- ``catalog.refcat_casjobs_timeout_sec`` (default 3600): bound on waiting
+  for a queued MAST CasJobs RefCat2 job, previously unbounded.
+- ``tests/test_catalog_backends.py``: backend-schema and failure-mode
+  coverage for the catalog acquisition layer.
+
+### Fixed
+
+- ``build_complete_catalog`` no longer aborts on the first member
+  catalog without coverage; members that fail, clean to nothing, or
+  return no rows are skipped with a warning, and an all-failed build
+  returns empty without writing a cache file.
+- Backend quality gates that silently no-op when a survey drops the
+  column they filter on now warn once per process (e.g. 2MASS ``Qflg``,
+  SDSS ``clean``, SkyMapper ``class_star``).
+- ``refcat`` is admitted to ``use_catalog: auto`` when a credential-free
+  backend can serve it (local copy or VizieR mirror); MAST credentials
+  are only required for the CasJobs path.
+- ``fetch_refcat2_local`` cone filter now wraps RA across RA=0 instead of
+  dropping sources east of the meridian.
+- Stale catalog caches are refreshed for all nine backends (was three);
+  pre-proper-motion Gaia caches and caches from failed GaiaXPy builds are
+  detected and rebuilt once.
+- ``clean()`` writes the proper-motion-propagated Gaia positions back to
+  RA/DEC so a row's sky and pixel positions share the observation epoch.
+- ``check_starshape`` no longer crashes when all cutouts fail or masks
+  misalign, no longer mutates the caller's DataFrame, and now applies the
+  roundness/sharpness masks it computes.
+- ``catalog.max_distance`` is re-evaluated per image from the configured
+  baseline, so a wide-field query no longer loosens the distance cut for
+  later narrow fields.
+- VizieR ``VIZIER_SERVER``/``ROW_LIMIT`` are saved and restored per
+  query; they no longer leak process-wide onto the shared singleton.
+- ``download()`` raises ``ValueError`` instead of ``sys.exit()`` for an
+  unrecognized catalog name.
+- A queued MAST CasJobs job can no longer hang the pipeline
+  (``refcat_casjobs_timeout_sec``).

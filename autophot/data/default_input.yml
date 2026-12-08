@@ -535,8 +535,9 @@ default_input:
       # `"auto"` scans every image footprint, downloads each feasible catalog once, and keeps
       # the backend with the most usable calibrators (on-detector, finite magnitude inside the
       # zeropoint bright/faint window) per band. A per-band coverage CSV is written under
-      # `<wdir>/catalog_queries/`. Only resolvable backends are tried: refcat needs MAST
-      # credentials, custom needs catalog_custom_fpath, tic is untested and skipped.
+      # `<wdir>/catalog_queries/`. Only resolvable backends are tried: refcat needs either
+      # MAST credentials (casjobs), a local copy (refcat_local_dir), or the credential-free
+      # VizieR path; custom needs catalog_custom_fpath; tic is untested and skipped.
       # Gaia joins the scan but is gated by a cheap COUNT(*) of XP-spectra sources in the
       # reachable cone - the ADQL + GaiaXPy synthetic-photometry build only runs when the
       # field can plausibly supply enough calibrators.
@@ -554,7 +555,7 @@ default_input:
     region_margin: 1.1 # float --- Padding factor applied to footprint bounding boxes when sizing catalog query regions (1.1 = 10% border beyond the image corners).
     region_min_arcmin: 2.0 # float --- Lower bound (arcmin) on catalog query regions: the cone never shrinks below this even for tiny fields.
     region_max_arcmin: 60.0 # float --- Upper bound (arcmin) on catalog query regions: fields larger than this get the truncated cone/box and the coverage diagnostic warns.
-    max_distance: 10 # float --- Max distance (arcmin) from the target a catalog source may sit before clean() drops it. Raised automatically to at least the resolved query radius so a widened cone is not re-trimmed.
+    max_distance: 10 # float --- Max distance (arcmin) from the target a catalog source may sit before clean() drops it. Raised automatically to at least the resolved query radius so a widened cone is not re-trimmed; re-evaluated per image from this configured baseline, so a wide field does not loosen the cut for later narrow ones.
     max_download_rows: 50000 # int --- Safety cap on catalog rows kept per query, applied as a spatially uniform subsample so field coverage stays even (a plain row truncation would hollow out one side of the cone). Uncapped backends (VizieR apass/2mass/sdss, SkyMapper, Pan-STARRS) can return >1e5 rows on Galactic-plane fields where calibration needs only a fraction; the cap applies after the backend's own cuts. Set <=0 or null to disable; download(max_sources=...) overrides.
     pan_starrs_max_retries: 3 # int --- Attempts for the MAST Pan-STARRS mean-object API before the query is declared failed (read timeouts are common on wide cones). An exhausted query raises a distinct "query failed" error so it is not conflated with a genuine 0-source (no coverage) result.
     pan_starrs_max_rows: 200000 # int --- Hard cap on rows paged from the Pan-STARRS mean-object API per query (pagesize 50000). Bounds download time and memory on very dense fields; hitting it warns since the cone is then centre-biased, and max_download_rows still applies to what was fetched.

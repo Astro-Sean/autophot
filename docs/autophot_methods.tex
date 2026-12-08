@@ -439,7 +439,7 @@ config["catalog"]["use_catalog"] = {
 }
 
 config["wcs"]["redo_wcs"] = False           # trust the existing header WCS
-config["zeropoint"]["fit_method"] = "odr"   # mcmc (default) | odr | ransac
+config["zeropoint"]["fit_method"] = "odr"   # mcmc (default) | odr ("ransac" is a deprecated alias for odr)
 
 config["photometry"]["use_poisson_likelihood_fitter"] = True
 config["photometry"]["perform_emcee_fitting_s2n"] = 10  # MCMC below S/N 10
@@ -1051,9 +1051,10 @@ GaiaXPy \citep{weiler2023gaiaxpy} and SVO filter transmission curves
 \code{sdss} \citep{york2000sdss}, \code{apass}
 \citep{henden2016apass}, \code{2mass} \citep{skrutskie2006twomass},
 \code{legacy} (DESI Legacy Imaging Surveys; \citealp{dey2019legacy}),
-\code{skymapper} \citep{wolf2018skymapper}, and \code{custom} (user CSV;
-\code{catalog\_custom\_fpath}). Query geometry follows the image
-footprint rather than a blind cone around the target
+\code{skymapper} \citep{wolf2018skymapper}, \code{tic} (TESS Input
+Catalog; currently excluded from the \code{auto} scan as untested), and
+\code{custom} (user CSV; \code{catalog\_custom\_fpath}). Query geometry
+follows the image footprint rather than a blind cone around the target
 (\code{region\_*}), with coverage-aware recentering when the catalogue
 does not fill the frame (\code{coverage\_recenter\_min}).
 
@@ -1067,6 +1068,9 @@ saturation/nonlinearity against the image's own linearity curve
 magnitudes \citep{kron1980} where the backend provides them,
 known-variable matching, and a minimum
 surviving count (\code{min\_source\_no}, \code{clean\_min\_keep}).
+Backend quality gates degrade gracefully but audibly: when a survey's
+served schema drops a column a gate relies on, the pipeline warns once
+rather than silently skipping the cut.
 
 \textbf{Photometric systems.} Band names are case-significant
 (Section~\ref{sec:ingestion}); the catalogue column map is
@@ -1104,9 +1108,10 @@ intercept (no colour term) is fitted when
 \textbf{Fit methods} (\code{zeropoint.fit\_method}): \code{mcmc} (the
 default; affine-invariant sampling of the locus with errors in both
 coordinates, \code{mcmc\_n\_walkers/burn/steps} with an autocorrelation
-stop at \code{mcmc\_tau\_factor}), \code{odr} (orthogonal distance
-regression; \citealp{boggs1987odr}), and \code{ransac} (robust inlier
-search; \citealp{fischler1981ransac}). Calibrator
+stop at \code{mcmc\_tau\_factor}) and \code{odr} (orthogonal distance
+regression; \citealp{boggs1987odr}). \code{ransac} is a deprecated
+alias for \code{odr}: it always dispatched to the same clipped ODR
+engine, never a separate RANSAC implementation. Calibrator
 outliers are rejected by iterative sigma clipping capped at
 \code{sigma\_clip\_max} seeded at a robust mode; a fast path accepts a
 clean fit early (\code{fast\_path\_max\_mad}).
@@ -1702,7 +1707,7 @@ header convention.
 
 Bundled with the package. Maps each catalogue backend
 (\code{gaia}, \code{refcat}, \code{pan\_starrs}, \code{sdss},
-\code{apass}, \code{2mass}, \code{legacy}, \code{skymapper},
+\code{apass}, \code{2mass}, \code{legacy}, \code{skymapper}, \code{tic},
 \code{custom}) to its column names for \code{RA}, \code{DEC}, and every
 supported band plus its error column; \code{custom} also maps
 \code{name}, \code{RA\_err}, \code{DEC\_err}. Band keys are
@@ -1722,9 +1727,12 @@ fitted.
 \code{wcs.TNS\_BOT\_ID}, \code{TNS\_BOT\_NAME}, \code{TNS\_BOT\_API}
 configure the Transient Name Server \citep{tns} lookup used for target
 resolution; \code{catalog.MASTcasjobs\_wsid}\slash\code{pwd} authenticate
-MAST Casjobs for Refcat2 queries. Credentials may also be supplied
-through environment variables or \code{autophot\_tokens.py}; they are
-never written to outputs.
+MAST Casjobs for Refcat2 queries. Refcat2 can also be resolved without
+credentials: \code{catalog.refcat\_backend} selects among a local copy
+(\code{refcat\_local\_dir}), the credential-free VizieR mirror, and
+Casjobs, with \code{auto} trying them in that order. Credentials may also
+be supplied through environment variables or
+\code{autophot\_tokens.py}; they are never written to outputs.
 
 \vspace{1em}
 \noindent\textbf{Code availability.} AutoPhOT is public at
