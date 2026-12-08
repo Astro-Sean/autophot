@@ -177,7 +177,6 @@ CATALOG_MAGSYS = {
         "i": "abmag",
         "z": "abmag",
         "Y": "abmag",
-        "w": "abmag",
         "default": "abmag",
         # BVRI synthesized by filter transformations are Vega-system.
         "B": "vegamag",
@@ -427,6 +426,46 @@ def _usable_mag_mask(
         if mag_err_max is not None and np.isfinite(mag_err_max):
             mask = mask & (e <= float(mag_err_max))
     return mask
+
+
+def _apply_blend_rejection(cleaned, band, usable, coords, cat_cfg):
+    """Fold clean()'s blend/artifact rejection into an optimizer mask.
+
+    ``update_names_only`` returns before the fainter-blended-neighbour
+    cut, so the optimizer would otherwise count phantom entries (e.g.
+    Pan-STARRS artifacts within a few arcsec of a bright star) as usable
+    calibrators.  Evaluates only the ``usable`` candidates against the
+    full ``cleaned`` neighbour set, mirroring clean()'s semantics.
+    """
+    if (
+        usable is None
+        or not usable.any()
+        or cleaned is None
+        or band not in cleaned.columns
+        or coords is None
+    ):
+        return usable
+    try:
+        blend_radius = float(
+            cat_cfg.get("blend_neighbor_radius_arcsec", 6.0)
+        )
+        blend_dmag = float(cat_cfg.get("blend_neighbor_dmag", 3.0))
+    except (TypeError, ValueError):
+        blend_radius, blend_dmag = 6.0, 3.0
+    if blend_radius <= 0 or blend_dmag <= 0:
+        return usable
+    mags = pd.to_numeric(cleaned[band], errors="coerce").to_numpy(
+        dtype=float
+    )
+    drop = _blended_neighbor_drop_mask(
+        coords.ra.deg,
+        coords.dec.deg,
+        mags,
+        radius_arcsec=blend_radius,
+        dmag=blend_dmag,
+        cand_mask=usable,
+    )
+    return usable & ~drop
 
 
 def _footprints_from_image_infos(image_infos):
@@ -1045,6 +1084,47 @@ def _skycoord_dedup_keep_one(catalog_df, sep_threshold_arcsec=0.1):
     return catalog_df[~drop].reset_index(drop=True)
 
 
+def _blended_neighbor_drop_mask(
+    ra, dec, mags, radius_arcsec=6.0, dmag=3.0, cand_mask=None
+):
+    """Boolean mask: True where a source sits within ``radius_arcsec`` of
+    another source at least ``dmag`` magnitudes brighter in ``mags``.
+
+    ``ra``/``dec``/``mags`` are float arrays of equal length.  ``cand_mask``
+    optionally restricts which rows are evaluated (e.g. only the usable
+    candidates, to bound the N^2 pass on wide cones); the neighbour set is
+    always the full arrays.
+    """
+    n = len(ra)
+    drop = np.zeros(n, dtype=bool)
+    if n < 2:
+        return drop
+    radius_deg = radius_arcsec / 3600.0
+    cosd = np.cos(np.deg2rad(np.nan_to_num(dec, nan=0.0)))
+    i_idx = (
+        np.arange(n) if cand_mask is None else np.where(cand_mask)[0]
+    )
+    # Chunked N^2: catalogs are ~1e2-1e3 rows, but bound memory anyway.
+    block = 1024
+    for s in range(0, len(i_idx), block):
+        ii = i_idx[s : s + block]
+        # Wrap the RA difference to [-180, 180) so pairs straddling RA=0
+        # are not missed as ~360 deg apart.
+        dra = (
+            (ra[ii, None] - ra[None, :] + 180.0) % 360.0 - 180.0
+        ) * cosd[None, :]
+        ddec = dec[ii, None] - dec[None, :]
+        sep_deg = np.hypot(dra, ddec)
+        # dm[i, j] < 0 means neighbour j is brighter than source i.
+        dm = mags[None, :] - mags[ii, None]
+        contaminated = (
+            (sep_deg <= radius_deg) & (dm <= -dmag) & np.isfinite(dm)
+        )
+        contaminated[np.arange(len(ii)), ii] = False  # exclude self
+        drop[ii] = np.any(contaminated, axis=1)
+    return drop
+
+
 def _drop_fainter_blended_neighbors(
     catalog_df, mag_col, radius_arcsec=6.0, dmag=3.0
 ):
@@ -1086,31 +1166,7 @@ def _drop_fainter_blended_neighbors(
     mags = pd.to_numeric(catalog_df[mag_col], errors="coerce").to_numpy(
         dtype=float
     )
-    cosd = np.cos(np.deg2rad(np.nan_to_num(dec, nan=0.0)))
-    radius_deg = radius_arcsec / 3600.0
-
-    n = len(catalog_df)
-    drop = np.zeros(n, dtype=bool)
-    # Chunked N^2: catalogs are ~1e2-1e3 rows, but bound memory anyway.
-    block = 1024
-    col_idx = np.arange(n)
-    for s in range(0, n, block):
-        e = min(s + block, n)
-        # Wrap the RA difference to [-180, 180) so pairs straddling RA=0 not
-        # rejected as ~360 deg apart.
-        dra = ((ra[s:e, None] - ra[None, :] + 180.0) % 360.0 - 180.0) * cosd[None, :]
-        ddec = dec[s:e, None] - dec[None, :]
-        sep_deg = np.hypot(dra, ddec)
-        # dm[i, j] < 0 means neighbour j is brighter than source i.
-        dm = mags[None, :] - mags[s:e, None]
-        is_self = (np.arange(s, e)[:, None] == col_idx[None, :])
-        contaminated = (
-            (sep_deg <= radius_deg)
-            & (dm <= -dmag)
-            & np.isfinite(dm)
-            & ~is_self
-        )
-        drop[s:e] = np.any(contaminated, axis=1)
+    drop = _blended_neighbor_drop_mask(ra, dec, mags, radius_arcsec, dmag)
     return catalog_df[~drop].reset_index(drop=True)
 
 
@@ -1456,8 +1512,12 @@ def _query_rows_capped(name, n_rows, cat_cfg, region):
         )
         return n_rows >= 0.95 * cap
     if name == "legacy":
-        # query_legacy_survey trims to a fixed 1000 rows.
-        return n_rows >= 950
+        # query_legacy_survey trims to catalog.legacy_nsources rows.
+        try:
+            cap = int(cat_cfg.get("legacy_nsources") or 1000)
+        except (TypeError, ValueError):
+            cap = 1000
+        return n_rows >= 0.95 * cap
     if name == "gaia":
         try:
             cap = int((cat_cfg or {}).get("gaia_xp_max_sources") or 500)
@@ -1943,6 +2003,103 @@ def _select_sdss_vizier_table(
     return best_df
 
 
+def _select_vizier_table_by_columns(catalog_search, required, label=""):
+    """First TableList entry carrying every ``required`` column.
+
+    Some catalog aliases resolve to several VizieR tables (e.g. ``2mass``
+    returns the point-source catalog II/246 *and* the extended-source
+    catalog VII/233/xsc, which lacks ``Jmag``/``Qflg``); picking
+    ``catalog_search[0]`` is fragile-by-construction, so select by the
+    columns the pipeline actually needs.  Falls back to table[0] with a
+    warning when nothing qualifies.
+    """
+    for t in catalog_search:
+        cols = {
+            str(c).lower()
+            for c in getattr(t, "colnames", getattr(t, "columns", ()) or ())
+        }
+        if all(c.lower() in cols for c in required):
+            return t
+    logger.warning(
+        "%s: no VizieR table carries the required columns %s; "
+        "using the first table returned.",
+        label,
+        required,
+    )
+    return catalog_search[0]
+
+
+# Columns each backend's quality gates depend on, grouped so that at least
+# one member of each group must exist for the gate to run.  A missing
+# group means the corresponding cut silently did nothing on this response
+# schema - warned (once per group per process) rather than raised, because
+# the catalog is still usable without it.
+_BACKEND_GATE_COLUMNS = {
+    "tic": [("objType",)],
+    "gaia": [("pmra", "pmdec")],
+    "legacy": [
+        ("type",),
+        ("flux_ivar_g", "flux_ivar_r", "flux_ivar_i", "flux_ivar_z"),
+    ],
+    "2mass": [("Qflg",)],
+    "sdss": [("mode",), ("cl", "class")],
+    "skymapper": [("class_star",), ("flags",), ("ngood",)],
+    "refcat": [("dr", "e_rmag", "rerr")],
+}
+
+_GATE_WARNED = set()
+
+
+def _warn_missing_gate_columns(df, backend):
+    """Warn when a backend response lacks a column a quality gate reads.
+
+    Every per-backend cut is conditional on the column existing, so schema
+    drift on the service side silently disables the gate (the APASS
+    ``cls`` column never existing on VizieR is the canonical example).
+    Returns the list of missing column groups.
+    """
+    groups = _BACKEND_GATE_COLUMNS.get(str(backend), []) or []
+    _df_cols = getattr(df, "columns", None)
+    if _df_cols is None:
+        _df_cols = ()
+    cols = {str(c).lower() for c in _df_cols}
+    missing = [
+        g for g in groups
+        if not any(str(c).lower() in cols for c in g)
+    ]
+    for g in missing:
+        key = (str(backend), g[0])
+        if key in _GATE_WARNED:
+            continue
+        _GATE_WARNED.add(key)
+        logger.warning(
+            "%s: quality-gate column(s) %s not in the response - the "
+            "associated cut is inactive for this schema.",
+            str(backend).upper(),
+            "/".join(g),
+        )
+    return missing
+
+
+def _monitor_casjobs(job, jobid, poll_sec=5.0, max_wait_sec=3600.0):
+    """Bounded replacement for ``MastCasJobs.monitor``, which polls forever.
+
+    Returns the status tuple once the job reaches a terminal state
+    (CasJobs codes 3/4 = failed, 5 = done) and raises TimeoutError after
+    ``max_wait_sec`` so a stuck queue cannot hang the pipeline.
+    """
+    deadline = time.monotonic() + max_wait_sec
+    while True:
+        status = job.status(jobid)
+        if status[0] in (3, 4, 5):
+            return status
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"CasJobs job {jobid} still queued after {max_wait_sec:.0f}s"
+            )
+        time.sleep(min(poll_sec, 30.0))
+
+
 # =============================================================================
 # =============================================================================
 # #
@@ -2259,7 +2416,7 @@ class Catalog:
                         "    standard-band magnitudes can be mapped\n"
                         "    downstream."
                     )
-                    return results
+                    return results.assign(xp_fallback=True)
 
                 phot_systems = []
                 for sys_name in cfg_list:
@@ -2320,7 +2477,10 @@ class Catalog:
                     "Gaia XP synthetic photometry failed (%s); falling back to base DR3 photometry only.",
                     exc,
                 )
-                merged = results
+                # Mark the fallback explicitly: the cache validator
+                # treats an unmarked band-less file as a pre-fix write
+                # and refreshes it once rather than keeping it forever.
+                merged = results.assign(xp_fallback=True)
 
             # Magnitude errors from flux: sigma_m = 2.5/ln(10) * (sigma_F/F).
             factor = 2.5 / np.log(10)
@@ -2387,10 +2547,12 @@ class Catalog:
 
         # `type` is selected so point sources (PSF) can be separated from
         # extended objects (REX, EXP, DEV, SER = galaxies/resolved sources).
+        # The distance ordering needs the cos(dec) factor or it mis-ranks
+        # at high |dec|.
         query = f"""
             SELECT TOP {fetch_n} ra, dec, type, mag_g, mag_r, mag_i, mag_z,
                 flux_ivar_g, flux_ivar_r, flux_ivar_i, flux_ivar_z,
-                sqrt(power(ra - ({ra}), 2) + power(dec - ({dec}), 2)) AS angular_distance
+                sqrt(power((ra - ({ra})) * cos(radians({dec})), 2) + power(dec - ({dec}), 2)) AS angular_distance
             FROM ls_dr10.tractor
             WHERE 't'= Q3C_RADIAL_QUERY(ra, dec, {ra}, {dec}, {radius})
             ORDER BY angular_distance ASC
@@ -2407,6 +2569,8 @@ class Catalog:
             tap = TapPlus(url=tap_service_url)
             result = tap.launch_job(query)
             table = result.get_results().to_pandas()
+
+            _warn_missing_gate_columns(table, "legacy")
 
             # Point sources only; non-PSF types are extended/galaxies.
             if "type" in table.columns:
@@ -2584,7 +2748,17 @@ class Catalog:
 
                 jobid = job.submit(q, task_name=f"refcat catalog search {ra:.5f} {dec:.5f}")
 
-                status = job.monitor(jobid)
+                # MastCasJobs.monitor() polls forever; a queued job would
+                # hang the pipeline.  Bound the wait.
+                _cas_timeout = float(
+                    (self.input_yaml.get("catalog", {}) or {}).get(
+                        "refcat_casjobs_timeout_sec", 3600.0
+                    )
+                    or 3600.0
+                )
+                status = _monitor_casjobs(
+                    job, jobid, max_wait_sec=_cas_timeout
+                )
 
                 # CasJobs status 3/4 means the job failed.
                 if status[0] in (3, 4):
@@ -2644,6 +2818,7 @@ class Catalog:
             "K": ("k", "kmag", "ksmag"),
             "dK": ("dk", "e_kmag", "kerr"),
         }
+        _warn_missing_gate_columns(df, "refcat")
         lower = {str(c).lower(): c for c in df.columns}
         out = {}
         for canon, names in aliases.items():
@@ -2763,8 +2938,14 @@ class Catalog:
                     sch = self._refcat2_schema(chunk)
                     if len(sch) == 0:
                         continue
+                    # Wrap dRA to [-180, 180): sources across RA=0 are
+                    # otherwise ~360 deg away and get dropped.
                     d = np.hypot(
-                        (sch["RA"].to_numpy() - ra) * cosd,
+                        (
+                            (sch["RA"].to_numpy() - ra + 180.0) % 360.0
+                            - 180.0
+                        )
+                        * cosd,
                         sch["Dec"].to_numpy() - dec,
                     )
                     sel = sch.loc[d <= sr]
@@ -2800,7 +2981,6 @@ class Catalog:
         radius=10,
         target_name=None,
         catalog_custom_fpath=None,
-        include_IR_sequence_data=True,
         max_sources=None,
         region=None,
         _stale_retry=False,
@@ -2820,8 +3000,6 @@ class Catalog:
             Optional name for the target.
         catalog_custom_fpath : str, optional
             File path to a custom catalog (used if catalogName is 'custom').
-        include_IR_sequence_data : bool, optional
-            Boolean to include IR sequence data from 2MASS (default is True).
         max_sources : int, optional
             Maximum number of sources to return (default None for no limit).
             If set, catalogs will be limited to this many sources after download.
@@ -2954,16 +3132,23 @@ class Catalog:
             # default 10 arcmin or the edge coverage would be lost again.
             # The reach is centre-to-target offset + radius: region centres
             # sit on the footprint bounds, not necessarily on the target.
+            # The user-configured baseline is stashed once so each download
+            # recomputes max(baseline, reach) instead of ratcheting upward
+            # across images with different footprints.
             try:
                 _cat_cfg = self.input_yaml.setdefault("catalog", {})
-                _cur_md = float(_cat_cfg.get("max_distance", 10.0))
+                if "_max_distance_user" not in _cat_cfg:
+                    _cat_cfg["_max_distance_user"] = float(
+                        _cat_cfg.get("max_distance", 10.0)
+                    )
                 _reach = q_radius_arcmin + off_arcmin
-                if _reach > _cur_md:
-                    _cat_cfg["max_distance"] = _reach
+                _new_md = max(float(_cat_cfg["_max_distance_user"]), _reach)
+                if _new_md != float(_cat_cfg.get("max_distance", 10.0)):
+                    _cat_cfg["max_distance"] = _new_md
                     logger.debug(
-                        "Raised catalog.max_distance to %.1f arcmin to match "
+                        "Set catalog.max_distance to %.1f arcmin to match "
                         "the query reach (r=%.1f + offset %.1f).",
-                        _reach,
+                        _new_md,
                         q_radius_arcmin,
                         off_arcmin,
                     )
@@ -3017,20 +3202,41 @@ class Catalog:
                     len(selectedCatalog),
                     catalogName.upper(),
                 )
-                # Caches written before the detection-quality cuts lack the
-                # flag columns they need; treat them as stale and re-download.
+                # Caches written before the detection-quality cuts (or a
+                # schema upgrade) lack the flag columns they need; treat
+                # them as stale and re-download.  Every backend declares
+                # the columns a current-version cache must carry.
                 _quality_cols = {
                     "pan_starrs": {"ng", "nr", "ni", "nz", "ny"},
                     "2mass": {"Qflg"},
                     "skymapper": {"ngood"},
+                    "gaia": {"pmra", "pmdec"},
+                    "legacy": {"mag_g", "mag_g_e"},
+                    "sdss": {"gmag"},
+                    "apass": {"Vmag", "Bmag"},
+                    "tic": {"Tmag", "rmag"},
+                    "refcat": {"RA", "Dec", "dg", "dr"},
                 }
                 _need = _quality_cols.get(catalogName, set())
-                if _need and not _need.issubset(selectedCatalog.columns):
+                _missing = set(_need) - set(selectedCatalog.columns)
+                if catalogName == "gaia" and not (
+                    "xp_fallback" in selectedCatalog.columns
+                    or any(
+                        str(c).startswith("SdssStd_mag_")
+                        for c in selectedCatalog.columns
+                    )
+                ):
+                    # A cache without synthetic-photometry columns and
+                    # without the explicit GaiaXPy-fallback marker is a
+                    # pre-fix fallback write - refresh it once rather than
+                    # serving a band-less catalog forever.
+                    _missing.add("SdssStd_mag_*")
+                if _missing:
                     if not _stale_retry:
                         logger.info(
                             "Cached %s catalog lacks quality columns %s; re-downloading",
                             catalogName.upper(),
-                            sorted(_need),
+                            sorted(_missing),
                         )
                         os.remove(_cache_hit)
                         return self.download(
@@ -3039,7 +3245,6 @@ class Catalog:
                             radius=radius,
                             target_name=target_name,
                             catalog_custom_fpath=catalog_custom_fpath,
-                            include_IR_sequence_data=include_IR_sequence_data,
                             max_sources=max_sources,
                             region=region,
                             _stale_retry=True,
@@ -3051,7 +3256,7 @@ class Catalog:
                         "Re-downloaded %s catalog still lacks quality columns "
                         "%s; keeping the cached catalog.",
                         catalogName.upper(),
-                        sorted(_need),
+                        sorted(_missing),
                     )
                 # Dedup cached catalog: earlier runs may have written duplicates.
                 if not selectedCatalog.empty and {"RA", "DEC"}.issubset(selectedCatalog.columns):
@@ -3065,7 +3270,6 @@ class Catalog:
 
             else:
                 selectedCatalog = []
-                from astroquery.mast import Catalogs
 
                 logger.info(
                     "No cached catalog; querying %s (r=%.1f arcmin) - remote "
@@ -3078,6 +3282,8 @@ class Catalog:
                     logger.info(
                         f"Downloading reference sources from {catalogName.upper()}"
                     )
+                    from astroquery.mast import Catalogs
+
                     result = Catalogs.query_region(
                         query_coords,
                         radius=q_radius_arcmin * u.arcmin,
@@ -3129,12 +3335,23 @@ class Catalog:
 
                         selectedCatalog = result[available_cols].to_pandas()
 
-                        # Point sources only: TIC objType bitmask STAR = 0x300000;
-                        # galaxies and extended objects are excluded.
+                        _warn_missing_gate_columns(selectedCatalog, "tic")
+
+                        # Point sources only: objType is a string flag
+                        # ('STAR', 'EXT-SRC', ...) on the MAST TIC API;
+                        # the 0x300000 bitmask form is kept for any
+                        # service revision that returns it numerically.
                         if "objType" in selectedCatalog.columns:
                             n_before = len(selectedCatalog)
-                            _obj_type = pd.to_numeric(selectedCatalog["objType"], errors="coerce")
-                            _is_star = _obj_type == 0x300000
+                            _obj = selectedCatalog["objType"]
+                            _obj_num = pd.to_numeric(_obj, errors="coerce")
+                            if _obj_num.notna().any():
+                                _is_star = _obj_num == 0x300000
+                            else:
+                                _is_star = (
+                                    _obj.astype(str).str.strip().str.upper()
+                                    == "STAR"
+                                )
                             if _is_star.sum() > 0:
                                 selectedCatalog = selectedCatalog[_is_star].copy()
                                 n_gal = n_before - len(selectedCatalog)
@@ -3143,6 +3360,11 @@ class Catalog:
                                         "TIC: removed %d non-stellar sources (objType != STAR); %d stars remain.",
                                         n_gal, len(selectedCatalog),
                                     )
+                            else:
+                                logger.warning(
+                                    "TIC: no rows matched the STAR objType "
+                                    "gate; keeping the response unfiltered."
+                                )
                             selectedCatalog = selectedCatalog.drop(columns=["objType"], errors="ignore")
 
                         # Write to target_dir (not cwd) to avoid misplaced files.
@@ -3180,6 +3402,7 @@ class Catalog:
                     )
 
                     selectedCatalog = result
+                    _warn_missing_gate_columns(selectedCatalog, "gaia")
                     self._require_nonempty_catalog(
                         selectedCatalog, catalogName, query_coords, q_radius_arcmin
                     )
@@ -3316,6 +3539,12 @@ class Catalog:
                         ra=q_ra,
                         dec=q_dec,
                         radius=radius_deg,
+                        nsources=int(
+                            (self.input_yaml.get("catalog", {}) or {}).get(
+                                "legacy_nsources", 1000
+                            )
+                            or 1000
+                        ),
                     )
                     self._require_nonempty_catalog(
                         selectedCatalog, catalogName, query_coords, q_radius_arcmin
@@ -3325,7 +3554,6 @@ class Catalog:
                     selectedCatalog.to_csv(csv_path, index=False, na_rep=np.nan)
 
                 elif catalogName in ["apass", "2mass", "sdss"]:
-                    Vizier.ROW_LIMIT = -1
                     logger.info(
                         f"Downloading Sequence Stars from {catalogName.upper()}"
                     )
@@ -3368,28 +3596,31 @@ class Catalog:
                             radius_deg=radius_deg,
                         )
                     else:
+                        # '2mass' resolves to the PSC (II/246) AND the XSC
+                        # (VII/233/xsc - no Jmag/Qflg), so select by the
+                        # columns the pipeline needs rather than table[0].
+                        if catalogName == "2mass":
+                            _viz_tab = _select_vizier_table_by_columns(
+                                catalog_search, ("Jmag", "Qflg"), "2MASS"
+                            )
+                        elif catalogName == "apass":
+                            _viz_tab = _select_vizier_table_by_columns(
+                                catalog_search, ("Vmag", "Bmag"), "APASS"
+                            )
+                        else:
+                            _viz_tab = catalog_search[0]
                         if len(catalog_search) > 1:
                             logger.debug(
                                 "%s query matched %d VizieR catalogs; using %s",
                                 catalogName.upper(),
                                 len(catalog_search),
-                                catalog_search[0].meta.get("name"),
+                                _viz_tab.meta.get("name"),
                             )
-                        selectedCatalog = catalog_search[0].to_pandas()
-                    if catalogName == "apass":
-                            # APASS `cls` column: 'A' = stellar, 'G' = galaxy.
-                            # Stars only for zeropoint calibration.
-                            if "cls" in selectedCatalog.columns:
-                                n_before = len(selectedCatalog)
-                                selectedCatalog = selectedCatalog[
-                                    selectedCatalog["cls"].astype(str).str.upper() == "A"
-                                ]
-                                n_gal = n_before - len(selectedCatalog)
-                                if n_gal > 0:
-                                    logger.info(
-                                        "APASS: removed %d non-stellar sources (cls != 'A'); %d stars remain.",
-                                        n_gal, len(selectedCatalog),
-                                    )
+                        selectedCatalog = _viz_tab.to_pandas()
+                    # APASS carries no star/galaxy classifier on VizieR
+                    # (II/336/apass9 has no 'cls' column - verified against
+                    # the live table), so no stellar cut is applied here.
+                    _warn_missing_gate_columns(selectedCatalog, catalogName)
                     if catalogName == "2mass":
                         # Photometric quality flag Qflg holds one letter per
                         # band (J,H,Ks): A/B/C are reliable detections; D/E/F/
@@ -3486,7 +3717,7 @@ class Catalog:
                     finally:
                         if os.path.exists(temp_vot_path):
                             os.remove(temp_vot_path)
-                    # Guard column existence before filtering.
+                    _warn_missing_gate_columns(selectedCatalog, "skymapper")
                     if "class_star" in selectedCatalog.columns:
                         selectedCatalog = selectedCatalog[
                             selectedCatalog["class_star"] > 0.8
@@ -3790,7 +4021,9 @@ class Catalog:
 
                 else:
                     logger.critical("Catalog %s is not recognized.", catalogName)
-                    sys.exit()
+                    raise ValueError(
+                        f"Catalog '{catalogName}' is not recognized."
+                    )
 
                 logger.log(
                     STATUS,
@@ -4144,6 +4377,12 @@ class Catalog:
 
                     outputCatalog = outputCatalog.iloc[valid_indices].copy()
                     selectedCatalog = selectedCatalog.iloc[valid_indices].copy()
+                    # Write back the (possibly proper-motion-propagated)
+                    # coordinates so RA/DEC share the observation epoch
+                    # with x_pix/y_pix - rows previously carried J2016 sky
+                    # positions beside obs-epoch pixel coordinates.
+                    outputCatalog["RA"] = ra_values
+                    outputCatalog["DEC"] = dec_values
                     outputCatalog["x_pix"] = x_pix
                     outputCatalog["y_pix"] = y_pix
 
@@ -4302,7 +4541,12 @@ class Catalog:
                 for i, usefilter_i in enumerate(usefilter):
                     if usefilter_i in outputCatalog.columns:
                         cutoff_i = magCutoff[i] if i < len(magCutoff) else magCutoff[0]
-                        tooFaint |= outputCatalog[usefilter_i].values > cutoff_i
+                        tooFaint |= (
+                            pd.to_numeric(
+                                outputCatalog[usefilter_i], errors="coerce"
+                            ).to_numpy(dtype=float)
+                            > cutoff_i
+                        )
                 n_faint = tooFaint.sum()
                 if n_faint > 0:
                     logger.info(
@@ -4315,7 +4559,14 @@ class Catalog:
                 # Drop sources missing the image-filter magnitude.
                 image_filter = self.input_yaml["imageFilter"]
                 if image_filter in outputCatalog.columns:
-                    hasFilterinfo = np.isfinite(outputCatalog[image_filter].values)
+                    # to_numeric first: an object-dtype band column (e.g.
+                    # strings in a custom CSV) crashed np.isfinite and the
+                    # broad except silently voided the whole cleaning.
+                    hasFilterinfo = np.isfinite(
+                        pd.to_numeric(
+                            outputCatalog[image_filter], errors="coerce"
+                        ).to_numpy(dtype=float)
+                    )
                     if (~hasFilterinfo).any():
                         logger.info(
                             f"Excluding {(~hasFilterinfo).sum()} sources with no {image_filter} band information"
@@ -4783,8 +5034,9 @@ class Catalog:
         target_ra = target_coords.ra.degree
         target_dec = target_coords.dec.degree
         # The member catalogs download over their own per-catalog query
-        # regions; the combined CSV must key on those too, or a changed
-        # footprint/band->catalog assignment reuses a stale build.
+        # regions; the combined CSV must key on those too (and on the
+        # match tolerance), or a changed footprint/band->catalog
+        # assignment or a changed max_separation reuses a stale build.
         try:
             _reg_key = "|".join(
                 f"{_cn}:{_reg_part}"
@@ -4808,6 +5060,7 @@ class Catalog:
                     ),
                 )
             )
+            _reg_key += f"|max_sep={max_separation}"
             _reg_tag = hashlib.md5(_reg_key.encode()).hexdigest()[:8]
         except (TypeError, ValueError, AttributeError):
             _reg_tag = "noregion"
@@ -4815,9 +5068,6 @@ class Catalog:
         wdir = self.input_yaml.get("wdir")
         if not wdir:
             raise ValueError("Working directory (wdir) is not set in input YAML.")
-
-        dirname = os.path.join(wdir, "catalog_queries")
-        dirname = os.path.join(dirname, "custom")
 
         dirname = os.path.join(wdir, "catalog_queries")
         pathlib.Path(dirname).mkdir(parents=True, exist_ok=True)
@@ -4880,19 +5130,31 @@ class Catalog:
             _reg_i = (regions or {}).get(
                 catalogName
             ) or (regions or {}).get("default")
-            catalog_i = self.download(
-                target_coords=target_coords,
-                catalogName=catalogName,
-                radius=radius,
-                target_name=target_name,
-                region=_reg_i,
-            )
+            # A member without footprint coverage raises (no coverage)
+            # rather than returning None - skip it so one dead backend
+            # cannot kill the whole combined build.
+            try:
+                catalog_i = self.download(
+                    target_coords=target_coords,
+                    catalogName=catalogName,
+                    radius=radius,
+                    target_name=target_name,
+                    region=_reg_i,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Skipping %s in combined catalog build: %s",
+                    catalogName.upper(), exc,
+                )
+                continue
             if catalog_i is None:
                 continue
 
             catalog_i = self.clean(
                 catalog_i, catalogName=catalogName, update_names_only=True
             )
+            if catalog_i is None or len(catalog_i) == 0:
+                continue
 
             # Cross-match via a single match_to_catalog_sky call (O(N log N)),
             # then split into new / update groups. The empty-catalog branch
@@ -4977,6 +5239,14 @@ class Catalog:
                     f"Removed {n_removed} duplicate sources from final combined catalog"
                 )
         
+        # Do not cache an empty build: a cached empty file is
+        # indistinguishable from "all members failed" and would be
+        # returned silently on every later run.
+        if output_catalog.empty:
+            logger.warning(
+                "Combined catalog is empty (no member contributed sources); not caching."
+            )
+            return output_catalog
         output_catalog.to_csv(fpath, index=False, float_format="%.6f")
         logger.debug("Saved clean catalog to %s", fpath)
         return output_catalog
@@ -5130,6 +5400,7 @@ class Catalog:
         bright_lim = float(zp_cfg.get("bright_mag_limit", 11.0))
         faint_lim = float(zp_cfg.get("faint_mag_limit", 22.0))
         mag_err_max = self._optimizer_mag_err_max()
+        cat_cfg = self.input_yaml.get("catalog", {}) or {}
         supported_bands, _ = self._catalog_supported_bands(
             list(catalog_names)
         )
@@ -5283,6 +5554,9 @@ class Catalog:
                         usable = mag_mask.to_numpy() & onchip_mask
                     else:
                         usable = mag_mask.to_numpy()
+                    usable = _apply_blend_rejection(
+                        cleaned, band, usable, coords, cat_cfg
+                    )
                     if usable is not None and usable.any():
                         per_key.setdefault((name, band), []).append(
                             cleaned.loc[usable, ["RA", "DEC"]]
@@ -5517,7 +5791,9 @@ class Catalog:
         catalog_names : list of str, optional
             Backends to try; defaults to all feasible catalogs (every entry
             of AUTO_OPTIMIZE_CATALOGS minus AUTO_OPTIMIZE_EXCLUDED, plus
-            "refcat"/"custom" when their credentials/file are configured).
+            "refcat" when any of its backends can run - the local and
+            VizieR paths need no credentials - and "custom" when its file
+            is configured).
             Passing an explicit list restricts the scan to the named
             backends and bypasses AUTO_OPTIMIZE_EXCLUDED.
             "gaia" is gated differently: a cheap COUNT(*) of XP-spectra
@@ -5578,10 +5854,29 @@ class Catalog:
         excluded = {}
         if catalog_names is None:
             catalog_names = list(AUTO_OPTIMIZE_CATALOGS)
-            if cat_cfg.get("MASTcasjobs_wsid") and cat_cfg.get(
-                "MASTcasjobs_pwd"
-            ):
+            # RefCat2 is admissible whenever at least one of its backends
+            # can run: local (refcat_local_dir) and VizieR need no
+            # credentials - only an explicit casjobs-only setup does.
+            _rb = str(cat_cfg.get("refcat_backend", "auto")).strip().lower()
+            if _rb not in ("auto", "vizier", "local", "casjobs"):
+                _rb = "auto"
+            _refcat_feasible = (
+                _rb in ("auto", "vizier")
+                or (_rb == "local" and bool(cat_cfg.get("refcat_local_dir")))
+                or (
+                    _rb == "casjobs"
+                    and cat_cfg.get("MASTcasjobs_wsid")
+                    and cat_cfg.get("MASTcasjobs_pwd")
+                )
+            )
+            if _refcat_feasible:
                 catalog_names.append("refcat")
+            else:
+                excluded["refcat"] = (
+                    f"refcat_backend={_rb!r} cannot run "
+                    "(local needs catalog.refcat_local_dir; "
+                    "casjobs needs MASTcasjobs_wsid/pwd)"
+                )
             if cat_cfg.get("catalog_custom_fpath"):
                 catalog_names.append("custom")
             excluded = {
@@ -5934,6 +6229,12 @@ class Catalog:
                             usable = mag_mask.to_numpy() & onchip_mask
                         else:
                             usable = mag_mask.to_numpy()
+                        # clean() deletes blend-contaminated rows before
+                        # calibrating; count them out here too or the
+                        # winner is biased toward the noisiest catalog.
+                        usable = _apply_blend_rejection(
+                            cleaned, band, usable, coords, cat_cfg
+                        )
                         n = int(usable.sum()) if usable is not None else 0
                         if usable is not None and usable.any():
                             plot_sources.setdefault((name, band), []).append(
@@ -7046,7 +7347,7 @@ class Catalog:
         if isinstance(scale, int):
             scale = (scale, scale)
 
-        catalog.reset_index(inplace=True, drop=True)
+        catalog = catalog.reset_index(drop=True)
         required_columns = {"x_pix", "y_pix"}
         if not required_columns.issubset(catalog.columns):
             raise ValueError(
@@ -7164,6 +7465,16 @@ class Catalog:
         for key in metrics:
             metrics[key] = np.array(metrics[key])
 
+        # Every cutout failed (edge-of-frame positions, all-NaN data):
+        # metrics/masks are 0-length against an N-row catalog and the
+        # write-back below would raise - return the catalog unchanged.
+        if len(valid_indices) == 0:
+            logger.warning(
+                "Star-shape vetting produced no usable cutouts; "
+                "returning the catalog unchanged."
+            )
+            return catalog.copy()
+
         fwhm_mask = np.isfinite(metrics["fwhm"])  # & (metrics['fwhm'] < fwhm_threshold)
 
         # Sigma-clip roundness and sharpness to reject outliers.
@@ -7185,7 +7496,10 @@ class Catalog:
         roundness_mask = np.isfinite(metrics["roundness"]) & ~roundness_sigma_clip.mask
         sharpness_mask = np.isfinite(metrics["sharpness"]) & ~sharpness_sigma_clip.mask
 
-        # Reject radial-profile outliers.
+        # Reject radial-profile outliers.  median/MAD centring matches
+        # the roundness/sharpness clips above: a mean/std clip is
+        # brightness-biased - a faint star's noisy-but-normal profile
+        # becomes an outlier against bright-star profiles.
         if len(radial_profiles) > 0:
             radial_profiles = np.array(radial_profiles)
             clipped = sigma_clip(
@@ -7193,15 +7507,19 @@ class Catalog:
                 sigma=threshold,
                 axis=0,
                 masked=True,
-                # cenfunc=np.nanmedian, stdfunc=mad_std
+                cenfunc=np.nanmedian,
+                stdfunc=mad_std,
             )
             profile_mask = ~np.any(clipped.mask, axis=1)
         else:
             profile_mask = np.zeros(len(valid_indices), dtype=bool)
 
-        # Only profile_mask gates rejection; roundness/sharpness are
-        # diagnostic-only (still logged above).
-        combined_mask = profile_mask
+        # All four vetted criteria gate rejection - all masks are
+        # aligned to valid_indices (metrics arrays get one entry per
+        # successful cutout, as do radial_profiles).
+        combined_mask = (
+            profile_mask & fwhm_mask & roundness_mask & sharpness_mask
+        )
 
         # Never let the masking empty the catalog.
         if np.sum(combined_mask) < 5:
@@ -7233,9 +7551,19 @@ class Catalog:
             )
             cleaned_catalog = catalog.copy()  # fall back to the full catalog
 
-        # Keep per-source metrics in the catalog for diagnostics.
+        # Keep per-source metrics in the catalog for diagnostics.  The
+        # mask and the catalog must stay the same length - a mismatch
+        # raises a cryptic Length-of-values error rather than a clear
+        # one, so check first.
         for key in metrics:
-            cleaned_catalog[f"star_{key}"] = metrics[key][combined_mask]
+            vals = metrics[key][combined_mask]
+            if len(vals) != len(cleaned_catalog):
+                logger.warning(
+                    "star_%s metrics dropped: %d values vs %d catalog rows",
+                    key, len(vals), len(cleaned_catalog),
+                )
+                continue
+            cleaned_catalog[f"star_{key}"] = vals
 
         if self.input_yaml.get("save_cutout_plot", True):
             index_map = {idx: cutout for idx, cutout in zip(valid_indices, cutouts)}
