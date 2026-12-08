@@ -88,8 +88,10 @@ panstarrs:
   z_err: !!str zMeanPSFMagErr
   Y: !!str     yMeanPSFMag
   Y_err: !!str yMeanPSFMagErr
-  w: !!str     rMeanPSFMag
-  w_err: !!str rMeanPSFMagErr
+  # No w mapping: the PS1 mean-object table carries no wMeanPSFMag
+  # (wP1 exists only in stack data).  Mapping w to rMeanPSFMag was a
+  # wrong-band calibration - a w-band image gets colour-dependent
+  # systematics from r-band magnitudes.  Unmapped = honest refusal.
 
 
 refcat:
