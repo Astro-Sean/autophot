@@ -498,13 +498,33 @@ class SExtractorWrapper:
             fwhm_value = float(np.ma.median(clipped))
             _n_clipped = int(np.ma.count(clipped))
             _in = np.asarray(clipped)
-        # FWHM uncertainty: SE of the median (1.858 * MAD / sqrt(N)).
-        # Stored on the instance for callers that need it.
+        # FWHM uncertainty: SE of the median (1.858 * MAD / sqrt(N)),
+        # floored by a systematic term.  The windowed-moment estimator is
+        # not shape-invariant: measured on isolated noiseless stars it
+        # over-reads the model width by ~5-7% for a beta=3 Moffat, ~8-12%
+        # for beta=2, and ~0% for a Gaussian, so the true accuracy depends
+        # on the (unknown) PSF wing shape rather than on the star-to-star
+        # scatter.  A scatter-only error bar is a lower bound that misses
+        # the dominant systematic by an order of magnitude; the floor
+        # (photometry.fwhm_systematic_frac, default 5%) reflects the
+        # shape-response uncertainty instead.
+        _sys_frac = float(
+            (self.config.get("photometry") or {}).get(
+                "fwhm_systematic_frac", 0.05
+            )
+        )
         if _n_clipped >= 2:
             _fwhm_mad = float(np.median(np.abs(_in - fwhm_value)))
-            self.fwhm_err = float(1.858 * _fwhm_mad / np.sqrt(_n_clipped))
+            _stat_err = float(1.858 * _fwhm_mad / np.sqrt(_n_clipped))
+            self.fwhm_err = float(
+                np.hypot(_stat_err, _sys_frac * fwhm_value)
+            )
         else:
-            self.fwhm_err = np.nan
+            self.fwhm_err = (
+                float(_sys_frac * fwhm_value)
+                if np.isfinite(fwhm_value) and fwhm_value > 0
+                else np.nan
+            )
         # Guard against pathological estimates (all zeros, NaNs, etc.).
         if not np.isfinite(fwhm_value) or fwhm_value <= 0.0:
             fallback = float(self.config.get("fwhm_fallback_pixels", 3.0))
@@ -914,6 +934,39 @@ class SExtractorWrapper:
                             )
                         fwhm_sources = sources[_pk_ok]
 
+            # Ellipticity cut for the width pool.  ELLIPTICITY (renamed
+            # "roundness" in this schema) was extracted but never used:
+            # elongated galaxies and blend edges pass every width-relative
+            # cut, while real PSFs are round except in trailed/defocused
+            # frames - so the cut self-relaxes when the pool-wide median
+            # ellipticity is high, same convention as the pythonic path.
+            if "roundness" in fwhm_sources.columns and len(fwhm_sources) >= 5:
+                _el = pd.to_numeric(fwhm_sources["roundness"], errors="coerce")
+                _el_fin = _el[np.isfinite(_el)]
+                if len(_el_fin) >= 5:
+                    _el_thr = float(
+                        (self.config.get("photometry") or {}).get(
+                            "fwhm_ellipticity_max", 0.3
+                        )
+                    )
+                    _el_med = float(np.nanmedian(_el_fin))
+                    if _el_med > _el_thr:
+                        # Field-wide elongated PSF: cut only outliers of the
+                        # shared morphology.
+                        _el_thr = 1.5 * _el_med
+                    _el_ok = (_el <= _el_thr) | _el.isna()
+                    if int(_el_ok.sum()) >= 5:
+                        n_el = int((~_el_ok).sum())
+                        if n_el > 0:
+                            _note_cut("ellipticity", n_el)
+                            logger.debug(
+                                "Pre-FWHM ellipticity cut: rejected %d "
+                                "elongated sources (e > %.2f)",
+                                n_el,
+                                _el_thr,
+                            )
+                        fwhm_sources = fwhm_sources[_el_ok]
+
             # Use only high-S/N sources for FWHM estimation to avoid bias
             # from faint sources where SExtractor underestimates FWHM_IMAGE
             # (truncated profiles at low S/N produce artificially small FWHM).
@@ -923,6 +976,42 @@ class SExtractorWrapper:
             else:
                 high_snr = fwhm_sources
             fwhm_sources = high_snr if len(high_snr) >= 5 else fwhm_sources
+
+            # Bright-end preference.  Compact round galaxies are
+            # morphologically identical to slightly broader stars at fixed
+            # S/N, so no width- or shape-relative cut can separate them;
+            # but they are rare at the bright end, where Galactic foreground
+            # stars dominate sparse fields.  SNR >= 10 is a floor faint
+            # galaxies pass easily, so when the pool is large enough, further
+            # restrict the width measurement to the brightest half by flux.
+            if "flux_AP" in fwhm_sources.columns and len(fwhm_sources) >= 12:
+                _fl = pd.to_numeric(fwhm_sources["flux_AP"], errors="coerce")
+                _fl_med = float(np.nanmedian(_fl[np.isfinite(_fl)]))
+                _bright = fwhm_sources[_fl >= _fl_med]
+                if len(_bright) >= 5:
+                    # Mixed-population diagnostic: if the bright subset and
+                    # the full pool disagree on width, the pool is not a
+                    # single population (compact galaxies, blends) and the
+                    # bright end is the more trustworthy stellar sample.
+                    _med_full = float(np.nanmedian(fwhm_sources["fwhm"].values))
+                    _med_bright = float(np.nanmedian(_bright["fwhm"].values))
+                    if (
+                        np.isfinite(_med_full)
+                        and np.isfinite(_med_bright)
+                        and _med_bright > 0
+                        and abs(_med_full - _med_bright) / _med_bright > 0.1
+                    ):
+                        logger.warning(
+                            "FWHM pool is width-inconsistent: full-pool median "
+                            "%.2f px vs brightest-half %.2f px (%.0f%% off) - "
+                            "compact-galaxy or blend contamination likely; "
+                            "using the bright subset.",
+                            _med_full,
+                            _med_bright,
+                            100 * abs(_med_full - _med_bright) / _med_bright,
+                        )
+                    fwhm_sources = _bright
+
             fwhm_est = self.calculate_robust_fwhm(fwhm_sources["fwhm"].values)
             fwhm_std = np.nanstd(fwhm_sources["fwhm"].values)
             # INFO rather than STATUS: the stage-closing [OK] line already
@@ -1259,7 +1348,7 @@ class SExtractorWrapper:
             weight_path (str, optional): Path to the weight map file. Defaults to None.
             use_FWHM (float, optional): FWHM in pixels to use for convolution kernel optimization. Defaults to 0.0.
             crowded (bool, optional): If True, use parameters tuned for crowded fields: tighter deblending,
-                smaller back mesh, lower detection threshold, and force `BACKPHOTO_TYPE=GLOBAL`.
+                smaller back mesh, a higher (5 sigma) detection threshold to suppress wing-noise false positives, and forced `BACKPHOTO_TYPE=GLOBAL`.
                 If None, taken from config["photometry"]["crowded_field"] or config["template_subtraction"]["sextractor_crowded"].
             use_for_matching (bool, optional): If True, retain more sources (no NMAX, lower SNR, relaxed FWHM) for matching.
 
@@ -1546,7 +1635,7 @@ class SExtractorWrapper:
                         "BACK_FILTERSIZE": "3",
                         "DETECT_THRESH": "5.0",
                         "ANALYSIS_THRESH": "5.0",
-                        "DETECT_MINAREA": "5",
+                        "DETECT_MINAREA": str(detect_minarea),
                         "DEBLEND_NTHRESH": "64",
                         "DEBLEND_MINCONT": "0.005",
                     }
@@ -1598,7 +1687,7 @@ class SExtractorWrapper:
             sources = Table.read(catalog_path, hdu=tbhdu, format="fits")
             if len(sources) == 0:
                 logger.warning("No sources detected by SExtractor.")
-                return 0.0, None, default_scale
+                return float("nan"), None, default_scale
 
             if return_raw and catalog_type == "FITS_LDAC" and mdir:
                 # The .cat copy happens after filtering below so SCAMP gets
@@ -1998,7 +2087,7 @@ class SExtractorWrapper:
             final_count = len(sources)
             if final_count == 0:
                 logger.warning("[ERROR] All sources filtered out")
-                return 0.0, None, default_scale
+                return float("nan"), None, default_scale
 
             # Prefer the FWHM estimated inside filter_sextractor_sources:
             # it is measured on the bright (SNR >= 10) subset after the
