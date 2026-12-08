@@ -26,6 +26,8 @@ from autophot.subtraction.templates import (
     _merge_detection_lists,
     _close_group_survivor_indices,
     _finite_coverage_floor,
+    _local_median_residual,
+    _drop_detections_near_targets,
 )
 
 try:
@@ -742,3 +744,138 @@ class TestSpalipyDenseCrowding:
             min_sep=8.0,
         )
         assert len(keep2) == 30
+
+
+class TestLocalMedianResidual:
+    """Neighbourhood-median regional-misregistration metric.
+
+    The score for each anchor is min(own residual, median of its k
+    nearest neighbours): a genuine regional failure elevates the
+    centre anchor too, while scattered mismatches cannot convict a
+    clean centre purely by clustering inside its 5-NN.
+    """
+
+    def test_clean_centre_between_mismatches_not_regional(self):
+        """Three clustered bad pairs must not convict a clean anchor
+        caught between them.
+
+        Regression (SN2024pba, ZTF r 2024-09-23): the SN/host-nucleus
+        pair (0.94 px at the target position) plus two sky-match
+        survivors (5.7, 1.6 px) all landed inside one clean anchor's
+        5-NN in a sparse 55-anchor holdout.  The neighbourhood median
+        read 0.94 px and rejected a transform whose clipped held-out
+        RMS was 0.06 px; the anchor at the convicted centre had a
+        0.09 px residual of its own.
+        """
+        # Positions/residuals taken from the recorded anchor census.
+        xy = np.array(
+            [
+                [568.6, 514.1],
+                [555.5, 530.4],
+                [546.8, 581.5],
+                [493.3, 494.4],
+                [574.3, 423.5],
+                [610.3, 596.0],
+                [581.0, 672.1],
+                [537.5, 666.1],
+                [469.7, 473.9],
+                [465.9, 451.7],
+                [412.8, 538.6],
+                [458.7, 606.2],
+                [483.7, 401.2],
+                [505.9, 341.6],
+                [538.9, 652.2],
+                [581.8, 692.3],
+                [518.4, 667.7],
+                [609.2, 668.2],
+                [311.2, 669.3],
+                [268.1, 711.6],
+                [268.9, 357.5],
+                [353.0, 547.3],
+                [454.9, 263.1],
+                [369.4, 696.7],
+            ]
+        )
+        mag = np.array(
+            [
+                0.088, 0.263, 5.734, 0.937, 1.581, 0.049, 0.165, 0.137,
+                0.035, 0.018, 0.016, 0.051, 0.100, 0.033, 0.051, 0.066,
+                0.117, 0.052, 0.072, 0.018, 0.225, 0.240, 0.334, 0.289,
+            ]
+        )
+        # The old neighbour-only median read 0.937 px here.
+        assert _local_median_residual(xy, mag) < 0.5
+
+    def test_clustered_bad_region_still_detected(self):
+        """A real regional failure - anchors bad AND adjacent - trips."""
+        # Four mutually-close anchors all elevated: each sees >=3 bad
+        # neighbours and is bad itself.
+        xy = np.array(
+            [
+                [500.0, 500.0],
+                [530.0, 505.0],
+                [515.0, 535.0],
+                [545.0, 530.0],
+                [100.0, 100.0],
+                [200.0, 100.0],
+                [100.0, 200.0],
+                [900.0, 900.0],
+                [800.0, 900.0],
+                [900.0, 800.0],
+            ]
+        )
+        mag = np.array(
+            [1.2, 1.1, 1.3, 1.0, 0.05, 0.05, 0.04, 0.06, 0.05, 0.05]
+        )
+        assert _local_median_residual(xy, mag) > 0.5
+
+    def test_isolated_bad_pair_not_regional(self):
+        """One bad anchor in a clean field stays invisible to the
+        regional test (existing intent preserved)."""
+        xy = _spread_xy(12)
+        mag = np.full(len(xy), 0.05)
+        mag[3] = 4.0
+        assert _local_median_residual(xy, mag) < 0.5
+
+
+class TestDropDetectionsNearTargets:
+    """The transient itself must not be an alignment anchor."""
+
+    def test_drops_coincident_detection(self):
+        from astropy.table import Table
+
+        det = Table(
+            {
+                "x": [493.3, 100.0, 500.0],
+                "y": [494.4, 100.0, 500.0],
+                "flux": [1.0e4, 1.0e4, 1.0e4],
+            }
+        )
+        out = _drop_detections_near_targets(
+            det, [[493.8, 494.0]], exclude_px=4.4
+        )
+        assert len(out) == 2
+        assert np.min(np.hypot(out["x"] - 493.8, out["y"] - 494.0)) > 4.4
+
+    def test_no_targets_is_noop(self):
+        from astropy.table import Table
+
+        det = Table({"x": [1.0, 2.0], "y": [1.0, 2.0]})
+        out = _drop_detections_near_targets(det, [], exclude_px=4.0)
+        assert len(out) == 2
+
+    def test_multiple_targets(self):
+        from astropy.table import Table
+
+        det = Table(
+            {
+                "x": [10.0, 50.0, 200.0],
+                "y": [10.0, 50.0, 200.0],
+                "flux": [1.0, 1.0, 1.0],
+            }
+        )
+        out = _drop_detections_near_targets(
+            det, [[10.5, 10.0], [49.0, 51.0]], exclude_px=3.0
+        )
+        assert len(out) == 1
+        assert out["x"][0] == 200.0
