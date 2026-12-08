@@ -1414,6 +1414,36 @@ class Find_FWHM:
                         mode="partial",
                         fill_value=np.nan,
                     ).data
+                    # M2 repair: mask neighbor light inside the cutout.
+                    # The 30%-of-peak secondary veto in _fit_gaussian_2d only
+                    # catches bright secondaries; fainter neighbors inside the
+                    # fit window inflate the width by 5-20% without triggering
+                    # it.  Blank a disk around every other detection.  The
+                    # target is assumed at the cutout centre (+-1 px error,
+                    # absorbed by the generous mask radius); heavily masked
+                    # cutouts simply fail the fit, which is the correct
+                    # outcome for unmeasurable blends.
+                    cut = cut.copy()
+                    if len(df) > 1:
+                        _nyq, _nxq = cut.shape
+                        _cxx = (_nxq - 1) / 2.0
+                        _cyy = (_nyq - 1) / 2.0
+                        _dxs = _xs - _xs[i]
+                        _dys = _ys - _ys[i]
+                        _rm = 1.2 * fwhm
+                        _near = (
+                            (np.abs(_dxs) < half + _rm)
+                            & (np.abs(_dys) < half + _rm)
+                        )
+                        _near[i] = False
+                        if _near.any():
+                            _yyg, _xxg = np.indices(cut.shape)
+                            for _j in np.where(_near)[0]:
+                                _disk = (
+                                    (_xxg - (_cxx + _dxs[_j])) ** 2
+                                    + (_yyg - (_cyy + _dys[_j])) ** 2
+                                ) <= _rm**2
+                                cut[_disk] = np.nan
                     fit = self._fit_gaussian_2d(cut)
                     if fit is not None:
                         fwhm_list.append(fit["fwhm"])
@@ -1497,11 +1527,13 @@ class Find_FWHM:
                 # Use 3.0 sigma to match SExtractor's default detection
                 # threshold.  The old 5.0 sigma was too high, producing far
                 # fewer sources than SExtractor and making the pythonic
-                # fallback unreliable.
-                thr_img = detect_threshold(smooth, n_sigma=3.0, mask=mask)
-                # photutils >=3.0 supports spatially varying 2D threshold
-                # arrays.  Use the full 2D threshold image for better
-                # detection near chip gaps/gradients.
+                # fallback unreliable.  Use the 2D background-RMS mesh so the
+                # threshold genuinely varies with local noise (mosaic /
+                # vignetted frames); detect_threshold() without explicit
+                # background/error computes scalar global stats and its
+                # returned array is constant.  The mesh is unsmoothed-noise,
+                # so scale it by the smoothing kernel's noise suppression.
+                thr_img = 3.0 * bkg_rms * kernel_l2
                 _det_params = self._adaptive_detection_params(
                     fwhm_fp, finder_name
                 )
@@ -1753,6 +1785,37 @@ class Find_FWHM:
                 cut = Cutout2D(
                     image, (_xs[i], _ys[i]), 2 * half, mode="partial", fill_value=np.nan
                 ).data
+                # M2 repair: mask neighbor light inside the cutout.
+                # The 30%-of-peak secondary veto in _fit_gaussian_2d only
+                # catches bright secondaries; fainter neighbors inside the
+                # fit window inflate the width by 5-20% without triggering
+                # it.  Blank a disk around every other detection.  The
+                # target is assumed at the cutout centre (+-1 px error,
+                # absorbed by the generous mask radius); heavily masked
+                # cutouts simply fail the fit, which is the correct
+                # outcome for unmeasurable blends.
+                cut = cut.copy()
+                if len(df) > 1:
+                    _nyq, _nxq = cut.shape
+                    _cxx = (_nxq - 1) / 2.0
+                    _cyy = (_nyq - 1) / 2.0
+                    _dxs = _xs - _xs[i]
+                    _dys = _ys - _ys[i]
+                    _rm = 1.2 * fwhm_fp
+                    _near = (
+                        (np.abs(_dxs) < half + _rm)
+                        & (np.abs(_dys) < half + _rm)
+                    )
+                    _near[i] = False
+                    if _near.any():
+                        _yyg, _xxg = np.indices(cut.shape)
+                        for _j in np.where(_near)[0]:
+                            _disk = (
+                                (_xxg - (_cxx + _dxs[_j])) ** 2
+                                + (_yyg - (_cyy + _dys[_j])) ** 2
+                            ) <= _rm**2
+                            cut[_disk] = np.nan
+
                 fit = self._fit_gaussian_2d(cut)
                 if fit is not None:
                     fwhm_meas.append(fit["fwhm"])
