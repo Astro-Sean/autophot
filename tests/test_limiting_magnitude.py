@@ -851,9 +851,6 @@ class TestCompletenessPlotLayout:
             )[-1],
         )
         lim._plot_completeness(
-            None,
-            None,
-            None,
             bracket,
             [],
             -2.0,
@@ -1267,3 +1264,258 @@ class TestAbsoluteDepthFalsification:
         # mag() in the module is -2.5*log10 of the e-/s flux.
         m50_true = -2.5 * np.log10(f_star / 60.0)
         assert abs(det["inject_lmag"] - m50_true) < 0.3
+
+
+class TestPlottedLimitMatchesReported:
+    """The completeness figure is drawn after target-stream adoption, so
+    the 'adopted limit' line must carry the value actually reported - not
+    the pre-adoption annulus crossing.  Previously the figure was saved
+    inside the search, before inject_lmag was overwritten by the target
+    depth, so the figure and the returned value disagreed."""
+
+    def test_plot_adopted_value_equals_reported(self, tmp_path, monkeypatch):
+        captured = {}
+
+        def spy(
+            self,
+            bracket_steps,
+            bisect_steps,
+            inject_lmag,
+            completeness_target,
+            zeropoint,
+            recovery_method,
+            **kwargs,
+        ):
+            captured["inject_lmag"] = inject_lmag
+            captured["inject_lmag_err"] = kwargs.get("inject_lmag_err")
+            captured["adopted_stream"] = kwargs.get("adopted_stream")
+
+        monkeypatch.setattr(Limits, "_plot_completeness", spy)
+        yaml = _lim_cfg(
+            fpath=str(tmp_path / "x.fits"),
+            write_dir=str(tmp_path),
+            limiting_magnitude={"inject_target_n_reps": 12},
+        )
+        det = Limits(yaml).get_injected_limit(
+            full_image=_noise_image(),
+            position=(80.0, 80.0),
+            initialGuess=-3.5,
+            detection_limit=3.0,
+            plot=True,
+            background_rms=np.full((160, 160), 20.0),
+            n_jobs=1,
+            target_is_nondetection=True,
+            target_flux=0.0,
+            _return_details=True,
+        )
+        assert captured, "_plot_completeness was never invoked"
+        assert captured["inject_lmag"] == pytest.approx(det["inject_lmag"])
+        # The adopted stream tag must be set exactly when adoption happened.
+        if np.isfinite(det["inject_lmag_field"]) and (
+            det["inject_lmag_field"] != det["inject_lmag"]
+        ):
+            assert captured["adopted_stream"] == "target"
+
+
+class TestTargetBoundFlagging:
+    """When the target-pixel completeness curve never straddles the target
+    on the evaluated grid, the reported target depth is a grid-edge bound
+    and must be flagged as such - never a silent interpolated crossing."""
+
+    def test_faint_edge_bound_flagged(self, tmp_path):
+        # A quiet patch around the target pixel makes the target stream
+        # detect at every evaluated magnitude down to the grid edge: the
+        # reported target depth is then a flagged faint-side bound.
+        rms = np.full((160, 160), 20.0)
+        rms[70:91, 70:91] = 5.0
+        yaml = _lim_cfg(
+            fpath=str(tmp_path / "x.fits"),
+            write_dir=str(tmp_path),
+            limiting_magnitude={"inject_target_n_reps": 12},
+        )
+        det = Limits(yaml).get_injected_limit(
+            full_image=_noise_image(),
+            position=(80.0, 80.0),
+            initialGuess=-3.5,
+            detection_limit=3.0,
+            plot=False,
+            background_rms=rms,
+            n_jobs=1,
+            target_is_nondetection=True,
+            target_flux=0.0,
+            _return_details=True,
+        )
+        assert det["inject_lmag_target_bounded"] == "faint"
+        # The adopted depth is a lower bound on the true target crossing,
+        # and inject_lmag_bounded says so.
+        assert det["inject_lmag_bounded"] is True
+
+    def test_bright_edge_bound_refused(self, tmp_path):
+        # A noisy patch at the target pixel makes the target stream miss
+        # at every evaluated magnitude: a "bright" bound is a shallower
+        # field edge, not a target depth, and must not be adopted.
+        rms = np.full((160, 160), 20.0)
+        rms[70:91, 70:91] = 120.0
+        yaml = _lim_cfg(
+            fpath=str(tmp_path / "x.fits"),
+            write_dir=str(tmp_path),
+            limiting_magnitude={"inject_target_n_reps": 12},
+        )
+        det = Limits(yaml).get_injected_limit(
+            full_image=_noise_image(),
+            position=(80.0, 80.0),
+            initialGuess=-3.5,
+            detection_limit=3.0,
+            plot=False,
+            background_rms=rms,
+            n_jobs=1,
+            target_is_nondetection=True,
+            target_flux=0.0,
+            _return_details=True,
+        )
+        if det["inject_lmag_target_bounded"] == "bright":
+            # Adoption refused: the reported limit is the annulus crossing.
+            assert not np.isfinite(det["inject_lmag_field"]) or (
+                det["inject_lmag"] == pytest.approx(det["inject_lmag_field"])
+            )
+        assert det["inject_lmag_bounded"] is False
+
+
+class TestInjectionRecoveryMask:
+    """det_rates are classified against completeness_target (not a
+    hardcoded 0.5), and non-detections are drawn as limit arrows on the
+    1:1 line rather than median points that cannot fail visibly."""
+
+    def _run_plot(self, tmp_path, monkeypatch, completeness_target):
+        import matplotlib.figure
+        import matplotlib.text
+
+        cfg = _lim_cfg(
+            fpath=str(tmp_path / "x.fits"), write_dir=str(tmp_path)
+        )
+        lim = Limits(cfg)
+        bracket = [(-3.0, 0.95, 1.0e3, 1.0e2)]
+        bisect = [(-2.0, 0.7, 5.0e2, 8.0e1)]
+        saved = []
+        real_savefig = matplotlib.figure.Figure.savefig
+        monkeypatch.setattr(
+            matplotlib.figure.Figure,
+            "savefig",
+            lambda self, *a, **k: (
+                saved.append(self),
+                real_savefig(self, *a, **k),
+            )[-1],
+        )
+        lim._plot_injection_recovery(
+            bracket,
+            bisect,
+            -2.2,
+            25.0,
+            25.0,
+            str(tmp_path),
+            "x",
+            (80.0, 80.0),
+            counts_ref=1.0,
+            exposure_time=60.0,
+            recovery_method="PSF",
+            completeness_target=completeness_target,
+        )
+        fig = saved[0]
+        ax = fig.axes[0]
+        arrows = [
+            t
+            for t in ax.texts
+            if isinstance(t, matplotlib.text.Annotation) and t.arrow_patch
+        ]
+        return arrows
+
+    def test_mask_honors_completeness_target(self, tmp_path, monkeypatch):
+        # 0.95 and 0.70 recovery fractions: at target 0.5 both are
+        # "detected"; at 0.9 the 0.70 magnitude becomes a non-detection
+        # and must render as a limit arrow.
+        arrows_50 = self._run_plot(tmp_path, monkeypatch, 0.5)
+        arrows_90 = self._run_plot(tmp_path, monkeypatch, 0.9)
+        assert len(arrows_50) == 0
+        assert len(arrows_90) == 1
+
+
+class TestNoiseModelZScores:
+    """The worker's formal flux error must track the realized scatter:
+    z = (f_hat - F)/f_err over many trials should have MAD-std ~ 1 when
+    the injected noise model matches the error model.  This is the
+    decisive check on whether a measured gate-calibration factor below 1
+    reflects a real error-model overestimate or a sample-composition
+    artifact."""
+
+    @staticmethod
+    def _z_scores(poisson, F, n=200):
+        yaml = _lim_cfg(
+            limiting_magnitude={
+                "inject_source_poisson_noise": poisson,
+                "recovery_method": "PSF",
+            }
+        )
+        model = _analytic_psf_for_injection(5.0, oversampling=2)
+        rms = np.full((60, 60), 10.0)
+        zs = []
+        for s in range(n):
+            rng = np.random.default_rng(2000 + s)
+            cutout = rng.normal(0.0, 10.0, size=(60, 60))
+            det, _, f_hat, f_err, err_str, _ = _injection_worker(
+                (
+                    30.0,
+                    30.0,
+                    F,
+                    cutout,
+                    2,
+                    model,
+                    yaml,
+                    rms,
+                    3.0,
+                    3.0,
+                    "PSF",
+                    F,
+                    s,
+                )
+            )
+            assert err_str is None
+            if np.isfinite(f_hat) and np.isfinite(f_err) and f_err > 0:
+                zs.append((f_hat - F) / f_err)
+        return np.asarray(zs)
+
+    @staticmethod
+    def _mad_std(z):
+        return 1.4826 * float(np.median(np.abs(z - np.median(z))))
+
+    def test_bright_source_with_poisson(self):
+        z = self._z_scores(True, 5.0e3)
+        assert 0.7 < self._mad_std(z) < 1.3
+
+    def test_faint_source_with_poisson(self):
+        z = self._z_scores(True, 5.0e2)
+        assert 0.7 < self._mad_std(z) < 1.3
+
+
+class TestConfigDetectionLimit:
+    """limiting_magnitude.detection_limit in the YAML must be honored by
+    direct callers that do not pass the detection_limit argument
+    (previously the config key was silently ignored - only the function
+    argument counted)."""
+
+    def test_config_value_used_when_arg_missing(self, tmp_path):
+        yaml = _lim_cfg(
+            fpath=str(tmp_path / "x.fits"),
+            write_dir=str(tmp_path),
+            limiting_magnitude={"detection_limit": 5.0},
+        )
+        det = Limits(yaml).get_injected_limit(
+            full_image=_noise_image(),
+            position=(80.0, 80.0),
+            initialGuess=-3.5,
+            detection_limit=None,
+            plot=False,
+            background_rms=np.full((160, 160), 20.0),
+            n_jobs=1,
+            _return_details=True,
+        )
+        assert det["snr_limit"] == pytest.approx(5.0)
