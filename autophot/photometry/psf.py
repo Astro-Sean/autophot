@@ -3905,7 +3905,6 @@ class MCMCFitter:
         background_rms=None,
         psf_error_floor_frac=0.0,
         smooth_variance_sigma=0.0,
-        is_background_subtracted=False,
     ):
         """
         Compute per-pixel sigma in electrons matching create_nddata_with_fitting_weights.
@@ -4198,7 +4197,6 @@ class MCMCFitter:
                     background_rms=background_rms,
                     psf_error_floor_frac=psf_error_floor_frac,
                     smooth_variance_sigma=smooth_variance_sigma,
-                    is_background_subtracted=True,
                 )
                 noise_variance = np.asarray(sigma, float) ** 2
             weights = None  # variance now fully encodes uncertainty
@@ -5361,7 +5359,6 @@ class PSF:
         gain: float = 1.0,
         read_noise: float = 0.0,
         background_rms: np.ndarray = None,
-        is_background_subtracted: bool = True,
         psf_error_floor_frac: float = 0.0,
         smooth_variance_sigma: float = 0.0,
         mask: np.ndarray = None,
@@ -6884,7 +6881,51 @@ class PSF:
         if SNR_limit is None:
             SNR_limit = [10, 1e6]
 
-        log = logging.getLogger(__name__.rsplit(".", 1)[-1])
+        _real_log = logging.getLogger(__name__.rsplit(".", 1)[-1])
+        _relax_events = []
+
+        class _LogProxy:
+            """Logger shim recording vetting relaxations for the products.
+
+            Records 'Skipping ... cut' / 'rescue' / 'relaxed' messages
+            regardless of the logger level so the count reaches the PSF
+            FITS header (PSFNCUTR/PSFRCUTS) even on a quiet run; every
+            other call forwards unchanged.
+            """
+
+            __slots__ = ("_real",)
+
+            def __init__(self, real):
+                self._real = real
+
+            def _cap(self, level, msg, args, kwargs):
+                try:
+                    _m = str(msg) % args if args else str(msg)
+                except Exception:
+                    _m = str(msg)
+                _ml = _m.lower()
+                if (
+                    "skipping" in _ml
+                    or "rescue" in _ml
+                    or "relaxed" in _ml
+                ):
+                    _relax_events.append(_m.splitlines()[0][:120])
+                getattr(self._real, level)(msg, *args, **kwargs)
+
+            def info(self, msg, *args, **kwargs):
+                self._cap("info", msg, args, kwargs)
+
+            def warning(self, msg, *args, **kwargs):
+                self._cap("warning", msg, args, kwargs)
+
+            def error(self, msg, *args, **kwargs):
+                self._cap("error", msg, args, kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        log = _LogProxy(_real_log)
+        self.psf_relaxed_cuts = _relax_events
         self.psf_model_kind = "none"
         self.n_epsf_stars = None
         # True/False for the empirical ePSF build; None when no empirical
@@ -6905,6 +6946,9 @@ class PSF:
         self.psf_grid_underresolved = False
         self.psf_phase_diag = None
         self.psf_phase_nonuniform = False
+        # Held-out validation result dict; None until the delivered model
+        # is settled.  Written to PSFHO* header cards.
+        self.psf_holdout = None
 
         # ---- nested helpers ------------------------------------------------
         def _validate_epsfstars(epsfstars_obj, cutout_shape, fit_boxsize):
@@ -8911,6 +8955,17 @@ class PSF:
                 log.error("All PSF-star candidates rejected by cutout validation.")
                 return None, df
 
+            if self.psf_relaxed_cuts:
+                self.psf_relaxed_cuts[:] = list(
+                    dict.fromkeys(self.psf_relaxed_cuts)
+                )
+                log.info(
+                    "PSF vetting: %d cut(s) were skipped/relaxed to keep "
+                    "the pool alive - effective vetting was weaker than "
+                    "configured.",
+                    len(self.psf_relaxed_cuts),
+                )
+
             # Optional: remove pathological PSF-star cutouts (blends, cosmic
             # rays) via power-spectrum comparison; uses MAD + median deviation.
             fft_cfg = phot_cfg if phot_cfg is not None else {}
@@ -9315,16 +9370,22 @@ class PSF:
                 min_psf_candidates // 2,
             )
 
-            def _attempt_epsf_build(osamp_c):
+            def _attempt_epsf_build(osamp_c, stars_in=None):
                 """Run the ePSF build (plus iteration retry) at ``osamp_c``.
 
                 Returns ``(epsf, fitted_stars, final_acc, init_epsf, fwhm_meas)``
                 where ``fwhm_meas`` is the measured ePSF FWHM in native pixels
-                (NaN when the model is unusable).
+                (NaN when the model is unusable).  ``stars_in`` overrides the
+                star ensemble (used by the held-out validation rebuild); the
+                default builds from ``epsfstars``.
                 """
+                _stars_in = epsfstars if stars_in is None else stars_in
+                _n_for_boost = (
+                    n_final if stars_in is None else len(_stars_in)
+                )
                 # Smoothing kernel for this grid: the thin-sampling boost is
                 # recomputed per candidate because n_eff scales with osamp^2.
-                _n_eff_c = n_final / max(1, osamp_c) ** 2
+                _n_eff_c = _n_for_boost / max(1, osamp_c) ** 2
                 if _samp_target > 0 and _n_eff_c > 0:
                     _boost_c = float(
                         np.clip(np.sqrt(_samp_target / _n_eff_c), 1.0,
@@ -9514,7 +9575,7 @@ class PSF:
                 res = None
                 conv_c = None
                 _res_builder = None
-                _stars_work = epsfstars
+                _stars_work = _stars_in
                 if _p1_iters > 0:
                     # Coarse phase: wide kernel, settled stars carry over.
                     _kw1 = dict(
@@ -9525,7 +9586,7 @@ class PSF:
                     builder1 = _BuilderCls(**_kw1, **_bld_extra)
                     try:
                         res1 = _call_build_epsf(
-                            builder1, epsfstars, _init_seed
+                            builder1, _stars_in, _init_seed
                         )
                     except Exception as _p1_exc:
                         log.warning(
@@ -9559,7 +9620,7 @@ class PSF:
                 if res is None:
                     try:
                         res = _call_build_epsf(
-                            builder, epsfstars, _init_seed
+                            builder, _stars_in, _init_seed
                         )
                         _res_builder = builder
                     except Exception as _build_exc:
@@ -10830,6 +10891,254 @@ class PSF:
             except Exception as _diag_err:
                 log.debug("ePSF diagnostic failed: %s", _diag_err)
 
+            # ---- Held-out (out-of-sample) validation ----------------------
+            # Every quality gate above scores the model on the stars that
+            # built it; an ensemble-level bias that vetting missed passes
+            # them all.  Rebuild the ePSF on a seeded subset and score it
+            # on the stars it never saw: the median fractional flux
+            # difference between the subset model and the delivered model
+            # on unseen stars is the ensemble-limited flux systematic
+            # (conservative - the subset model is intrinsically noisier),
+            # and the hold/train ratio is the overfit diagnostic.
+            # Written to the PSF FITS header (PSFHO*) and stashed on the
+            # model so fit() can fold it into flux errors.  Gated on
+            # ``plot``: internal builds (per-cell grid builds pass
+            # plot=False) skip the extra build.
+            self.psf_holdout = None
+            if (
+                bool(phot_cfg.get("psf_holdout_validate", True))
+                and plot
+                and not _delivered_analytic
+                and fitted_stars is not None
+            ):
+                try:
+                    _ho_min = max(
+                        6, int(phot_cfg.get("psf_holdout_min_stars", 12))
+                    )
+                    # EPSFStars indexing returns sub-collections, not
+                    # elements; the flat star list is .all_stars (linked
+                    # stars flatten to individual entries).
+                    _flat = list(
+                        getattr(fitted_stars, "all_stars", fitted_stars)
+                    )
+                    _n_all = len(_flat)
+                    if _n_all >= _ho_min:
+
+                        def _star_fluxchi2(m, sx, sy, half):
+                            # Weighted-LSQ flux + reduced chi2 of model m on
+                            # the image at (sx, sy); same estimator pattern
+                            # as matched_filter_detection_prob.
+                            _dd = np.asarray(ndimage.data, dtype=float)
+                            xc, yc = int(round(sx)), int(round(sy))
+                            ys = slice(
+                                max(0, yc - half),
+                                min(_dd.shape[0], yc + half + 1),
+                            )
+                            xs = slice(
+                                max(0, xc - half),
+                                min(_dd.shape[1], xc + half + 1),
+                            )
+                            d = _dd[ys, xs]
+                            if d.size == 0:
+                                return np.nan, np.nan
+                            yy_b, xx_b = np.mgrid[ys, xs]
+                            rr_b = np.hypot(xx_b - sx, yy_b - sy)
+                            _sky_px = d[np.isfinite(d) & (rr_b > half - 1.0)]
+                            _bkg = (
+                                float(np.median(_sky_px))
+                                if _sky_px.size >= 5
+                                else 0.0
+                            )
+                            try:
+                                _mm = epsf_at_position(m, sx, sy)
+                                p = np.asarray(
+                                    _mm.evaluate(
+                                        xx_b,
+                                        yy_b,
+                                        flux=1.0,
+                                        x_0=sx,
+                                        y_0=sy,
+                                    ),
+                                    dtype=float,
+                                )
+                            except Exception:
+                                return np.nan, np.nan
+                            if p.shape != d.shape:
+                                return np.nan, np.nan
+                            d = d - _bkg
+                            _si = (
+                                np.asarray(
+                                    ndimage.uncertainty.array, dtype=float
+                                )[ys, xs]
+                                if getattr(ndimage, "uncertainty", None)
+                                is not None
+                                else None
+                            )
+                            w = (
+                                np.where(
+                                    np.isfinite(_si) & (_si > 0),
+                                    1.0 / (_si * _si),
+                                    0.0,
+                                )
+                                if _si is not None
+                                else np.isfinite(d).astype(float)
+                            )
+                            ok = (
+                                np.isfinite(d)
+                                & np.isfinite(p)
+                                & (w > 0)
+                                & (p > 0)
+                            )
+                            nok = int(np.count_nonzero(ok))
+                            if nok < 5:
+                                return np.nan, np.nan
+                            den = float(np.sum(w[ok] * p[ok] * p[ok]))
+                            if den <= 0:
+                                return np.nan, np.nan
+                            a = float(
+                                np.sum(w[ok] * p[ok] * d[ok])
+                            ) / den
+                            chi2 = float(
+                                np.sum(
+                                    w[ok] * (d[ok] - a * p[ok]) ** 2
+                                )
+                            )
+                            return a, chi2 / max(1, nok - 1)
+
+                        _ho_frac = float(
+                            np.clip(
+                                float(
+                                    phot_cfg.get("psf_holdout_frac", 0.7)
+                                ),
+                                0.5,
+                                0.9,
+                            )
+                        )
+                        _rng_ho = np.random.default_rng(
+                            int(self.input_yaml.get("rng_seed") or 0) + 7919
+                        )
+                        _perm = _rng_ho.permutation(_n_all)
+                        _n_tr = int(
+                            np.clip(
+                                int(round(_ho_frac * _n_all)), 4, _n_all - 2
+                            )
+                        )
+                        _train_stars = EPSFStars(
+                            [_flat[int(i)] for i in _perm[:_n_tr]]
+                        )
+                        _hold_stars = [
+                            _flat[int(i)] for i in _perm[_n_tr:]
+                        ]
+                        _ho_res = _attempt_epsf_build(
+                            int(_kept_osamp), stars_in=_train_stars
+                        )
+                        _epsf_ho = (
+                            _ho_res[0] if _ho_res is not None else None
+                        )
+                        if _epsf_ho is not None and _epsf_usable(_epsf_ho):
+                            _hb = max(3, int(fit_boxsize) // 2)
+                            _sc = lambda st, m: _star_fluxchi2(
+                                m, float(st.center[0]), float(st.center[1]), _hb
+                            )
+                            _ho_rows = [
+                                (_sc(st, _epsf_ho), _sc(st, epsf))
+                                for st in _hold_stars
+                            ]
+                            _tr_rows = [
+                                (_sc(st, _epsf_ho), _sc(st, epsf))
+                                for st in _train_stars
+                            ]
+
+                            def _frac_scatter(rows):
+                                _v = np.asarray(
+                                    [
+                                        abs(a_h - a_f) / abs(a_f)
+                                        for ((a_h, _), (a_f, _)) in rows
+                                        if np.isfinite(a_h)
+                                        and np.isfinite(a_f)
+                                        and abs(a_f) > 0
+                                    ],
+                                    dtype=float,
+                                )
+                                return (
+                                    float(np.median(_v))
+                                    if _v.size >= 3
+                                    else float("nan")
+                                )
+
+                            def _med_chi2(rows):
+                                _v = np.asarray(
+                                    [
+                                        c_h
+                                        for ((_, c_h), (_, _)) in rows
+                                        if np.isfinite(c_h)
+                                    ],
+                                    dtype=float,
+                                )
+                                return (
+                                    float(np.median(_v))
+                                    if _v.size >= 3
+                                    else float("nan")
+                                )
+
+                            _sc_hold = _frac_scatter(_ho_rows)
+                            _sc_train = _frac_scatter(_tr_rows)
+                            _c2_hold = _med_chi2(_ho_rows)
+                            _ovr = (
+                                _sc_hold / _sc_train
+                                if np.isfinite(_sc_hold)
+                                and np.isfinite(_sc_train)
+                                and _sc_train > 0
+                                else float("nan")
+                            )
+                            self.psf_holdout = dict(
+                                n_holdout=len(_hold_stars),
+                                n_train=_n_tr,
+                                flux_scatter=_sc_hold,
+                                overfit_ratio=_ovr,
+                                chi2_red_holdout=_c2_hold,
+                            )
+                            try:
+                                epsf._autophot_holdout_flux_scatter = (
+                                    _sc_hold
+                                )
+                            except Exception:
+                                pass
+                            log.info(
+                                "ePSF held-out validation: %d unseen stars, "
+                                "median frac flux scatter %.3f, "
+                                "overfit ratio %s, median chi2_red %.2f.",
+                                len(_hold_stars),
+                                _sc_hold,
+                                f"{_ovr:.2f}" if np.isfinite(_ovr) else "n/a",
+                                _c2_hold,
+                            )
+                            if (
+                                np.isfinite(_sc_hold)
+                                and _sc_hold
+                                > float(
+                                    phot_cfg.get(
+                                        "psf_holdout_scatter_warn", 0.05
+                                    )
+                                )
+                            ):
+                                log.warning(
+                                    "Held-out ePSF flux scatter %.3f exceeds "
+                                    "%.3f - the model generalises poorly "
+                                    "beyond its own ensemble (thin or biased "
+                                    "star pool).",
+                                    _sc_hold,
+                                    float(
+                                        phot_cfg.get(
+                                            "psf_holdout_scatter_warn", 0.05
+                                        )
+                                    ),
+                                )
+                except Exception as _ho_exc:
+                    log.warning(
+                        "Held-out ePSF validation failed: %s", _ho_exc
+                    )
+
             # The stamp plot is the primary visual PSF diagnostic; produce
             # it at every oversampling factor (osamp=1 stamps are the
             # common robust-regime product, not an edge case).  Suppressed
@@ -10913,6 +11222,36 @@ class PSF:
                 _psf_hdr["PSFCONV"] = (
                     bool(self.psf_converged),
                     "Empirical ePSF build converged",
+                )
+            _ho = getattr(self, "psf_holdout", None)
+            if _ho:
+                _psf_hdr["PSFHON"] = (
+                    int(_ho["n_holdout"]),
+                    "Held-out stars scored for ePSF validation",
+                )
+                if np.isfinite(_ho["flux_scatter"]):
+                    _psf_hdr["PSFHOFS"] = (
+                        float(_ho["flux_scatter"]),
+                        "Median frac flux scatter on unseen stars",
+                    )
+                if np.isfinite(_ho["overfit_ratio"]):
+                    _psf_hdr["PSFHOOR"] = (
+                        float(_ho["overfit_ratio"]),
+                        "Held-out/in-sample flux scatter ratio",
+                    )
+                if np.isfinite(_ho["chi2_red_holdout"]):
+                    _psf_hdr["PSFHOC2"] = (
+                        float(_ho["chi2_red_holdout"]),
+                        "Median reduced chi2 on held-out stars",
+                    )
+            if getattr(self, "psf_relaxed_cuts", None):
+                _psf_hdr["PSFNCUTR"] = (
+                    len(self.psf_relaxed_cuts),
+                    "Vetting cuts skipped/relaxed to keep pool",
+                )
+                _psf_hdr["PSFRCUTS"] = (
+                    "; ".join(self.psf_relaxed_cuts)[:68],
+                    "First relaxed vetting cuts",
                 )
             _orig = getattr(epsf, "origin", None)
             if _orig is not None:
@@ -14967,6 +15306,36 @@ class PSF:
                 float(np.max(_total_scale)),
             )
         flux_err = flux_err * _total_scale
+        # Model-error floor: the chi2/ENF terms cover pixel noise and
+        # visible mismatch but not a smoothly-wrong ePSF (ensemble bias,
+        # spatial or brightness-regime mismatch) - such a model leaves
+        # chi2 small while biasing every fit.  The held-out validation in
+        # build() measures that term per image and stashes it on the
+        # model; fold it in quadrature as a fractional flux error, with a
+        # config floor as a lower bound.  Flux-only: it is a flux-scale
+        # systematic, not a centroiding one.
+        _model_frac = float(
+            phot_cfg.get("psf_flux_err_model_frac", 0.0) or 0.0
+        )
+        _ho_frac = getattr(
+            epsf_model, "_autophot_holdout_flux_scatter", np.nan
+        )
+        if np.isfinite(_ho_frac) and _ho_frac > _model_frac:
+            _model_frac = float(_ho_frac)
+        if _model_frac > 0:
+            _me = _model_frac * np.abs(np.asarray(flux_fit, float))
+            flux_err = np.where(
+                np.isfinite(flux_err) & np.isfinite(_me),
+                np.sqrt(np.asarray(flux_err, float) ** 2 + _me**2),
+                flux_err,
+            )
+            if _ho_frac > 0 and np.isfinite(_ho_frac):
+                log.info(
+                    "PSF flux errors: added %.3f fractional model-error "
+                    "floor in quadrature (held-out ePSF scatter %.3f).",
+                    _model_frac,
+                    _ho_frac,
+                )
         # Position errors carry the same model-mismatch term: an
         # undersampled or imperfect ePSF inflates centroid error by the same
         # sqrt(reduced_chi2), so scaling only flux_err would report
@@ -14982,6 +15351,17 @@ class PSF:
             _snap_chi2_scale = np.where(np.isfinite(_snap_chi2_scale) & (_snap_chi2_scale > 0), _snap_chi2_scale, 1.0)
             _snap_chi2_scale = np.clip(_snap_chi2_scale, 1.0, 10.0)
             snap_flux_err_e = snap_flux_err_e * _snap_chi2_scale * _enf
+            if _model_frac > 0:
+                _me_s = _model_frac * np.abs(
+                    np.asarray(snap_flux_e, float)
+                )
+                snap_flux_err_e = np.where(
+                    np.isfinite(snap_flux_err_e) & np.isfinite(_me_s),
+                    np.sqrt(
+                        np.asarray(snap_flux_err_e, float) ** 2 + _me_s**2
+                    ),
+                    snap_flux_err_e,
+                )
 
         df_out = pd.DataFrame(
             {
