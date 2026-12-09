@@ -87,6 +87,21 @@ class TestQuadratureAdd:
         result = quadrature_add([])
         assert np.isnan(result)
 
+    def test_dropped_terms_reported(self):
+        """The optional out-list must capture skipped non-finite terms so
+        callers can flag the budget as a lower bound."""
+        dropped = []
+        result = quadrature_add([3.0, np.nan, 4.0], dropped)
+        assert result == pytest.approx(5.0, abs=1e-10)
+        assert len(dropped) == 1
+        assert np.isnan(dropped[0])
+
+    def test_dropped_terms_empty_when_clean(self):
+        dropped = []
+        result = quadrature_add([3.0, 4.0], dropped)
+        assert result == pytest.approx(5.0, abs=1e-10)
+        assert dropped == []
+
 
 # ---------------------------------------------------------------------------
 # beta_psf
