@@ -129,6 +129,119 @@ class TestCalibrateUncertainties:
         assert "100 sources" in text
 
 
+class TestTrialAccounting:
+    """The calibration sample is drawn from a finite trial ensemble;
+    trials that produced no usable error bias it toward well-behaved
+    fits and must be counted, not silently dropped."""
+
+    def test_invalid_fraction_counted(self):
+        rng = np.random.default_rng(42)
+        n_valid = 60
+        flux_true = np.concatenate(
+            [rng.uniform(1000, 10000, n_valid), np.full(40, np.nan)]
+        )
+        flux_meas = np.concatenate(
+            [rng.uniform(1000, 10000, n_valid), np.full(40, np.nan)]
+        )
+        flux_err = np.concatenate(
+            [np.sqrt(np.abs(flux_meas[:n_valid])), np.full(40, np.nan)]
+        )
+        result = calibrate_uncertainties(
+            flux_true, flux_meas, flux_err, min_sources=10, n_trials=100
+        )
+        assert result.n_sources == n_valid
+        assert result.n_trials == 100
+        assert result.n_invalid == 40
+        assert result.invalid_fraction == pytest.approx(0.4)
+
+    def test_high_invalid_fraction_fails_gate(self):
+        rng = np.random.default_rng(42)
+        n = 50
+        flux_true = rng.uniform(1000, 10000, n)
+        flux_err = np.sqrt(flux_true)
+        flux_meas = flux_true + rng.normal(0, 1, n) * flux_err
+        result = calibrate_uncertainties(
+            flux_true,
+            flux_meas,
+            flux_err,
+            min_sources=10,
+            n_trials=200,  # 150/200 invalid
+            max_invalid_fraction=0.3,
+        )
+        assert result.invalid_fraction == pytest.approx(0.75)
+        assert not result.passed
+
+    def test_no_n_trials_keeps_old_behaviour(self):
+        rng = np.random.default_rng(42)
+        n = 50
+        flux_true = rng.uniform(1000, 10000, n)
+        flux_err = np.sqrt(flux_true)
+        flux_meas = flux_true + rng.normal(0, 1, n) * flux_err
+        result = calibrate_uncertainties(flux_true, flux_meas, flux_err)
+        assert result.n_trials == result.n_sources
+        assert result.n_invalid == 0
+
+
+class TestSubgroupUniformity:
+    """A pooled MAD factor only describes the miscalibration if it is
+    uniform across S/N; the subgroup check is the decisive test."""
+
+    def _bimodal_sample(self):
+        rng = np.random.default_rng(7)
+        n_each = 120
+        # Low-S/N subsample: errors underestimated 3x.
+        t1 = rng.uniform(1000, 2000, n_each)
+        e1 = t1 / 20.0
+        m1 = t1 + rng.normal(0, 1, n_each) * e1 * 3.0
+        # High-S/N subsample: errors correct.
+        t2 = rng.uniform(8000, 10000, n_each)
+        e2 = t2 / 200.0
+        m2 = t2 + rng.normal(0, 1, n_each) * e2
+        return (
+            np.concatenate([t1, t2]),
+            np.concatenate([m1, m2]),
+            np.concatenate([e1, e2]),
+        )
+
+    def test_nonuniform_subgroups_flagged(self):
+        ft, fm, fe = self._bimodal_sample()
+        result = calibrate_uncertainties(
+            ft,
+            fm,
+            fe,
+            min_sources=10,
+            group_min_sources=50,
+            max_group_factor_ratio=1.5,
+        )
+        assert np.isfinite(result.subgroup_factor_ratio)
+        assert result.subgroup_factor_ratio > 1.5
+        assert not result.subgroup_uniform
+        assert not result.passed
+
+    def test_uniform_subgroups_pass(self):
+        rng = np.random.default_rng(7)
+        n = 300
+        flux_true = rng.uniform(1000, 10000, n)
+        flux_err = np.sqrt(flux_true)
+        flux_meas = flux_true + rng.normal(0, 1, n) * flux_err
+        result = calibrate_uncertainties(
+            flux_true,
+            flux_meas,
+            flux_err,
+            min_sources=10,
+            group_min_sources=50,
+            max_group_factor_ratio=1.5,
+        )
+        assert result.subgroup_uniform
+        assert np.isfinite(result.subgroup_factor_ratio)
+
+    def test_check_disabled_without_group_min(self):
+        ft, fm, fe = self._bimodal_sample()
+        result = calibrate_uncertainties(ft, fm, fe, min_sources=10)
+        assert result.subgroup_uniform  # default True, check skipped
+        assert np.isnan(result.subgroup_factor_ratio)
+
+
 class TestApplyCalibration:
     """Test the apply_calibration function."""
 
@@ -275,3 +388,61 @@ class TestScaleErrorColumns:
         scaled = scale_error_columns(df, 1.5, "PSF", "r")
         assert scaled == ["flux_PSF_err"]
         assert df["flux_PSF_err"].iloc[0] == pytest.approx(7.5)
+
+    def test_stat_ledger_preserves_unexercised_systematics(self):
+        """Regression: with a ``*_err_stat`` ledger column the calibration
+        factor must scale only the exercised statistical term.  The old
+        linear scaling also multiplied the systematic component the
+        injections never saw."""
+        import pandas as pd
+
+        from autophot.analysis.uncertainty_calibration import scale_error_columns
+
+        # total=10 (stat=8, sys=6): sqrt(8^2+6^2)
+        df = pd.DataFrame(
+            {
+                "flux_AP_err": [10.0],
+                "flux_AP_err_stat": [8.0],
+                "inst_r_AP_err": [0.20],
+                "r_AP_err": [np.sqrt(0.20**2 + 0.03**2)],
+                "SNR": [50.0],
+            }
+        )
+        scaled = scale_error_columns(df, 1.5, "AP", "r")
+
+        # stat column scales linearly; total keeps the sys residual.
+        assert df["flux_AP_err_stat"].iloc[0] == pytest.approx(12.0)
+        expected_total = np.sqrt(12.0**2 + 6.0**2)
+        assert df["flux_AP_err"].iloc[0] == pytest.approx(expected_total)
+        # inst err scales by the same per-row ratio as its flux column.
+        ratio = expected_total / 10.0
+        assert df["inst_r_AP_err"].iloc[0] == pytest.approx(0.20 * ratio)
+        # cal-mag growth uses the stat part of inst only:
+        # inst_stat = 0.20 * (8/10) = 0.16
+        expected_cal = np.sqrt(0.20**2 + 0.03**2 + (1.5**2 - 1) * 0.16**2)
+        assert df["r_AP_err"].iloc[0] == pytest.approx(expected_cal)
+        # SNR divides by the same ratio, not the raw factor.
+        assert df["SNR"].iloc[0] == pytest.approx(50.0 / ratio)
+
+    def test_psf_stat_pairs_scaled(self):
+        import pandas as pd
+
+        from autophot.analysis.uncertainty_calibration import scale_error_columns
+
+        df = pd.DataFrame(
+            {
+                "flux_PSF_err": [10.0],
+                "flux_PSF_err_stat": [8.0],
+                "flux_PSF_err_normal": [10.0],
+                "flux_PSF_err_normal_stat": [8.0],
+                "flux_PSF_err_inverted": [10.0],
+                "flux_PSF_err_inverted_stat": [8.0],
+                "inst_r_PSF_err": [0.10],
+            }
+        )
+        scale_error_columns(df, 1.25, "PSF", "r")
+        expected = np.sqrt(10.0**2 + (1.25**2 - 1.0) * 64.0)
+        assert df["flux_PSF_err"].iloc[0] == pytest.approx(expected)
+        assert df["flux_PSF_err_normal"].iloc[0] == pytest.approx(expected)
+        assert df["flux_PSF_err_inverted"].iloc[0] == pytest.approx(expected)
+        assert df["flux_PSF_err_stat"].iloc[0] == pytest.approx(10.0)
