@@ -57,6 +57,36 @@ class TestDecideDetectionPrimary:
         out = _out(snr=2.0, snr_ap=6.0, flux_psf=4.0, flux_ap=30.0)
         assert _decide_detection(out, {}, 3.0, False, False)
 
+    def test_ap_fallback_does_not_rescue_sign_veto(self):
+        # The fallback is only for a marginal primary S/N.  A negative
+        # PSF flux with positive AP flux was already rejected as an
+        # inconsistent subtraction artifact; the AP branch must not undo it.
+        out = _out(snr=1.0, snr_ap=6.0, flux_psf=-50.0, flux_ap=30.0)
+        assert not _decide_detection(out, {}, 3.0, False, False)
+
+    def test_ap_fallback_does_not_rescue_bad_chi2(self):
+        out = _out(
+            snr=2.0,
+            snr_ap=6.0,
+            flux_psf=4.0,
+            flux_ap=30.0,
+            reduced_chi2=50.0,
+        )
+        assert not _decide_detection(out, {}, 3.0, False, False)
+
+    def test_detection_reason_reported(self):
+        reason = {}
+        out = _out(snr=2.0, snr_ap=6.0, flux_psf=4.0, flux_ap=30.0)
+        assert _decide_detection(out, {}, 3.0, False, False, reason)
+        assert reason["detection_reason"] == "ap_fallback"
+        assert reason["detection_unvalidated"]
+
+        reason = {}
+        out = _out(snr=6.0, flux_psf=120.0, flux_ap=110.0)
+        assert _decide_detection(out, {}, 3.0, False, False, reason)
+        assert reason["detection_reason"] == "primary_snr"
+        assert not reason["detection_unvalidated"]
+
 
 class TestDecideDetectionMfRescue:
     """Criterion 5b: strong matched-filter statistics rescue a real
@@ -95,6 +125,22 @@ class TestDecideDetectionMfRescue:
             prob_detect=1.0,
         )
         assert not _decide_detection(out, {}, 3.0, False, False)
+
+    def test_rescue_uses_calibrated_mf_statistic(self):
+        # mf_snr is the raw matched-filter statistic; when the
+        # chi2-deflated mf_z_eff exists it is the calibrated significance
+        # and must control the rescue floor.
+        out = _out(
+            snr=1.4,
+            flux_psf=90.0,
+            flux_ap=90.0,
+            mf_snr=12.0,
+            mf_z_eff=3.0,
+            prob_detect=1.0,
+        )
+        assert not _decide_detection(out, {}, 3.0, False, False)
+        out["mf_z_eff"] = 6.0
+        assert _decide_detection(out, {}, 3.0, False, False)
 
     def test_negative_dip_never_rescued(self):
         # A deep negative residual can score a large |mf_snr|; it is a
@@ -203,5 +249,223 @@ class TestDecideDetectionMfRescue:
             mf_snr=12.0,
             prob_detect=1.0,
             delta_chi2=-3.0,
+        )
+        assert not _decide_detection(out, {}, 3.0, False, False)
+
+
+class TestDecideDetectionMapStats:
+    """Scan-map leg of the matched-filter rescue and the map-derived
+    FAP veto (criterion 5b map leg + criterion 6 mf_map_pfalse)."""
+
+    def test_map_leg_rescues(self):
+        # Photometric SNR misses the gate; the per-frame significance
+        # map sees the signal (mf_map_snr) and its measured annulus
+        # tail fraction says this image rarely fakes it.
+        out = _out(
+            snr=1.4,
+            flux_psf=90.0,
+            flux_ap=90.0,
+            mf_map_snr=8.0,
+            mf_map_pfalse=0.02,
+            mf_map_nvalid=4000,
+            reduced_chi2=1.3,
+        )
+        assert _decide_detection(out, {}, 3.0, False, False)
+
+    def test_map_leg_needs_measured_fap(self):
+        # The raw scan statistic carries no chi2 deflation or shape
+        # weight, so unlike the analytic leg it must be corroborated
+        # by the map's own measured tail fraction; a missing
+        # mf_map_pfalse means the map leg cannot fire.
+        out = _out(
+            snr=1.4,
+            flux_psf=90.0,
+            flux_ap=90.0,
+            mf_map_snr=8.0,
+        )
+        assert not _decide_detection(out, {}, 3.0, False, False)
+
+    def test_map_leg_needs_fap_below_cap(self):
+        out = _out(
+            snr=1.4,
+            flux_psf=90.0,
+            flux_ap=90.0,
+            mf_map_snr=8.0,
+            mf_map_pfalse=0.5,
+        )
+        assert not _decide_detection(out, {}, 3.0, False, False)
+
+    def test_map_leg_configurable(self):
+        out = _out(
+            snr=1.4,
+            flux_psf=90.0,
+            flux_ap=90.0,
+            mf_map_snr=6.0,
+            mf_map_pfalse=0.02,
+        )
+        assert _decide_detection(out, {}, 3.0, False, False)
+        assert not _decide_detection(
+            out, {"detection_mf_map_snr_min": 10.0}, 3.0, False, False
+        )
+
+    def test_map_leg_respects_quality_gates(self):
+        out = _out(
+            snr=1.4,
+            flux_psf=-90.0,
+            flux_ap=-85.0,
+            mf_map_snr=12.0,
+            mf_map_pfalse=0.01,
+        )
+        assert not _decide_detection(out, {}, 3.0, False, False)
+        out = _out(
+            snr=1.4,
+            flux_psf=90.0,
+            flux_ap=90.0,
+            mf_map_snr=12.0,
+            mf_map_pfalse=0.01,
+            reduced_chi2=50.0,
+        )
+        assert not _decide_detection(out, {}, 3.0, False, False)
+
+    def test_map_fap_vetoes_primary_detection(self):
+        # A passing primary detection whose scan-map significance is
+        # commonly reproduced by the image's own null field is an
+        # artifact, not a detection.
+        out = _out(
+            snr=4.0,
+            flux_psf=120.0,
+            flux_ap=110.0,
+            mf_map_pfalse=0.5,
+        )
+        assert not _decide_detection(out, {}, 3.0, False, False)
+
+    def test_map_fap_veto_respects_snr_ceiling(self):
+        out = _out(
+            snr=15.0,
+            flux_psf=1200.0,
+            flux_ap=1100.0,
+            mf_map_pfalse=0.5,
+        )
+        assert _decide_detection(out, {}, 3.0, False, False)
+
+    def test_map_floor_uses_null_width_calibrated_z(self):
+        # mf_map_zcal is the per-frame calibrated scan statistic.  When
+        # finite it, rather than the raw mf_map_snr, controls the floor.
+        out = _out(
+            snr=1.4,
+            flux_psf=90.0,
+            flux_ap=90.0,
+            mf_map_snr=8.0,
+            mf_map_zcal=3.0,
+            mf_map_pfalse=0.02,
+        )
+        assert not _decide_detection(out, {}, 3.0, False, False)
+        out["mf_map_zcal"] = 6.0
+        assert _decide_detection(out, {}, 3.0, False, False)
+
+    def test_map_rescue_requires_upper_credible_bound(self):
+        # Correlated map pixels inflate the apparent null sample.  The
+        # rescue therefore uses the upper credible bound whenever the new
+        # interval column is present, not the point tail fraction alone.
+        out = _out(
+            snr=1.4,
+            flux_psf=90.0,
+            flux_ap=90.0,
+            mf_map_snr=8.0,
+            mf_map_pfalse=0.02,
+            mf_map_pfalse_hi=0.20,
+        )
+        assert not _decide_detection(out, {}, 3.0, False, False)
+        out["mf_map_pfalse_hi"] = 0.03
+        assert _decide_detection(out, {}, 3.0, False, False)
+
+    def test_map_rescue_upper_bound_can_substitute_for_missing_point(self):
+        # A missing point estimate does not bypass the cap: a finite high
+        # upper bound rejects the rescue, while a finite low upper bound
+        # supplies the required measured corroboration.
+        out = _out(
+            snr=1.4,
+            flux_psf=90.0,
+            flux_ap=90.0,
+            mf_map_snr=8.0,
+            mf_map_pfalse=np.nan,
+            mf_map_pfalse_hi=0.20,
+        )
+        assert not _decide_detection(out, {}, 3.0, False, False)
+        out["mf_map_pfalse_hi"] = 0.03
+        assert _decide_detection(out, {}, 3.0, False, False)
+
+    def test_map_fap_veto_requires_lower_credible_bound_over_cap(self):
+        # The veto is intentionally harder to fire than the point-value
+        # comparison: binomial uncertainty must not demote a detection
+        # unless even the lower credible bound exceeds the cap.
+        out = _out(
+            snr=4.0,
+            flux_psf=120.0,
+            flux_ap=110.0,
+            mf_map_pfalse=0.5,
+            mf_map_pfalse_lo=0.02,
+        )
+        assert _decide_detection(out, {}, 3.0, False, False)
+        out["mf_map_pfalse_lo"] = 0.2
+        assert not _decide_detection(out, {}, 3.0, False, False)
+
+    def test_map_rescue_marks_validated(self):
+        # A rescue promoted on the map leg carries a finite measured
+        # FAP by construction -- it is validated, not unvalidated.
+        reason = {}
+        out = _out(
+            snr=1.4,
+            flux_psf=90.0,
+            flux_ap=90.0,
+            mf_map_snr=8.0,
+            mf_map_pfalse=0.02,
+        )
+        assert _decide_detection(out, {}, 3.0, False, False, reason)
+        assert reason["detection_reason"] == "matched_filter_rescue"
+        assert not reason["detection_unvalidated"]
+
+    def test_analytic_rescue_validated_by_map_fap(self):
+        # The analytic leg fired but the box-FAP annulus measurement
+        # is missing; the map's measured tail fraction corroborates,
+        # so the rescue is not unvalidated.
+        reason = {}
+        out = _out(
+            snr=1.4,
+            flux_psf=90.0,
+            flux_ap=90.0,
+            mf_snr=8.0,
+            prob_detect=1.0,
+            mf_map_pfalse=0.03,
+        )
+        assert _decide_detection(out, {}, 3.0, False, False, reason)
+        assert reason["detection_reason"] == "matched_filter_rescue"
+        assert not reason["detection_unvalidated"]
+
+    def test_nan_snr_rescue_still_empirical_fap_vetoed(self):
+        # A matched-filter-rescued row can carry snr=NaN when the flux
+        # error budget never produced a photometric SNR; a missing SNR
+        # must fail the veto's SNR ceiling, not bypass it.
+        out = _out(
+            snr=np.nan,
+            flux_psf=90.0,
+            flux_ap=90.0,
+            mf_map_snr=8.0,
+            mf_map_pfalse=0.02,
+            mf_map_nvalid=4000,
+            empirical_p_false=0.5,
+            empirical_n_sites=60,
+        )
+        assert not _decide_detection(out, {}, 3.0, False, False)
+
+    def test_nan_snr_rescue_still_map_fap_vetoed(self):
+        out = _out(
+            snr=np.nan,
+            flux_psf=90.0,
+            flux_ap=90.0,
+            mf_snr=12.0,
+            prob_detect=1.0,
+            mf_map_pfalse=0.5,
+            mf_map_nvalid=4000,
         )
         assert not _decide_detection(out, {}, 3.0, False, False)
