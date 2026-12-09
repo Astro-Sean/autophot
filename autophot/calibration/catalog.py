@@ -6839,7 +6839,7 @@ class Catalog:
                     yerr=catalog_mag_err_linear[ransac_outliers],
                     xerr=inst_mag_err_linear[ransac_outliers],
                     fmt="none",
-                    ecolor="lightgrey",
+                    ecolor="#8C9B97",
                     alpha=get_alpha('medium'),
                     capsize=get_marker_size('medium') / 4,
                     elinewidth=0.5,
@@ -6861,7 +6861,7 @@ class Catalog:
                     yerr=catalog_mag_err_linear[ransac_inliers],
                     xerr=inst_mag_err_linear[ransac_inliers],
                     fmt="none",
-                    ecolor="lightgrey",
+                    ecolor="#8C9B97",
                     alpha=get_alpha('dark'),
                     capsize=get_marker_size('medium') / 4,
                     elinewidth=0.5,
@@ -7609,7 +7609,7 @@ class Catalog:
                 interval = ZScaleInterval()
                 vmin, vmax = interval.get_limits(np.asarray(stars[i]))
                 norm = ImageNormalize(vmin=vmin, vmax=vmax)
-                cmap = plt.get_cmap("viridis").copy()
+                cmap = plt.get_cmap(get_plot_color("image_cmap_alt")).copy()
                 cmap = cmap.with_extremes(bad="none")
                 ax.imshow(
                     stars[i],
