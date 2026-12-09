@@ -4344,15 +4344,21 @@ def snr_err(snr_value):
     return float(out) if scalar_in else out
 
 
-def quadrature_add(values):
+def quadrature_add(values, dropped_terms=None):
     """Return the quadrature sum of *values* (sqrt of sum of squares).
 
     NaN terms are **skipped**, not propagated.  This prevents a single
     missing error term (e.g. NaN zeropoint_error) from silently zeroing
     out the entire calibrated magnitude error budget.  If *all* terms
     are NaN, returns NaN.
+
+    If *dropped_terms* is a list, the skipped non-finite terms are
+    appended to it so callers can tell the result is a lower bound on
+    the intended budget rather than the full sum.
     """
     finite = [v for v in values if np.isfinite(v)]
+    if dropped_terms is not None:
+        dropped_terms.extend(v for v in values if not np.isfinite(v))
     if not finite:
         return np.nan
     return float(np.sqrt(sum(v**2 for v in finite)))
