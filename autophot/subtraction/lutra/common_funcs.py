@@ -398,14 +398,14 @@ def compare_peaks_amp_by_window(y_peaks_gt, x_peaks_gt, img1, img2, window_size=
         if debug_mode and np.max(window_img2) > np.max(window_img1) and debug_count < 10:
             debug_count += 1
             import matplotlib.pyplot as plt
-            plt.subplots(1, 2)
-            plt.subplot(1, 2, 1)
-            plt.imshow(window_img1)
-            plt.title("img1")
-            plt.subplot(1, 2, 2)
-            plt.imshow(window_img2)
-            plt.title("img2")
-            plt.show(block=False)
+            fig, (ax1, ax2) = plt.subplots(1, 2)
+            ax1.imshow(window_img1)
+            ax1.set_title("img1")
+            ax2.imshow(window_img2)
+            ax2.set_title("img2")
+            fig.show()
+            plt.pause(1.0)
+            plt.close(fig)
     return peaks_amp1, peaks_amp2
 
 
