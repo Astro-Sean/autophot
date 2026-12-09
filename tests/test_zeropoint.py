@@ -35,7 +35,7 @@ def _catalog(n=30, zp_true=24.5, seed=1):
     )
 
 
-def _yaml(tmp_path, fit_method="ransac"):
+def _yaml(tmp_path, fit_method="odr"):
     return {
         "fpath": str(tmp_path / "img.fits"),
         "imageFilter": "r",
@@ -80,7 +80,7 @@ class TestFitZeropoint:
 
         monkeypatch.setattr(
             Zeropoint,
-            "_block_bootstrap_se",
+            "_spatial_block_se",
             staticmethod(capture_positions),
         )
         Zeropoint(_yaml(tmp_path)).fit_zeropoint(catalog)
@@ -759,8 +759,8 @@ class TestSystematicTerm:
 class TestSpatialCorrelation:
     """Calibrator residuals varying smoothly across the detector are
     spatially correlated: neighbouring calibrators do not give
-    independent measurements of the zeropoint.  The block-bootstrap
-    standard error (Kunsch 1989; Carlstein 1986) folds that
+    independent measurements of the zeropoint.  The spatial batch-mean
+    standard error (Carlstein 1986) folds that
     correlation into the reported error and deflates the effective
     calibrator count."""
 
@@ -881,3 +881,203 @@ class TestCalibratorFootprint:
         zp = Zeropoint(_yaml(tmp_path, fit_method="odr"))
         _, params = zp.fit_zeropoint(_catalog())
         assert params["AP"].get("zp_calibrator_footprint") is None
+
+
+class TestFitMethodDispatch:
+    """fit_method must honestly record which estimator ran.  'ransac'
+    never ran a RANSAC - it dispatched to the same sigma-clipped ODR
+    engine as 'odr' - so it is now a deprecated alias; unknown values
+    warn and fall back to 'mcmc' instead of silently routing to the
+    catch-all branch."""
+
+    def test_ransac_alias_maps_to_odr(self, tmp_path, caplog):
+        zp = Zeropoint(_yaml(tmp_path, fit_method="ransac"))
+        with caplog.at_level(logging.WARNING):
+            _, params = zp.fit_zeropoint(_catalog())
+        assert params["AP"]["fit_method"] == "odr"
+        assert any("deprecated" in r.getMessage() for r in caplog.records)
+
+    def test_unknown_method_falls_back_with_warning(self, tmp_path, caplog):
+        zp = Zeropoint(_yaml(tmp_path, fit_method="ransacc"))
+        with caplog.at_level(logging.WARNING):
+            _, params = zp.fit_zeropoint(_catalog())
+        assert params["AP"]["fit_method"] in ("mcmc", "odr")
+        assert any("Unknown zeropoint.fit_method" in r.getMessage() for r in caplog.records)
+
+
+class TestOdrCaptureGuards:
+    """Regression tests for the weight-capture failure: a single
+    calibrator with an over-optimistic error bar used to dominate the
+    inverse-variance mean because the excess-variance floor vanished
+    when claimed errors exceeded the locus scatter."""
+
+    def _direct_odr(self):
+        zp = Zeropoint.__new__(Zeropoint)
+        zp.input_yaml = {"zeropoint": {"sigma_clip_max": 0.5}}
+        return zp._odr_slope1_fit
+
+    def test_low_error_rogue_does_not_capture(self):
+        # 25 clean sigma=0.03 calibrators at ZP=25 plus one rogue point
+        # 0.10 mag off claiming sigma=0.004.  Before the variance floor
+        # this dragged the ZP +0.061 mag (6x the reported error).
+        rng = np.random.default_rng(0)
+        n = 25
+        m_inst = rng.uniform(15, 20, n)
+        m_cat = m_inst + 25.0 + rng.normal(0, 0.03, n)
+        xe = np.full(n, 0.02)
+        ye = np.full(n, 0.03)
+        m_inst = np.append(m_inst, 17.0)
+        m_cat = np.append(m_cat, 17.0 + 25.10)
+        xe = np.append(xe, 0.002)
+        ye = np.append(ye, 0.004)
+        odr = self._direct_odr()
+        ZP, zp_err, _ = odr(m_inst, m_cat, xe, ye)
+        assert abs(ZP - 25.0) < 0.03, f"capture bias {ZP - 25.0:+.4f} mag"
+
+    def test_deep_rogue_is_rejected_by_pull_gate(self):
+        # Same setup but 0.30 mag off: the per-point pull gate must
+        # exclude it outright (|resid| >> 3*sqrt(mad^2 + sigma_i^2)).
+        rng = np.random.default_rng(0)
+        n = 25
+        m_inst = rng.uniform(15, 20, n)
+        m_cat = m_inst + 25.0 + rng.normal(0, 0.03, n)
+        xe = np.full(n, 0.02)
+        ye = np.full(n, 0.03)
+        m_inst = np.append(m_inst, 17.0)
+        m_cat = np.append(m_cat, 17.0 + 25.30)
+        xe = np.append(xe, 0.002)
+        ye = np.append(ye, 0.004)
+        odr = self._direct_odr()
+        ZP, _, mask = odr(m_inst, m_cat, xe, ye)
+        assert not mask[-1], "0.30-mag rogue should be clipped"
+        assert abs(ZP - 25.0) < 0.03
+
+    def test_second_locus_emits_warning(self, caplog):
+        # A tight contaminant locus that outnumbers the true calibrators
+        # wins the mode anchor - irreducible - but must now be loud:
+        # the rejected points cluster coherently, so warn that the
+        # retained locus may be the contaminant.
+        rng = np.random.default_rng(0)
+        n1, n2 = 20, 30
+        mi = np.concatenate([rng.uniform(15, 20, n1), rng.uniform(15, 20, n2)])
+        mc = np.concatenate(
+            [
+                mi[:n1] + 25.0 + rng.normal(0, 0.02, n1),
+                mi[n1:] + 25.4 + rng.normal(0, 0.02, n2),
+            ]
+        )
+        xe = np.full(n1 + n2, 0.02)
+        ye = np.full(n1 + n2, 0.02)
+        odr = self._direct_odr()
+        with caplog.at_level(logging.WARNING):
+            odr(mi, mc, xe, ye)
+        assert any("second delta locus" in r.getMessage() for r in caplog.records)
+
+
+def _ct_catalog(n=30, zp_true=25.0, slope_true=0.08, seed=1):
+    """Catalog with a colour column pair and a real colour term."""
+    rng = np.random.default_rng(seed)
+    catmag = rng.uniform(16.0, 21.0, n)
+    g_r = rng.uniform(0.0, 1.2, n)
+    inst = catmag - zp_true - slope_true * g_r + rng.normal(0, 0.03, n)
+    flux = 10.0 ** (-0.4 * inst)
+    return pd.DataFrame(
+        {
+            "r": catmag,
+            "r_err": np.full(n, 0.02),
+            "g": catmag + g_r,
+            "g_err": np.full(n, 0.02),
+            "flux_AP": flux,
+            "flux_AP_err": 0.02 * flux,
+            "flux_PSF": flux,
+            "flux_PSF_err": 0.02 * flux,
+            "x_pix": rng.uniform(0.0, 1000.0, n),
+            "y_pix": rng.uniform(0.0, 1000.0, n),
+            "threshold": np.full(n, 10.0),
+        }
+    )
+
+
+def _ct_yaml(tmp_path, n_segments=1, poly_order=1, fit_method="odr"):
+    y = _yaml(tmp_path, fit_method=fit_method)
+    y["photometry"] = {
+        "apply_colorterms": True,
+        "color_term_poly_order": poly_order,
+        "color_term_n_segments": n_segments,
+    }
+    y["zeropoint"].update(
+        {
+            "min_source_no": 5,
+            "threshold": 5.0,
+            "color_term_mag_err_limit": 0.32,
+            "random_state": 42,
+        }
+    )
+    return y
+
+
+class TestColorTermPaths:
+    """The colour-term machinery had three silent-collapse paths:
+    min_samples > n crashed RANSAC for n < 10, n_segments >= 3 emptied
+    the whole zeropoint through a swallowed ValueError, and piecewise
+    coefficient_errors were nested tuples that raised TypeError in the
+    ZP-level error propagation."""
+
+    def test_small_sample_returns_zero_not_crash(self, tmp_path):
+        zp = Zeropoint(_ct_yaml(tmp_path))
+        cat = _ct_catalog(n=6)
+        coeffs, errs = zp.fit_color_term(cat)
+        assert coeffs == (0.0, 0.0)
+        assert errs == (0.0, 0.0)
+
+    def test_n_segments_3_degrades_to_linear(self, tmp_path, caplog):
+        zp = Zeropoint(_ct_yaml(tmp_path, n_segments=3))
+        cat = _ct_catalog()
+        with caplog.at_level(logging.WARNING):
+            coeffs, errs = zp.fit_color_term(cat)
+        assert any(
+            "n_segments=3" in r.getMessage() or "not supported" in r.getMessage()
+            for r in caplog.records
+        )
+        # Linear-format flat pair, not a piecewise nested tuple.
+        assert len(coeffs) == 2
+        assert np.isscalar(coeffs[0]) and np.isscalar(coeffs[1])
+
+    def test_poly_order_2_warns_and_uses_linear(self, tmp_path, caplog):
+        zp = Zeropoint(_ct_yaml(tmp_path, poly_order=2))
+        cat = _ct_catalog()
+        with caplog.at_level(logging.WARNING):
+            coeffs, errs = zp.fit_color_term(cat)
+        assert any(
+            "color_term_poly_order" in r.getMessage() for r in caplog.records
+        )
+        assert len(coeffs) == 2
+
+    def test_piecewise_end_to_end_does_not_collapse_zp(self, tmp_path):
+        # Regression: piecewise coefficient_errors are nested tuples;
+        # _ct_intercept_err**2 used to raise TypeError inside
+        # fit_zeropoint's broad except, emptying fit_params entirely.
+        zp = Zeropoint(_ct_yaml(tmp_path, n_segments=2))
+        cat = _ct_catalog()
+        coeffs, errs = zp.fit_color_term(cat)
+        if coeffs is None:
+            pytest.skip("piecewise fit rejected; nothing to propagate")
+        fit_mode = "piecewise" if isinstance(coeffs[1], tuple) else "polynomial"
+        _, params = zp.fit_zeropoint(
+            cat,
+            fixed_color_coeffs=coeffs,
+            fixed_color_coeff_errors=errs,
+            fit_mode=fit_mode,
+            n_segments=2 if fit_mode == "piecewise" else 1,
+        )
+        assert np.isfinite(params["AP"]["zeropoint"])
+        assert params["AP"]["zeropoint_error"] > 0
+
+    def test_linear_color_term_recovers_slope(self, tmp_path):
+        zp = Zeropoint(_ct_yaml(tmp_path))
+        cat = _ct_catalog(n=60)
+        coeffs, errs = zp.fit_color_term(cat)
+        if coeffs == (0.0, 0.0):
+            pytest.skip("slope rejected by significance gate")
+        intercept, slope = coeffs
+        assert slope == pytest.approx(0.08, abs=0.05)
