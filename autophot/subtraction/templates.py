@@ -57,6 +57,7 @@ except ImportError:
     tqdm = None
 from scipy.ndimage import (
     binary_dilation,
+    distance_transform_edt,
     fourier_shift,
     uniform_filter,
     shift as _ndimage_shift,
@@ -13646,6 +13647,7 @@ class Templates:
         params: Optional[FluxMatchParams] = None,
         make_plot: bool = True,
         psf_vetting: Optional[Dict[str, Any]] = None,
+        saturate_limits: Optional[Tuple[float, float]] = None,
     ) -> Tuple[pd.DataFrame, Tuple[float, float]]:
         """
         Cross-match science and template photometric catalogs, rejecting
@@ -13715,6 +13717,11 @@ class Templates:
             is met and the relaxation is logged.  Restored sources are
             flagged ``is_psf_restored``; ``is_psf_inlier`` reports the raw
             veto outcome.  When omitted the selection is unchanged.
+        saturate_limits : tuple(float, float) or None
+            Optional ``(science, template)`` saturation levels in ADU.  When
+            omitted both sides use ``input_yaml["saturate"]``; callers that
+            know the template limit should pass it explicitly because the two
+            images may come from different instruments.
 
         Returns
         -------
@@ -13753,6 +13760,12 @@ class Templates:
             ):
                 logger.info("Missing flux columns in catalog")
                 return empty, nan_fit
+            if "match_id" in catalog_img.columns and "match_id" in catalog_tpl.columns:
+                if not catalog_img["match_id"].equals(catalog_tpl["match_id"]):
+                    logger.error(
+                        "Matched catalog mismatch: science/template match_id order differs."
+                    )
+                    return empty, nan_fit
             if n_img < params.min_absolute_samples:
                 logger.info("Not enough sources for analysis")
                 return empty, nan_fit
@@ -13777,26 +13790,53 @@ class Templates:
                 from ..pipeline.main import SATURATE_INTERNAL_FALLBACK
             except ImportError:
                 SATURATE_INTERNAL_FALLBACK = np.inf
-            saturate = self.input_yaml.get("saturate", SATURATE_INTERNAL_FALLBACK)
+            try:
+                saturate_img = float(
+                    self.input_yaml.get("saturate", SATURATE_INTERNAL_FALLBACK)
+                )
+            except (TypeError, ValueError):
+                saturate_img = SATURATE_INTERNAL_FALLBACK
+            saturate_tpl = saturate_img
+            if saturate_limits is not None:
+                try:
+                    saturate_img, saturate_tpl = (
+                        float(saturate_limits[0]),
+                        float(saturate_limits[1]),
+                    )
+                except (TypeError, ValueError, IndexError):
+                    logger.warning(
+                        "Invalid saturate_limits=%r; using input_yaml saturate for both images.",
+                        saturate_limits,
+                    )
+                    saturate_tpl = saturate_img
             nonlinear_frac = self.input_yaml.get("zeropoint", {}).get(
                 "nonlinear_peak_frac", 0.85
             )
             if (
-                np.isfinite(saturate)
-                and saturate > 0
-                and "peak_flux" in catalog_img.columns
+                "peak_flux" in catalog_img.columns
                 and "peak_flux" in catalog_tpl.columns
             ):
-                peak_img = catalog_img["peak_flux"].values
-                peak_tpl = catalog_tpl["peak_flux"].values
-                sat_thresh = nonlinear_frac * saturate
-                sat_ok = (peak_img < sat_thresh) & (peak_tpl < sat_thresh)
+                peak_img = pd.to_numeric(
+                    catalog_img["peak_flux"], errors="coerce"
+                ).values
+                peak_tpl = pd.to_numeric(
+                    catalog_tpl["peak_flux"], errors="coerce"
+                ).values
+                sat_ok = np.ones(len(catalog_img), dtype=bool)
+                if np.isfinite(saturate_img) and saturate_img > 0:
+                    sat_ok &= peak_img < nonlinear_frac * saturate_img
+                if np.isfinite(saturate_tpl) and saturate_tpl > 0:
+                    sat_ok &= peak_tpl < nonlinear_frac * saturate_tpl
                 n_sat = int(np.sum(ok & ~sat_ok))
                 if n_sat > 0:
                     logger.info(
-                        "Removed %d non-linear sources from flux comparison (peak_flux >= %.2f x saturate).",
+                        "Removed %d non-linear sources from flux comparison "
+                        "(peak_flux >= %.2f x saturate; science=%.3g ADU, "
+                        "template=%.3g ADU).",
                         n_sat,
                         nonlinear_frac,
+                        float(saturate_img),
+                        float(saturate_tpl),
                     )
                 ok = ok & sat_ok
 
@@ -13818,7 +13858,7 @@ class Templates:
             mag_img, mag_tpl = mag_img[good], mag_tpl[good]
             me_img, me_tpl = me_img[good], me_tpl[good]
             mag_err = np.sqrt(me_img**2 + me_tpl**2)
-            indices = catalog_img.index[ok][good]
+            indices = np.flatnonzero(np.asarray(ok))[good]
 
             # Per-source S/N in each image, aligned with the post-'good'
             # arrays and tracked through the outlier/spatial masks below.
@@ -13901,8 +13941,8 @@ class Templates:
                     )
                 )
                 if _pv_chi2_max > 0:
-                    _pv_x, _pv_y = self._catalog_xy(catalog_img.loc[indices])
-                    _pv_x_t, _pv_y_t = self._catalog_xy(catalog_tpl.loc[indices])
+                    _pv_x, _pv_y = self._catalog_xy(catalog_img.iloc[indices])
+                    _pv_x_t, _pv_y_t = self._catalog_xy(catalog_tpl.iloc[indices])
                     _pv_njobs = int((self.input_yaml or {}).get("n_jobs", 1) or 1)
                     # A side without usable position columns is skipped:
                     # its chi2 column stays NaN (unmeasurable -> kept),
@@ -14060,6 +14100,7 @@ class Templates:
                         int(n_restore),
                     )
             n_psf_vetted = int(keep_mask.sum())
+            selected_mask = keep_mask.copy()
             mag_img_r = mag_img[keep_mask]
             mag_tpl_r = mag_tpl[keep_mask]
             mag_err_r = mag_err[keep_mask]
@@ -14067,18 +14108,38 @@ class Templates:
             me_tpl_r = me_tpl[keep_mask]
             snr_img_r = snr_img[keep_mask]
             snr_tpl_r = snr_tpl[keep_mask]
+            psf_chi2_sci_r = psf_chi2_sci[keep_mask]
+            psf_chi2_tpl_r = psf_chi2_tpl[keep_mask]
+            psf_pass_raw_r = psf_pass_raw[keep_mask]
+            psf_restored_r = (psf_ok & ~psf_pass_raw)[keep_mask]
             idx_r = indices[keep_mask]
 
             # --- Optional spatial thinning to avoid over-clustered regions ---
             # Skip for sparse fields - thinning can remove valid sources when
             # we already have too few for reliable kernel fitting.
+            _xy_cols = next(
+                (
+                    cols
+                    for cols in (
+                        ("x_pix", "y_pix"),
+                        ("x", "y"),
+                        ("x_centroid", "y_centroid"),
+                    )
+                    if set(cols).issubset(catalog_img.columns)
+                ),
+                None,
+            )
             if (
                 params.use_spatial_thinning
                 and len(mag_img_r) >= 15
-                and {"x", "y"}.issubset(catalog_img.columns)
+                and _xy_cols is not None
             ):
-                x_pos = catalog_img.loc[idx_r, "x"].to_numpy(dtype=float)
-                y_pos = catalog_img.loc[idx_r, "y"].to_numpy(dtype=float)
+                x_pos = pd.to_numeric(
+                    catalog_img.iloc[idx_r][_xy_cols[0]], errors="coerce"
+                ).to_numpy(dtype=float)
+                y_pos = pd.to_numeric(
+                    catalog_img.iloc[idx_r][_xy_cols[1]], errors="coerce"
+                ).to_numpy(dtype=float)
                 spatial_mask = self._spatially_uniform_mask(
                     x_pos,
                     y_pos,
@@ -14087,7 +14148,7 @@ class Templates:
                     max_per_bin=params.spatial_max_per_bin,
                     prefer_small_value=True,
                 )
-                if spatial_mask.any():
+                if spatial_mask.any() and not spatial_mask.all():
                     mag_img_r = mag_img_r[spatial_mask]
                     mag_tpl_r = mag_tpl_r[spatial_mask]
                     mag_err_r = mag_err_r[spatial_mask]
@@ -14095,9 +14156,13 @@ class Templates:
                     me_tpl_r = me_tpl_r[spatial_mask]
                     snr_img_r = snr_img_r[spatial_mask]
                     snr_tpl_r = snr_tpl_r[spatial_mask]
+                    psf_chi2_sci_r = psf_chi2_sci_r[spatial_mask]
+                    psf_chi2_tpl_r = psf_chi2_tpl_r[spatial_mask]
+                    psf_pass_raw_r = psf_pass_raw_r[spatial_mask]
+                    psf_restored_r = psf_restored_r[spatial_mask]
+                    selected_positions = np.flatnonzero(selected_mask)
+                    selected_mask[selected_positions[~spatial_mask]] = False
                     idx_r = idx_r[spatial_mask]
-                    x_pos = x_pos[spatial_mask]
-                    y_pos = y_pos[spatial_mask]
 
             if len(mag_img_r) < params.min_absolute_samples:
                 logger.info("Too few sources after robust filtering")
@@ -14517,7 +14582,7 @@ class Templates:
                     )
 
             # --- Build result DataFrame ---
-            result = catalog_img.loc[idx_r].copy()
+            result = catalog_img.iloc[idx_r].copy()
             result["mag_img"] = mag_img_r
             result["mag_tpl"] = mag_tpl_r
             result["snr_img"] = snr_img_r
@@ -14528,25 +14593,32 @@ class Templates:
             result["snr_tpl_err"] = np.sqrt(1.0 + (_snr_rel * snr_tpl_r) ** 2)
             result["snr_residual"] = snr_resid_all
             result["mag_residual"] = y - (slope * mag_img_r + intercept)
+            _var_thresh = float(
+                _ts_cfg_fc.get("sfft_cvrej_magd_thresh", 0.12) or 0.12
+            )
+            result["is_variable_suspect"] = (
+                np.abs(result["mag_residual"].to_numpy(dtype=float)) > _var_thresh
+            )
+            result["flux_fit_method"] = method_used
             result["is_snr_inlier"] = is_snr_inlier
             result["is_inlier"] = final_inliers
             result["is_robust"] = True
-            result["psf_chi2_sci"] = psf_chi2_sci[keep_mask]
-            result["psf_chi2_tpl"] = psf_chi2_tpl[keep_mask]
+            result["psf_chi2_sci"] = psf_chi2_sci_r
+            result["psf_chi2_tpl"] = psf_chi2_tpl_r
             # is_psf_inlier records the raw veto outcome; sources let back
             # in by the keep-floor restore carry is_psf_restored instead of
             # being silently marked as passing the cut.
-            result["is_psf_inlier"] = psf_pass_raw[keep_mask]
-            result["is_psf_restored"] = (psf_ok & ~psf_pass_raw)[keep_mask]
+            result["is_psf_inlier"] = psf_pass_raw_r
+            result["is_psf_restored"] = psf_restored_r
 
-            non_robust_idx = indices[~keep_mask]
-            nr = catalog_img.loc[non_robust_idx].copy()
-            nr["mag_img"] = mag_img[~keep_mask]
-            nr["mag_tpl"] = mag_tpl[~keep_mask]
-            nr["snr_img"] = snr_img[~keep_mask]
-            nr["snr_tpl"] = snr_tpl[~keep_mask]
-            nr["mag_err_img"] = me_img[~keep_mask]
-            nr["mag_err_tpl"] = me_tpl[~keep_mask]
+            non_robust_idx = indices[~selected_mask]
+            nr = catalog_img.iloc[non_robust_idx].copy()
+            nr["mag_img"] = mag_img[~selected_mask]
+            nr["mag_tpl"] = mag_tpl[~selected_mask]
+            nr["snr_img"] = snr_img[~selected_mask]
+            nr["snr_tpl"] = snr_tpl[~selected_mask]
+            nr["mag_err_img"] = me_img[~selected_mask]
+            nr["mag_err_tpl"] = me_tpl[~selected_mask]
             nr["snr_img_err"] = np.sqrt(
                 1.0 + (_snr_rel * nr["snr_img"].to_numpy(dtype=float)) ** 2
             )
@@ -14555,15 +14627,20 @@ class Templates:
             )
             nr["snr_residual"] = np.nan
             nr["mag_residual"] = np.nan
+            _nr_resid = mag_tpl[~selected_mask] - (
+                slope * mag_img[~selected_mask] + intercept
+            )
+            nr["is_variable_suspect"] = np.abs(_nr_resid) > _var_thresh
+            nr["flux_fit_method"] = method_used
             nr["is_snr_inlier"] = False
             nr["is_inlier"] = False
             # A PSF-vetoed source can still be a flux inlier; keep the two
             # flags separate so the diagnostic plot can distinguish them.
-            nr["is_robust"] = robust_mask[~keep_mask]
-            nr["psf_chi2_sci"] = psf_chi2_sci[~keep_mask]
-            nr["psf_chi2_tpl"] = psf_chi2_tpl[~keep_mask]
-            nr["is_psf_inlier"] = psf_pass_raw[~keep_mask]
-            nr["is_psf_restored"] = (psf_ok & ~psf_pass_raw)[~keep_mask]
+            nr["is_robust"] = robust_mask[~selected_mask]
+            nr["psf_chi2_sci"] = psf_chi2_sci[~selected_mask]
+            nr["psf_chi2_tpl"] = psf_chi2_tpl[~selected_mask]
+            nr["is_psf_inlier"] = psf_pass_raw[~selected_mask]
+            nr["is_psf_restored"] = (psf_ok & ~psf_pass_raw)[~selected_mask]
 
             full = pd.concat([result, nr])
 
@@ -14714,7 +14791,7 @@ class Templates:
                 yerr=yerr_all[rej],
                 fmt="x",
                 color=get_ransac_color("outliers"),
-                ecolor="lightgrey",
+                ecolor="#8C9B97",
                 alpha=get_alpha("medium"),
                 markersize=get_marker_size("medium"),
                 capsize=get_marker_size("medium") / 4,
@@ -14730,7 +14807,7 @@ class Templates:
             fmt="o",
             markersize=get_marker_size("medium"),
             color=get_ransac_color("flux_comparison"),
-            ecolor="lightgrey",
+            ecolor="#8C9B97",
             elinewidth=0.5,
             capsize=get_marker_size("medium") / 4,
             alpha=get_alpha("dark"),
@@ -14833,7 +14910,7 @@ class Templates:
                     fmt="x",
                     ms=get_marker_size("medium"),
                     color=get_ransac_color("outliers"),
-                    ecolor="lightgrey",
+                    ecolor="#8C9B97",
                     elinewidth=0.5,
                     capsize=get_marker_size("medium") / 4,
                     alpha=get_alpha("very_light"),
@@ -14848,7 +14925,7 @@ class Templates:
                     fmt="x",
                     ms=get_marker_size("medium"),
                     color=get_ransac_color("color_term"),
-                    ecolor="lightgrey",
+                    ecolor="#8C9B97",
                     elinewidth=0.5,
                     capsize=get_marker_size("medium") / 4,
                     alpha=get_alpha("medium"),
@@ -14862,7 +14939,7 @@ class Templates:
                 fmt="o",
                 ms=get_marker_size("medium"),
                 color=get_ransac_color("flux_comparison"),
-                ecolor="lightgrey",
+                ecolor="#8C9B97",
                 elinewidth=0.5,
                 capsize=get_marker_size("medium") / 4,
                 alpha=get_alpha("dark"),
@@ -17683,6 +17760,266 @@ class Templates:
                     )
                 except Exception:
                     pass
+
+            # =============================================================
+            # 6c. Target-local subtraction-quality statistic
+            # =============================================================
+            # Every guard above protects the kernel/flux-scale solve by
+            # position lists; nothing measured whether contamination
+            # actually reached the target.  Compute the residual
+            # statistics of the DELIVERED product inside the photometric
+            # annulus (same radii the empirical-FAP blank sites use) and
+            # the distance from the target to the nearest invalid pixel
+            # on the convolved side - a defect within one kernel
+            # half-width of the target directly corrupts the diff pixels
+            # it subtracted from.  Cards go to the diff header (output
+            # columns pick them up there); threshold verdicts propagate
+            # to photometry_flags via input_yaml.
+            _sub_tgt_flags = []
+            try:
+                _tpos = None
+                if target_location:
+                    try:
+                        _tpos = (
+                            float(target_location[0][0]),
+                            float(target_location[0][1]),
+                        )
+                    except (TypeError, ValueError, IndexError):
+                        _tpos = None
+                if (
+                    _tpos is not None
+                    and np.isfinite(_tpos[0])
+                    and np.isfinite(_tpos[1])
+                ):
+                    _fin = np.isfinite(diff_data)
+                    _field_v = diff_data[_fin]
+                    if _field_v.size > 100:
+                        _field_std = float(
+                            median_abs_deviation(_field_v, scale="normal")
+                        )
+                        _convd = (
+                            str(diff_header.get("CONVD") or "")
+                            .strip()
+                            .upper()
+                        )
+                        # The diff carries the unconvolved side's PSF:
+                        # CONVD=REF means the template was convolved onto
+                        # the science PSF, so the annulus is sized in
+                        # science-FWHM units; CONVD=SCI vice-versa.
+                        if _convd == "SCI":
+                            _fwhm_diff = (
+                                float(template_fwhm)
+                                if template_fwhm is not None
+                                and np.isfinite(float(template_fwhm))
+                                else np.nan
+                            )
+                        else:
+                            _fwhm_diff = (
+                                float(science_fwhm)
+                                if science_fwhm is not None
+                                and np.isfinite(float(science_fwhm))
+                                else np.nan
+                            )
+                        if not np.isfinite(_fwhm_diff) or _fwhm_diff <= 0:
+                            _fwhm_diff = 3.0
+                        _phot_cfg_t = (
+                            self.input_yaml.get("photometry") or {}
+                        )
+                        _r_in = float(
+                            _phot_cfg_t.get(
+                                "detection_empirical_annulus_in_fwhm", 3.0
+                            )
+                        ) * _fwhm_diff
+                        _r_out = float(
+                            _phot_cfg_t.get(
+                                "detection_empirical_annulus_out_fwhm", 8.0
+                            )
+                        ) * _fwhm_diff
+                        _r_core = 1.5 * _fwhm_diff
+                        _yy_t, _xx_t = np.ogrid[: diff_data.shape[0], : diff_data.shape[1]]
+                        _r2_t = (_xx_t - _tpos[0]) ** 2 + (
+                            _yy_t - _tpos[1]
+                        ) ** 2
+                        _ann = _fin & (_r2_t > _r_in**2) & (
+                            _r2_t <= _r_out**2
+                        )
+                        _core = _fin & (_r2_t <= _r_core**2)
+                        _ann_v = diff_data[_ann]
+                        _core_v = diff_data[_core]
+                        if _ann_v.size >= 30 and _field_std > 0:
+                            _ann_med = float(np.median(_ann_v))
+                            _ann_std = float(
+                                median_abs_deviation(_ann_v, scale="normal")
+                            )
+                            _ann_max = float(np.max(np.abs(_ann_v)))
+                            _pos_sum = float(np.sum(_ann_v[_ann_v > 0]))
+                            _neg_sum = float(np.sum(_ann_v[_ann_v < 0]))
+                            _ann_asym = (
+                                (_pos_sum + _neg_sum)
+                                / max(_pos_sum - _neg_sum, 1e-30)
+                            )
+                            _ann_rat = _ann_std / _field_std
+                            diff_header["TANNMED"] = (
+                                round(_ann_med, 4),
+                                "target annulus residual median",
+                            )
+                            diff_header["TANNSTD"] = (
+                                round(_ann_std, 4),
+                                "target annulus residual robust std",
+                            )
+                            diff_header["TANNMAX"] = (
+                                round(_ann_max, 4),
+                                "target annulus max |residual|",
+                            )
+                            diff_header["TANNASY"] = (
+                                round(float(_ann_asym), 4),
+                                "target annulus signed-flux asymmetry [-1,1]",
+                            )
+                            diff_header["TANNRAT"] = (
+                                round(_ann_rat, 4),
+                                "target annulus std / field std",
+                            )
+                            diff_header["TANNRIN"] = (
+                                round(_r_in, 2),
+                                "target annulus inner radius (px)",
+                            )
+                            diff_header["TANNROUT"] = (
+                                round(_r_out, 2),
+                                "target annulus outer radius (px)",
+                            )
+                            diff_header["TANNN"] = (
+                                int(_ann_v.size),
+                                "finite px in target annulus",
+                            )
+                            diff_header["TCORSUM"] = (
+                                round(float(np.sum(_core_v)), 4),
+                                "signed residual sum inside 1.5*FWHM core",
+                            )
+                            diff_header["TCORN"] = (
+                                int(_core_v.size),
+                                "finite px inside target core disk",
+                            )
+                            if _ann_rat > 1.5:
+                                _sub_tgt_flags.append(
+                                    "target_subtraction_resid_hot"
+                                )
+                            if (
+                                abs(_ann_asym) > 0.35
+                                and _ann_max > 5.0 * _field_std
+                            ):
+                                _sub_tgt_flags.append(
+                                    "target_subtraction_resid_asym"
+                                )
+                            # A compact artifact inside the annulus does
+                            # not move the asymmetry metric - it needs its
+                            # own peak test.  8x the field noise is ~4.6
+                            # sigma over a ~1000-px annulus: rare on pure
+                            # noise, fired by real subtraction residuals.
+                            if _ann_max > 8.0 * _field_std:
+                                _sub_tgt_flags.append(
+                                    "target_subtraction_resid_peak"
+                                )
+                            logger.info(
+                                "Target-local residual: annulus "
+                                "[%.1f-%.1f px] median=%.3f std=%.3f "
+                                "max|v|=%.3f asym=%.2f std/field=%.2f; "
+                                "core sum=%.3f (%d px).",
+                                _r_in,
+                                _r_out,
+                                _ann_med,
+                                _ann_std,
+                                _ann_max,
+                                _ann_asym,
+                                _ann_rat,
+                                float(np.sum(_core_v)),
+                                int(_core_v.size),
+                            )
+                        else:
+                            logger.info(
+                                "Target-local residual skipped: %d finite "
+                                "annulus px (need 30).",
+                                int(_ann_v.size),
+                            )
+
+                        # Convolved-side defect proximity: a masked pixel
+                        # inside the kernel footprint corrupts the model
+                        # everywhere within a kernel half-width; the diff
+                        # re-imposes the mask verbatim so the corruption is
+                        # finite and otherwise unflagged.
+                        if _convd == "SCI":
+                            _convd_invalid = (
+                                science_mask_nans.astype(bool)
+                                | science_seg_mask.astype(bool)
+                            )
+                            if background_defects_mask is not None:
+                                _convd_invalid |= background_defects_mask
+                        else:
+                            # CONVD=REF (and HOTPANTS, which convolves the
+                            # template): the convolved side is the template.
+                            _convd_invalid = (
+                                template_mask_nans.astype(bool)
+                                | template_seg_mask.astype(bool)
+                            )
+                        if np.any(_convd_invalid):
+                            _dmap = distance_transform_edt(~_convd_invalid)
+                            _iy_t = int(np.clip(round(_tpos[1]), 0, _dmap.shape[0] - 1))
+                            _ix_t = int(np.clip(round(_tpos[0]), 0, _dmap.shape[1] - 1))
+                            _ctdist = float(_dmap[_iy_t, _ix_t])
+                            _khw = int(kernel_half_width or 0)
+                            diff_header["TCTDIST"] = (
+                                round(_ctdist, 2),
+                                "dist to nearest convolved-side invalid px",
+                            )
+                            diff_header["TCTHW"] = (
+                                _khw,
+                                "kernel half-width for TCTDIST flag",
+                            )
+                            if _khw > 0 and _ctdist < _khw:
+                                _sub_tgt_flags.append(
+                                    "target_convd_defect_within_kernel"
+                                )
+                                logger.warning(
+                                    "Convolved-side invalid pixel %.1fpx "
+                                    "from target (< kernel_hw=%d): diff "
+                                    "pixels at the target are corrupted "
+                                    "by a masked defect.",
+                                    _ctdist,
+                                    _khw,
+                                )
+
+                # Prior-ban/target-exposure verdicts stamped by
+                # run_sfft.py on the adopted solve (Active-Mask
+                # verification).  TGTACTPX>0 means the transient's own
+                # pixels verifiably fed the kernel/flux-scale solve.
+                _tgt_act = diff_header.get("TGTACTPX")
+                if _tgt_act is not None:
+                    try:
+                        if float(_tgt_act) > 0:
+                            _sub_tgt_flags.append(
+                                "target_exposed_in_kernel_solve"
+                            )
+                    except (TypeError, ValueError):
+                        pass
+                try:
+                    if float(diff_header.get("BANMISS", 0) or 0) > 0:
+                        _sub_tgt_flags.append(
+                            "subtraction_prior_ban_incomplete"
+                        )
+                except (TypeError, ValueError):
+                    pass
+            except Exception as _tres_exc:
+                logger.warning(
+                    "Target-local residual statistic failed (non-fatal): %s",
+                    _tres_exc,
+                )
+            if _sub_tgt_flags:
+                self.input_yaml["subtraction_target_residual_flags"] = list(
+                    _sub_tgt_flags
+                )
+                logger.warning(
+                    "Target-local subtraction flags raised: %s",
+                    "; ".join(_sub_tgt_flags),
+                )
 
             # Write the masked difference image back (no background zeroing --
             # the subtraction backend's native output is preserved so photometry
@@ -20833,6 +21170,46 @@ class Templates:
                 # and variable sources are included only when sfft_pass_masked_sources=True.
                 if len(run_excluded) > 0:
                     cmd_local.extend(["-masked_sources", excl_str])
+
+                # Solve-side exclusion disk around each banned position:
+                # the single-pixel XY_PriorBan lookup fails open when the
+                # position misses its detected SubSource island, and the
+                # crowded (ECP) backend has no XY_PriorBan at all - the
+                # disk is the mode-independent exclusion channel.  It is
+                # applied to the solve inputs only, never to the output
+                # mask, so the transient's own flux survives in the diff.
+                _ban_disk_fwhm = float(
+                    ts_sub.get("sfft_masked_source_disk_fwhm", 2.0) or 0.0
+                )
+                if len(run_excluded) > 0 and _ban_disk_fwhm > 0:
+                    _fwhm_sci_v = (
+                        float(science_fwhm)
+                        if science_fwhm is not None
+                        and np.isfinite(float(science_fwhm))
+                        else 3.0
+                    )
+                    _fwhm_ref_v = (
+                        float(template_fwhm)
+                        if template_fwhm is not None
+                        and np.isfinite(float(template_fwhm))
+                        else 3.0
+                    )
+                    _ban_disk_px = max(
+                        3.0, _ban_disk_fwhm * max(_fwhm_sci_v, _fwhm_ref_v)
+                    )
+                else:
+                    _ban_disk_px = 0.0
+                cmd_local.extend(
+                    ["-masked_source_disk_px", f"{_ban_disk_px:.2f}"]
+                )
+                # Target position (1-based, matching the ban convention)
+                # lets run_sfft verify on the adopted Active-Mask whether
+                # the target's pixels actually stayed out of the solve
+                # (TGTACTPX/TGTBANOK cards) instead of trusting the ban.
+                if _tx > 0 and _ty > 0:
+                    cmd_local.extend(
+                        ["-target_xy", f"[[{_tx + 1.0:.3f},{_ty + 1.0:.3f}]]"]
+                    )
 
                 cmd_local.extend(
                     [
