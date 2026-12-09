@@ -202,7 +202,7 @@ SECTION_INTROS = {
             r"colour/spatial correction terms."
         ),
         [
-            'autophot_input["zeropoint"]["fit_method"] = "odr"  # mcmc | odr | ransac',
+            'autophot_input["zeropoint"]["fit_method"] = "odr"  # mcmc | odr ("ransac" is a deprecated alias)',
             'autophot_input["zeropoint"]["faint_mag_limit"] = 21.0',
             'autophot_input["zeropoint"]["min_source_no"] = 5',
         ],
@@ -382,7 +382,7 @@ GROUP_INTROS = {
         ),
         [
             'autophot_input["photometry"]["apply_colorterms"] = True',
-            'autophot_input["photometry"]["color_term_poly_order"] = 2  # 1 = linear',
+            'autophot_input["photometry"]["color_term_n_segments"] = 2  # 2 = continuous piecewise; 1 = linear',
         ],
     ),
     "Local background infill (LPI)": (
