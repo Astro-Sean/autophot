@@ -628,51 +628,163 @@ def _coords_from_prep_data(prep_data_obj) -> np.ndarray:
     return np.empty((0, 2), float)
 
 
+def _extract_anomaly_xy(prep_data_obj, matched_df: Optional[pd.DataFrame]) -> np.ndarray:
+    """Extract post-anomaly coordinates from one SFFT prep result.
+
+    Tries the prep-dict anomaly array first, then the SubSource catalog
+    flag columns.  Returns an (N, 2) array (possibly empty).
+    """
+    anomaly_xy = _coords_from_prep_data(prep_data_obj)
+    if anomaly_xy.size:
+        return anomaly_xy
+
+    cat_df = pd.DataFrame()
+    if isinstance(prep_data_obj, dict) and "SExCatalog-SubSource" in prep_data_obj:
+        cat_df = _to_dataframe(prep_data_obj.get("SExCatalog-SubSource"))
+    if cat_df.empty and isinstance(matched_df, pd.DataFrame):
+        cat_df = matched_df.copy()
+    if cat_df.empty:
+        return np.empty((0, 2), float)
+    xcol, ycol = _pick_xy_columns(cat_df)
+    if not (xcol and ycol):
+        return np.empty((0, 2), float)
+    pac_mask = _flag_mask_from_columns(
+        cat_df,
+        include_tokens=("post", "anom"),
+        exclude_tokens=("prior",),
+    )
+    if pac_mask.size == len(cat_df) and np.any(pac_mask):
+        # Prior-banned subsources were already excluded from
+        # the kernel fit; flagging them would needlessly drop
+        # nearby candidates during the retry feedback.
+        ban_mask = _flag_mask_from_columns(
+            cat_df,
+            include_tokens=("prior", "ban"),
+        )
+        if ban_mask.size == len(cat_df):
+            pac_mask = pac_mask & ~ban_mask
+    if pac_mask.size != len(cat_df) or not np.any(pac_mask):
+        return np.empty((0, 2), float)
+    xy = cat_df.loc[pac_mask, [xcol, ycol]].copy()
+    xy = xy.apply(pd.to_numeric, errors="coerce").dropna()
+    return xy.to_numpy(float)
+
+
+def _ban_disk_mask(
+    xy_1based: np.ndarray, shape: Tuple[int, int], radius_px: float
+) -> np.ndarray:
+    """Rasterise a disk of ``radius_px`` around each banned position.
+
+    ``xy_1based`` uses the SExtractor/FITS 1-based pixel convention (the
+    same convention SFFT's XY_PriorBan list arrives in), so pixel (x, y)
+    of the mask corresponds to coordinate (x + 1, y + 1).
+    """
+    ny, nx = int(shape[0]), int(shape[1])
+    mask = np.zeros((ny, nx), dtype=bool)
+    arr = np.asarray(xy_1based, dtype=float)
+    if arr.ndim != 2 or arr.shape[1] != 2 or arr.shape[0] == 0 or radius_px <= 0:
+        return mask
+    yy, xx = np.ogrid[:ny, :nx]
+    r2 = float(radius_px) ** 2
+    for bx, by in arr:
+        if not (np.isfinite(bx) and np.isfinite(by)):
+            continue
+        mask |= (xx - (bx - 1.0)) ** 2 + (yy - (by - 1.0)) ** 2 <= r2
+    return mask
+
+
+def _prior_ban_solve_xy(
+    xy_1based: Optional[np.ndarray], ban_disk_mask: Optional[np.ndarray]
+) -> Optional[np.ndarray]:
+    """Expand a prior-ban list into every pixel inside the ban disks.
+
+    SFFT's sparse-mode XY_PriorBan applies a single-pixel label lookup
+    (SFFTLmap[int(x-0.5), int(y-0.5)]): a ban point that misses the
+    island containing the banned flux silently does nothing.  Spraying
+    the whole disk means any SubSource island overlapping the disk is
+    banned, so a centroid offset between the catalogue position and the
+    island carrying the transient's flux can no longer evade the ban.
+    """
+    if ban_disk_mask is None:
+        return xy_1based
+    dy, dx = np.nonzero(ban_disk_mask)
+    if dy.size == 0:
+        return xy_1based
+    disk_xy = np.column_stack([dx + 1.0, dy + 1.0])
+    if xy_1based is None or len(xy_1based) == 0:
+        return disk_xy
+    merged = np.vstack([np.asarray(xy_1based, dtype=float), disk_xy])
+    return np.unique(np.round(merged, 3), axis=0)
+
+
+def _ban_coverage_stats(
+    active_mask: np.ndarray,
+    xy_1based: np.ndarray,
+    radius_px: float,
+) -> dict:
+    """Verify banned positions are actually excluded from the solve.
+
+    ``active_mask`` is SFFT's ``Active-Mask`` (True = the pixel fed the
+    kernel/flux-scale solve).  For each banned position we count the
+    active pixels inside a ``radius_px`` disk; a position with active
+    pixels left inside the disk is a verifiable ban failure.
+    """
+    ny, nx = active_mask.shape
+    arr = np.asarray(xy_1based, dtype=float)
+    if arr.ndim != 2 or arr.shape[1] != 2 or arr.shape[0] == 0:
+        return {"n_total": 0, "n_covered": 0, "n_missed": 0, "active_px": 0}
+    yy, xx = np.ogrid[:ny, :nx]
+    r = max(float(radius_px), 1.5)
+    r2 = r * r
+    n_covered = 0
+    active_px = 0
+    for bx, by in arr:
+        if not (np.isfinite(bx) and np.isfinite(by)):
+            n_covered += 1
+            continue
+        disk = (xx - (bx - 1.0)) ** 2 + (yy - (by - 1.0)) ** 2 <= r2
+        n_act = int(np.count_nonzero(active_mask & disk))
+        active_px += n_act
+        if n_act == 0:
+            n_covered += 1
+    n_total = int(arr.shape[0])
+    return {
+        "n_total": n_total,
+        "n_covered": n_covered,
+        "n_missed": n_total - n_covered,
+        "active_px": int(active_px),
+    }
+
+
 def _write_post_anomaly_sources_csv(
     prep_data_obj,
     matched_df: Optional[pd.DataFrame],
     out_dir_path: str,
     out_base_name: str,
+    extra_xy: Optional[np.ndarray] = None,
 ) -> int:
     """
     Export post-anomaly source coordinates for optional retry feedback.
 
     Output: SFFT_PostAnomaly_Sources_<base>.csv with x/y columns in SCI/REF mean frame.
+    ``extra_xy`` unions in anomalies collected from other ESP attempts
+    (e.g. a rejected prior-free exploratory pass whose prep_data is
+    discarded with the unadopted result).
     """
     out_csv = os.path.join(
         out_dir_path, f"SFFT_PostAnomaly_Sources_{out_base_name}.csv"
     )
-    anomaly_xy = _coords_from_prep_data(prep_data_obj)
+    anomaly_xy = _extract_anomaly_xy(prep_data_obj, matched_df)
 
-    # Fallback: derive from SubSource catalog flags.
-    if anomaly_xy.size == 0:
-        cat_df = pd.DataFrame()
-        if isinstance(prep_data_obj, dict) and "SExCatalog-SubSource" in prep_data_obj:
-            cat_df = _to_dataframe(prep_data_obj.get("SExCatalog-SubSource"))
-        if cat_df.empty and isinstance(matched_df, pd.DataFrame):
-            cat_df = matched_df.copy()
-        if not cat_df.empty:
-            xcol, ycol = _pick_xy_columns(cat_df)
-            if xcol and ycol:
-                pac_mask = _flag_mask_from_columns(
-                    cat_df,
-                    include_tokens=("post", "anom"),
-                    exclude_tokens=("prior",),
-                )
-                if pac_mask.size == len(cat_df) and np.any(pac_mask):
-                    # Prior-banned subsources were already excluded from
-                    # the kernel fit; flagging them would needlessly drop
-                    # nearby candidates during the retry feedback.
-                    ban_mask = _flag_mask_from_columns(
-                        cat_df,
-                        include_tokens=("prior", "ban"),
-                    )
-                    if ban_mask.size == len(cat_df):
-                        pac_mask = pac_mask & ~ban_mask
-                if pac_mask.size == len(cat_df) and np.any(pac_mask):
-                    xy = cat_df.loc[pac_mask, [xcol, ycol]].copy()
-                    xy = xy.apply(pd.to_numeric, errors="coerce").dropna()
-                    anomaly_xy = xy.to_numpy(float)
+    if extra_xy is not None:
+        _extra = np.asarray(extra_xy, dtype=float).reshape(-1, 2)
+        _extra = _extra[np.isfinite(_extra).all(axis=1)]
+        if _extra.size:
+            anomaly_xy = (
+                _extra
+                if anomaly_xy.size == 0
+                else np.vstack([anomaly_xy, _extra])
+            )
 
     if anomaly_xy.size == 0:
         # Keep state explicit: remove stale file from prior runs.
@@ -787,6 +899,28 @@ def run_sfft() -> Optional[int]:
         type=str,
         default="[]",
         help='List of [x, y] pairs to ban, e.g., "[[12.3, 45.6], [78.9, 10.2]]".',
+    )
+    parser.add_argument(
+        "-masked_source_disk_px",
+        type=float,
+        default=0.0,
+        help="If >0, rasterise each banned position into a disk of this "
+        "radius (px) for solve-side exclusion: in sparse mode the disk "
+        "pixels are added to XY_PriorBan so an island overlapping the "
+        "disk is banned even when the listed position misses the segment; "
+        "in crowded mode the disks are OR'ed into PriorBanMask (the only "
+        "ban channel ECP honours).  The disks are never imposed on the "
+        "output mask - banning a position from the solve must not erase "
+        "it from the difference image. 0 disables.",
+    )
+    parser.add_argument(
+        "-target_xy",
+        type=str,
+        default="[]",
+        help="Optional [x, y] of the photometry target (1-based FITS "
+        "coordinates).  Used only to verify and report how many pixels "
+        "around the target were still active in the kernel solve "
+        "(TGTACTPX/TGTBANOK header cards); has no effect on the fit.",
     )
     parser.add_argument(
         "-matching_sources",
@@ -1442,6 +1576,71 @@ def run_sfft() -> Optional[int]:
     )
     if masked_sources is not None:
         masked_sources = masked_sources + 1.0
+
+    # --- Banned-position disk exclusion (solve side only) ---
+    # The list alone cannot guarantee exclusion: sparse mode bans the
+    # SubSource *island* found at a single lookup pixel (a miss silently
+    # keeps the transient's pixels in the solve), and crowded mode has no
+    # XY_PriorBan channel at all.  Rasterising each banned position into
+    # a small disk fixes both: sparse mode receives the disk as extra
+    # ban points (any island overlapping the disk is inactivated), and
+    # crowded mode gets the disk pixels OR'ed into PriorBanMask (ECP's
+    # ProZone excludes them from the stamps).  The disks are deliberately
+    # NOT part of output_invalid_mask - the target must keep its flux in
+    # the difference image while being invisible to the solve.
+    _ban_disk_r = float(getattr(args, "masked_source_disk_px", 0.0) or 0.0)
+    ban_disk_mask = None
+    if masked_sources is not None and len(masked_sources) > 0 and _ban_disk_r > 0.0:
+        ban_disk_mask = _ban_disk_mask(masked_sources, (ny, nx), _ban_disk_r)
+        log_info(
+            f"Banned-position disks: {len(masked_sources)} position(s), "
+            f"r={_ban_disk_r:.1f}px -> {int(np.count_nonzero(ban_disk_mask))} px "
+            "excluded from the kernel solve only (diff output unaffected)."
+        )
+    # For sparse mode XY_PriorBan: the listed positions plus every pixel
+    # inside their disks.  For crowded mode: the disk mask OR'ed into
+    # PriorBanMask below.
+    _prior_ban_xy = _prior_ban_solve_xy(masked_sources, ban_disk_mask)
+    if (
+        _prior_ban_xy is not None
+        and masked_sources is not None
+        and len(_prior_ban_xy) != len(masked_sources)
+    ):
+        log_info(
+            f"Prior-ban list expanded {len(masked_sources)} -> "
+            f"{len(_prior_ban_xy)} positions (disk spray for island ban)."
+        )
+    _ecp_ban_mask = prior_ban_mask
+    if ban_disk_mask is not None:
+        _ecp_ban_mask = (
+            ban_disk_mask
+            if prior_ban_mask is None
+            else (prior_ban_mask | ban_disk_mask)
+        )
+    if args.crowded and masked_sources is not None:
+        if ban_disk_mask is not None:
+            log_info(
+                "Crowded mode: %d banned position(s) enforced as pixel disks "
+                "via PriorBanMask (ECP has no XY_PriorBan channel).",
+                len(masked_sources),
+            )
+        else:
+            log_warning(
+                "Crowded mode: %d banned position(s) CANNOT be enforced - "
+                "XY_PriorBan is sparse-mode only and -masked_source_disk_px "
+                "is disabled; transient pixels may feed the kernel solve.",
+                len(masked_sources),
+            )
+        log_info(
+            "Crowded mode: SFFT PostAnomalyCheck is sparse-mode only - "
+            "post-anomaly feedback is unavailable for this run."
+        )
+
+    # Optional target position (1-based): used for the post-run
+    # Active-Mask verification report only.
+    _target_xy = parse_xy_list(getattr(args, "target_xy", "[]"))
+    if _target_xy is not None:
+        _target_xy = _target_xy.reshape(-1, 2)[:1]
 
     # SFFT's XY_PriorSelect and XY_PriorBan expect 1-based FITS pixel coordinates
     # (SExtractor convention).  masked_sources are already converted to 1-based in
@@ -2117,9 +2316,15 @@ def run_sfft() -> Optional[int]:
     t0_sfft = time.time()
     try:
         matched_sources = pd.DataFrame()
+        # Anomaly positions are collected from EVERY ESP attempt (including
+        # a rejected prior-free exploratory pass whose prep_data is later
+        # discarded) so the feedback CSV records every position that
+        # subtracted anomalously under any tried kernel.
+        _anom_union = []
         fits_solution = (
             os.path.join(out_dir, "SFFT_Solution.fits") if FITS_DIFF else None
         )
+        _used_unvetted = None
         if args.crowded:
             # Crowded-field subtraction (ECP): no prior source list; uses SExtractor + masking.
             log_info("Running crowded-field subtraction (ECP).")
@@ -2153,7 +2358,12 @@ def run_sfft() -> Optional[int]:
                 BoundarySIZE=boundary,
                 BACK_SIZE_SUPER=128,
                 StarExt_iter=StarExt_iter,
-                PriorBanMask=prior_ban_mask,
+                # Banned positions are enforced here as pixel disks: ECP
+                # has no XY_PriorBan channel, so the disks are OR'ed into
+                # ProZone via PriorBanMask.  Unlike the output mask, this
+                # only removes the pixels from the SOLVE - the transient
+                # keeps its flux in the delivered diff.
+                PriorBanMask=_ecp_ban_mask,
                 BACKEND_4SUBTRACT=BACKEND_4SUBTRACT,
                 CUDA_DEVICE_4SUBTRACT=CUDA_DEVICE_4SUBTRACT,
                 NUM_CPU_THREADS_4SUBTRACT=NUM_CPU_THREADS_4SUBTRACT,
@@ -2241,6 +2451,7 @@ def run_sfft() -> Optional[int]:
                                 ycol: "Y_IMAGE_REF_SCI_MEAN",
                             }
                         )
+                    df_out["PRIOR_ORIGIN"] = "ecp_matched"
                     df_out.to_csv(out_csv, index=False, float_format="%.6f")
                 else:
                     matched_sources.to_csv(out_csv, index=False, float_format="%.6f")
@@ -2294,7 +2505,12 @@ def run_sfft() -> Optional[int]:
                 ConstPhotRatio=constant_phot_ratio,
                 GAIN_KEY=GAIN_KEY,
                 SATUR_KEY=SATUR_KEY,
-                XY_PriorBan=masked_sources,
+                # Disk-expanded ban list: the listed positions plus every
+                # pixel inside their exclusion disks, so an island offset
+                # from the catalogue position is still banned (single-point
+                # lookup previously failed open - the ban was silently
+                # dropped when it missed the detected segment).
+                XY_PriorBan=_prior_ban_xy,
                 MatchTol=None,
                 # Cross-match divisor (see -match_tol_factor help): larger
                 # is tighter; 3.0 matches SFFT's own default.
@@ -2384,6 +2600,10 @@ def run_sfft() -> Optional[int]:
 
             matched_sources = _extract_matched_df(prep_data)
             _n_matched = len(matched_sources)
+            try:
+                _anom_union.append(_extract_anomaly_xy(prep_data, matched_sources))
+            except Exception:
+                pass
 
             # Prior-ban positions take effect through SFFT's detected
             # SubSource segments: a ban position landing off any segment is
@@ -2449,6 +2669,15 @@ def run_sfft() -> Optional[int]:
                     diff_image, prep_data = result[0], result[1]
                     matched_sources = _extract_matched_df(prep_data)
                     _n_matched = len(matched_sources)
+                    # Keep the exploratory pass's anomalies even if it is
+                    # rejected - a position that subtracted badly under ANY
+                    # attempted kernel is evidence the retry must see.
+                    try:
+                        _anom_union.append(
+                            _extract_anomaly_xy(prep_data, matched_sources)
+                        )
+                    except Exception:
+                        pass
 
                     _eval_xy = _xy_from_sfft_catalog(matched_sources)
                     if _eval_xy.size == 0:
@@ -2706,19 +2935,137 @@ def run_sfft() -> Optional[int]:
                             ycol: "Y_IMAGE_REF_SCI_MEAN",
                         }
                     )
+                df_out["PRIOR_ORIGIN"] = (
+                    "sfft_self_match" if _used_unvetted else "pipeline_priors"
+                )
                 df_out.to_csv(out_csv, index=False, float_format="%.6f")
             else:
                 matched_sources.to_csv(out_csv, index=False, float_format="%.6f")
 
         try:
+            _anom_extra = None
+            if _anom_union:
+                _anom_extra = np.vstack(
+                    [a for a in _anom_union if a is not None and a.size]
+                ) if any(a is not None and a.size for a in _anom_union) else None
             _write_post_anomaly_sources_csv(
                 prep_data_obj=prep_data,
                 matched_df=matched_sources,
                 out_dir_path=out_dir,
                 out_base_name=out_base,
+                extra_xy=_anom_extra,
             )
         except Exception as e:
             log_warning(f"Could not export post-anomaly sources: {e}")
+
+        # --- Verify banned-position exclusion on the adopted solve ---
+        # SFFT's Active-Mask marks exactly which pixels fed the kernel /
+        # flux-scale solve.  Counting active pixels inside each banned
+        # position's disk turns "the transient was banned" from a log
+        # claim into a checkable card: any active pixel left inside a ban
+        # disk is a verifiable exclusion failure.  Stamped on the diff
+        # header so the photometry stage can flag it.
+        try:
+            _active_mask = (
+                np.asarray(prep_data.get("Active-Mask"), dtype=bool)
+                if isinstance(prep_data, dict)
+                and prep_data.get("Active-Mask") is not None
+                else None
+            )
+            _verify_r = max(_ban_disk_r, 1.5)
+            _ban_mode = (
+                "none"
+                if masked_sources is None
+                else (
+                    ("disk+island" if _ban_disk_r > 0 else "island")
+                    if not args.crowded
+                    else ("disk" if _ban_disk_r > 0 else "unenforced")
+                )
+            )
+            if _active_mask is None:
+                if masked_sources is not None:
+                    log_warning(
+                        "SFFT Active-Mask unavailable - prior-ban coverage "
+                        "cannot be verified for this product."
+                    )
+            else:
+                _ban_stats = (
+                    _ban_coverage_stats(_active_mask, masked_sources, _verify_r)
+                    if masked_sources is not None
+                    else {"n_total": 0, "n_covered": 0, "n_missed": 0, "active_px": 0}
+                )
+                _tgt_stats = (
+                    _ban_coverage_stats(_active_mask, _target_xy, _verify_r)
+                    if _target_xy is not None
+                    else None
+                )
+                if FITS_DIFF and os.path.isfile(FITS_DIFF):
+                    with fits.open(FITS_DIFF, mode="update", memmap=False) as _hd:
+                        _bh = _hd[0].header
+                        _bh["HIERARCH BANMODE"] = (
+                            _ban_mode,
+                            "prior-ban enforcement channel",
+                        )
+                        _bh["HIERARCH BANNTOT"] = (
+                            int(_ban_stats["n_total"]),
+                            "banned positions requested",
+                        )
+                        _bh["HIERARCH BANNOK"] = (
+                            int(_ban_stats["n_covered"]),
+                            "banned positions verifiably excluded",
+                        )
+                        _bh["HIERARCH BANMISS"] = (
+                            int(_ban_stats["n_missed"]),
+                            "banned positions still active in solve",
+                        )
+                        _bh["HIERARCH BANACTPX"] = (
+                            int(_ban_stats["active_px"]),
+                            "active solve pixels inside ban disks",
+                        )
+                        _bh["HIERARCH BANDISK"] = (
+                            float(_ban_disk_r),
+                            "banned-position exclusion disk radius (px)",
+                        )
+                        if _tgt_stats is not None:
+                            _bh["HIERARCH TGTACTPX"] = (
+                                int(_tgt_stats["active_px"]),
+                                "active solve pixels within disk of target",
+                            )
+                            _bh["HIERARCH TGTBANOK"] = (
+                                bool(_tgt_stats["active_px"] == 0),
+                                "no solve-active pixels inside target disk",
+                            )
+                if _ban_stats["n_missed"]:
+                    log_warning(
+                        "Prior-ban verification: %d of %d banned positions "
+                        "still had solve-active pixels (%d px) - exclusion "
+                        "incomplete.",
+                        _ban_stats["n_missed"],
+                        _ban_stats["n_total"],
+                        _ban_stats["active_px"],
+                    )
+                elif _ban_stats["n_total"]:
+                    log_info(
+                        f"Prior-ban verification: all "
+                        f"{_ban_stats['n_total']} banned position(s) "
+                        f"excluded from the solve (mode={_ban_mode})."
+                    )
+                if _tgt_stats is not None:
+                    if _tgt_stats["active_px"] == 0:
+                        log_info(
+                            "Target exclusion verified: 0 solve-active "
+                            f"pixels within {_verify_r:.1f}px of the target."
+                        )
+                    else:
+                        log_warning(
+                            "Target exclusion FAILED: %d solve-active "
+                            "pixel(s) within %.1fpx of the target - its "
+                            "flux fed the kernel/flux-scale solve.",
+                            _tgt_stats["active_px"],
+                            _verify_r,
+                        )
+        except Exception as _ban_e:
+            log_warning(f"Prior-ban verification failed (non-fatal): {_ban_e}")
 
         try:
             convd = fits.getheader(FITS_DIFF).get("CONVD", "UNKNOWN")
@@ -3439,6 +3786,14 @@ def run_sfft() -> Optional[int]:
                     diff_hdr["NKERSRC"] = (
                         int(_n_kersrc),
                         "Sources retained for SFFT kernel fit",
+                    )
+                    diff_hdr["PRIORSRC"] = (
+                        (
+                            "ecp"
+                            if _used_unvetted is None
+                            else ("self" if _used_unvetted else "pipe")
+                        ),
+                        "SFFT source selection: pipeline priors or self-match",
                     )
                 except Exception:
                     pass
