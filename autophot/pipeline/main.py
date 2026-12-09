@@ -222,6 +222,7 @@ from ..core.log_format import (
 from ..core.quality_flags import (
     QualityFlag,
     aggregate_epoch_flags,
+    compute_epoch_verdict,
 )
 
 # Clamp third-party chatter before the heavy imports below trigger it
@@ -17630,6 +17631,15 @@ def run_photometry():
             # Which PSF model was used: epsf / gridded-epsf-NxM (possibly
             # -understaffed) / analytic-moffat / none.
             "psf_model": psf_model_kind,
+            # ePSF vetting cuts skipped/relaxed to keep the pool (the
+            # PSFNCUTR card in the PSF FITS header).  These relaxations
+            # never enter the quality_flags bitmask; the column makes the
+            # largest degradation channel visible to CSV consumers.
+            "psf_relaxed_cuts": (
+                len(getattr(_psf_builder, "psf_relaxed_cuts", None) or [])
+                if "_psf_builder" in locals()
+                else 0
+            ),
             "separation": separation if "separation" in locals() else np.nan,
             "beta": target_beta,
             # Limiting magnitude in the instrumental-magnitude system.
@@ -18538,6 +18548,54 @@ def run_photometry():
             logging.debug("quality_flags aggregation failed: %s", _qf_exc)
             output["quality_flags"] = np.nan
 
+        # Resolved dependency versions for provenance: the numerics-
+        # bearing libraries float under the declared floors, and a
+        # photometry change between environments is otherwise invisible
+        # (photutils EPSFStar semantics have shifted across majors).
+        _dep_vers = []
+        for _dist in (
+            "numpy",
+            "astropy",
+            "photutils",
+            "scipy",
+            "pandas",
+            "emcee",
+            "sfft",
+            "sep",
+        ):
+            try:
+                _dep_vers.append(f"{_dist}={_pkg_version(_dist)}")
+            except Exception:
+                pass
+        output["versions"] = "; ".join([f"autophot={AUTOPHOT_VERSION}"] + _dep_vers)
+
+        # Compound-degradation verdict: quality_flags counts the failure
+        # modes that reach the bitmask; psf_relaxed_cuts counts ePSF
+        # vetting relaxations, which never enter the bitmask.  Gates that
+        # keep-floor relax are all triggered by the same covariate (field
+        # difficulty), so the per-epoch load is the count of their sum -
+        # past the configured trip wire the epoch is an explicit
+        # no_result rather than a flagged measurement.
+        try:
+            _max_deg = int(
+                input_yaml.get("photometry", {}).get(
+                    "max_epoch_degradations", 8
+                )
+                or 8
+            )
+            _verdict, _deg_n = compute_epoch_verdict(
+                output.get("quality_flags", np.nan),
+                is_detection=output.get("is_detection"),
+                psf_relaxed_cuts=int(output.get("psf_relaxed_cuts", 0) or 0),
+                max_degradations=_max_deg,
+            )
+            output["epoch_verdict"] = _verdict
+            output["degradation_count"] = _deg_n
+        except Exception as _ev_exc:
+            logging.debug("epoch_verdict computation failed: %s", _ev_exc)
+            output["epoch_verdict"] = "unknown"
+            output["degradation_count"] = np.nan
+
         # Normalise column headers to lowercase for consistent downstream use (lightcurve, etc.).
         output_normalised = {str(k).strip().lower(): v for k, v in output.items()}
 
@@ -18587,6 +18645,9 @@ def run_photometry():
             "target_annulus_mask_frac",
             "photometry_flags",
             "quality_flags",
+            "psf_relaxed_cuts",
+            "degradation_count",
+            "epoch_verdict",
             # fluxes
             "flux_psf",
             "flux_psf_err",
@@ -18623,6 +18684,7 @@ def run_photometry():
             "exposure_time",
             "preformsubtractioned",
             "etime",
+            "versions",
         ]
         ordered = {}
         for k in preferred:
@@ -18634,8 +18696,10 @@ def run_photometry():
         output_normalised = ordered
         output_df = pd.DataFrame(output_normalised, index=[0])
         # Saved transposed (field,value rows) so the wide schema stays
-        # readable; read_output_csv reverses it for any consumer.
-        write_output_csv(output_df, output_csv_path)
+        # readable; read_output_csv reverses it for any consumer.  The
+        # actual write happens at the very end of the success path:
+        # Output_*.csv is the restart=False done-marker, so it must only
+        # exist once every per-image artifact has been produced.
 
         # =====================================================================
         # Save additional-target outputs (one CSV per additional target)
@@ -18980,6 +19044,30 @@ def run_photometry():
                             _at_qf_exc,
                         )
                         _at_out["quality_flags"] = np.nan
+                    # The ePSF build pool is shared with the primary
+                    # target; its relaxations are.
+                    _at_out["psf_relaxed_cuts"] = int(
+                        output.get("psf_relaxed_cuts", 0) or 0
+                    )
+                    try:
+                        _at_verdict, _at_deg = compute_epoch_verdict(
+                            _at_out.get("quality_flags", np.nan),
+                            is_detection=_at_out.get("is_detection"),
+                            psf_relaxed_cuts=int(
+                                output.get("psf_relaxed_cuts", 0) or 0
+                            ),
+                            max_degradations=int(
+                                input_yaml.get("photometry", {}).get(
+                                    "max_epoch_degradations", 8
+                                )
+                                or 8
+                            ),
+                        )
+                        _at_out["epoch_verdict"] = _at_verdict
+                        _at_out["degradation_count"] = _at_deg
+                    except Exception:
+                        _at_out["epoch_verdict"] = "unknown"
+                        _at_out["degradation_count"] = np.nan
                 else:
                     # Target outside image: write NaN row with expected position
                     _at_out["xpix"] = _at_entry["x_pix"]
@@ -18991,6 +19079,8 @@ def run_photometry():
                     _at_out["snr_ap"] = np.nan
                     _at_out["is_detection"] = False
                     _at_out["quality_flags"] = np.nan
+                    _at_out["epoch_verdict"] = "unknown"
+                    _at_out["degradation_count"] = np.nan
 
                 # Normalise and order columns (same schema as primary output)
                 _at_norm = {str(k).strip().lower(): v for k, v in _at_out.items()}
@@ -19299,6 +19389,13 @@ def run_photometry():
             with open(os.path.join(write_dir, fname_std), "w") as file:
                 file.write(output_str)
                 image_sources.to_csv(file, index=False, float_format="%.6f")
+
+        # The done-marker is written LAST: Output_*.csv existing asserts
+        # that every per-image artifact above (additional targets, Calib
+        # catalog, source lists) completed.  write_output_csv is atomic
+        # (tmp + rename), so a crash leaves a reprocessable partial run
+        # rather than a truncated file the resume gate would accept.
+        write_output_csv(output_df, output_csv_path)
 
         end = time.time()
 
