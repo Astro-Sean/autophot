@@ -194,7 +194,7 @@ def save_lpi_diagnostic_plot(
     fig, axes = plt.subplots(2, 3, figsize=(10.5, 6.2), constrained_layout=True)
     ax = axes.ravel()
 
-    cmap_vir = plt.get_cmap("viridis").copy()
+    cmap_vir = plt.get_cmap(get_plot_color("image_cmap_alt")).copy()
     cmap_vir.set_bad(color="white")
 
     im0 = ax[0].imshow(
