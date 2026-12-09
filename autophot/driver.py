@@ -1758,6 +1758,36 @@ def _run_periodogram(default_input, output_loc, reduced_loc, log):
         log(f"[WARNING] Periodogram skipped: {exc}")
 
 
+def _run_photometry_table(default_input, output_loc, log):
+    """Post-step: write the LightCurve_<method>_<target>.dat summary table.
+
+    Runs whenever the collected light curve exists unless
+    postprocessing.lightcurve_table is False.  Failures are logged and
+    never fatal.
+    """
+    try:
+        pp_cfg = default_input.get("postprocessing", {}) or {}
+        if not pp_cfg.get("lightcurve_table", True):
+            return
+        if not output_loc or not os.path.exists(output_loc):
+            return
+        from .analysis.lightcurve import generate_photometry_table
+
+        phot_cfg = default_input.get("photometry", {}) or {}
+        snr_limit = float(phot_cfg.get("detection_limit", 3.0) or 3.0)
+        out = generate_photometry_table(
+            output_loc,
+            snr_limit=snr_limit,
+            method="PSF",
+            input_yaml=default_input,
+            target_name=default_input.get("target_name"),
+        )
+        if out is not None and not out.empty:
+            log(f"Photometry table written for {output_loc}")
+    except Exception as exc:
+        log(f"[WARNING] Photometry table skipped: {exc}")
+
+
 # Working directories whose noise-factor ledger was already cleared this
 # run; several file groups can share one wdir and must not wipe each
 # other's entries.
@@ -4148,6 +4178,7 @@ class AutomatedPhotometry:
             )
             _run_color_composite(default_input, reduced_loc, _log)
             _run_periodogram(default_input, output_loc, reduced_loc, _log)
+            _run_photometry_table(default_input, output_loc, _log)
 
             # Concatenate additional-target per-image CSVs into per-target
             # lightcurve files.  Each additional target's per-image CSV is
@@ -4222,6 +4253,7 @@ class AutomatedPhotometry:
                 )
                 _run_color_composite(default_input, reduced_loc, _log)
                 _run_periodogram(default_input, output_photometry, reduced_loc, _log)
+                _run_photometry_table(default_input, output_photometry, _log)
 
                 # Recover additional-target lightcurves too
                 _at_resolved = default_input.get("_additional_targets_resolved") or []
