@@ -163,6 +163,9 @@ def _make_solver(tmp_path, wcs_cfg):
             "solve_field_tweak_orders": [4],
             "compare_input_vs_solved_wcs": False,
             "refit_wcs_from_points": False,
+            # Permissive fallback: these tests exercise the cascade, whose
+            # failure paths return the input header only under this flag.
+            "allow_fallback_to_existing_on_solve_fail": True,
             **wcs_cfg,
         },
     }
