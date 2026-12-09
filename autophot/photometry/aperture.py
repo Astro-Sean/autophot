@@ -1426,11 +1426,11 @@ class Aperture:
             "counts_AP",
             "flux_AP",
             "flux_AP_err",
+            "flux_AP_err_stat",
             "sky_bkg_total",
             "sky_bkg_total_flux",
             "noiseSky",
             "SNR",
-            "SNR_err",
             mag_col,
             err_col,
             "threshold",
@@ -1718,6 +1718,7 @@ class Aperture:
             # SNR and mag_err; maxPixel_err and noiseSky are per-pixel
             # quantities that pixel correlation does not change.
             updates["flux_AP_err"][i] = res["flux_AP_err"] * noise_factor
+            updates["flux_AP_err_stat"][i] = res["flux_AP_err"] * noise_factor
             updates["noise_factor"][i] = noise_factor
             updates["sky_bkg_total"][i] = res["sky_bkg_total"]
             updates["sky_bkg_total_flux"][i] = res["sky_bkg_total_flux"]
@@ -1875,7 +1876,7 @@ class Aperture:
         """
         logger = logging.getLogger(__name__.rsplit(".", 1)[-1])
         plt.ioff()
-        from ..core.plotting_utils import apply_autophot_mplstyle
+        from ..core.plotting_utils import apply_autophot_mplstyle, get_plot_color
         apply_autophot_mplstyle()
 
         fpath = self.input_yaml["fpath"]
@@ -1997,31 +1998,31 @@ class Aperture:
                     f"Zoom region too small for profile plotting: {zoom_image.shape}"
                 )
                 norm = ImageNormalize(zoom_image, interval=ZScaleInterval())
-                cmap = plt.get_cmap("viridis").copy()
+                cmap = plt.get_cmap(get_plot_color("image_cmap_alt")).copy()
                 cmap = cmap.with_extremes(bad="none")
                 zmask = ~np.isfinite(zoom_image)
                 zoom_disp = np.ma.array(zoom_image, mask=zmask)
                 ax_main.imshow(zoom_disp, origin="lower", norm=norm, cmap=cmap, aspect="equal")
-                from ..core.plotting_utils import overlay_mask_hatch
+                from ..core.plotting_utils import get_plot_color, overlay_mask_hatch
                 overlay_mask_hatch(ax_main, zmask)
                 ax_main.set_xlim(0, zoom_image.shape[1])
                 ax_main.set_ylim(0, zoom_image.shape[0])
                 cx_local = cx - x_min
                 cy_local = cy - y_min
                 for radius, color, ls in [
-                    (ap_size, "#00AA00", "-"),
-                    (annulusIN, "#D94F4F", "--"),
-                    (annulusOUT, "#D94F4F", "--"),
+                    (ap_size, get_plot_color("aperture_marker"), "-"),
+                    (annulusIN, get_plot_color("fit"), "--"),
+                    (annulusOUT, get_plot_color("fit"), "--"),
                 ]:
                     ax_main.add_patch(
                         Circle((cx_local, cy_local), radius, ec=color, fc="none", lw=0.5, ls=ls)
                     )
                 continue
 
-            from ..core.plotting_utils import overlay_mask_hatch
+            from ..core.plotting_utils import get_plot_color, overlay_mask_hatch
 
             norm = ImageNormalize(vmin=vmin_shared, vmax=vmax_shared)
-            cmap = plt.get_cmap("viridis").copy()
+            cmap = plt.get_cmap(get_plot_color("image_cmap_alt")).copy()
             cmap = cmap.with_extremes(bad="none")
             zmask = ~np.isfinite(zoom_image)
             if plot_zero_as_nan:
@@ -2036,9 +2037,9 @@ class Aperture:
             cx_local = cx - x_min
             cy_local = cy - y_min
             for radius, color, ls in [
-                (ap_size, "#00AA00", "-"),
-                (annulusIN, "#D94F4F", "--"),
-                (annulusOUT, "#D94F4F", "--"),
+                (ap_size, get_plot_color("aperture_marker"), "-"),
+                (annulusIN, get_plot_color("fit"), "--"),
+                (annulusOUT, get_plot_color("fit"), "--"),
             ]:
                 ax_main.add_patch(
                     Circle(
@@ -2046,7 +2047,7 @@ class Aperture:
                         radius,
                         ec=color,
                         fc="none",
-                        lw=0.6 if color == "#D94F4F" else 0.5,
+                        lw=0.6 if color == get_plot_color("fit") else 0.5,
                         ls=ls,
                         zorder=5,
                     )
@@ -2137,7 +2138,7 @@ class Aperture:
                 bkg_pix = bkg_pix[np.isfinite(bkg_pix)]
                 if bkg_pix.size > 0:
                     bkg_level = float(np.median(bkg_pix))
-                    kw_bkg = dict(color="#FFA500", lw=0.9, ls="--", alpha=0.95)
+                    kw_bkg = dict(color=get_plot_color("background_level"), lw=0.9, ls="--", alpha=0.95)
                     ax_bottom.axhline(bkg_level, **kw_bkg, marker=None)
                     ax_right.axvline(bkg_level, **kw_bkg, marker=None)
             except Exception:
@@ -2155,8 +2156,8 @@ class Aperture:
                 from matplotlib.lines import Line2D as _Line2D
                 from matplotlib.patches import Patch as _Patch
                 _legend_handles = [
-                    _Patch(facecolor="none", edgecolor="#00AA00", lw=0.5, label="Aperture"),
-                    _Patch(facecolor="none", edgecolor="#D94F4F", lw=0.5, ls="--", label="Annulus"),
+                    _Patch(facecolor="none", edgecolor=get_plot_color("aperture_marker"), lw=0.5, label="Aperture"),
+                    _Patch(facecolor="none", edgecolor=get_plot_color("fit"), lw=0.5, ls="--", label="Annulus"),
                 ]
                 for _ti, _tname in enumerate(target_names):
                     _mc = _target_colors[_ti] if _ti < len(_target_colors) else "#17A2B8"
@@ -2205,7 +2206,7 @@ class Aperture:
         """
         logger = logging.getLogger(__name__.rsplit(".", 1)[-1])
         plt.ioff()
-        from ..core.plotting_utils import apply_autophot_mplstyle
+        from ..core.plotting_utils import apply_autophot_mplstyle, get_plot_color
         apply_autophot_mplstyle()
 
         fpath = self.input_yaml["fpath"]
@@ -2243,7 +2244,7 @@ class Aperture:
         pad_in = 0.15
         cell_w = 1.2 * ax_w + pad_in
         cell_h = 1.2 * ax_h + pad_in
-        left_in, right_in = 0.62, 0.78
+        left_in, right_in = 0.70, 0.78
         bottom_in, top_in = 0.85, 0.55
         fig_w = left_in + cell_w + right_in
         fig_h = bottom_in + cell_h + top_in
@@ -2276,7 +2277,7 @@ class Aperture:
                 f"Zoom region too small for profile plotting: {zoom_image.shape}"
             )
             norm = ImageNormalize(zoom_image, interval=ZScaleInterval())
-            cmap = plt.get_cmap("viridis").copy()
+            cmap = plt.get_cmap(get_plot_color("image_cmap_alt")).copy()
             cmap = cmap.with_extremes(bad="none")
             # Use only hardware mask (NaN/inf pixels) for plotting - don't mask out zero-valued pixels
             zmask = ~np.isfinite(zoom_image)
@@ -2289,7 +2290,7 @@ class Aperture:
                 cmap=cmap,
                 aspect="equal",
             )
-            from ..core.plotting_utils import overlay_mask_hatch
+            from ..core.plotting_utils import get_plot_color, overlay_mask_hatch
             overlay_mask_hatch(ax_main, zmask)
             ax_main.set_xlim(0, zoom_image.shape[1])
             ax_main.set_ylim(0, zoom_image.shape[0])
@@ -2299,9 +2300,9 @@ class Aperture:
             cy_local = cy - y_min
 
             for radius, color, ls in [
-                (ap_size, "#00AA00", "-"),
-                (annulusIN, "#D94F4F", "--"),
-                (annulusOUT, "#D94F4F", "--"),
+                (ap_size, get_plot_color("aperture_marker"), "-"),
+                (annulusIN, get_plot_color("fit"), "--"),
+                (annulusOUT, get_plot_color("fit"), "--"),
             ]:
                 ax_main.add_patch(
                     Circle((cx_local, cy_local), radius, ec=color, fc="none", lw=0.5, ls=ls)
@@ -2309,8 +2310,8 @@ class Aperture:
             from matplotlib.patches import Patch
             fig.legend(
                 handles=[
-                    Patch(facecolor="none", edgecolor="#00AA00", lw=0.8, label="Aperture"),
-                    Patch(facecolor="none", edgecolor="#D94F4F", lw=0.8, ls="--", label="Annulus"),
+                    Patch(facecolor="none", edgecolor=get_plot_color("aperture_marker"), lw=0.8, label="Aperture"),
+                    Patch(facecolor="none", edgecolor=get_plot_color("fit"), lw=0.8, ls="--", label="Annulus"),
                 ],
                 loc="upper center",
                 bbox_to_anchor=(0.5, 1.0),
@@ -2331,10 +2332,10 @@ class Aperture:
             plt.close(fig)
             return
 
-        from ..core.plotting_utils import overlay_mask_hatch
+        from ..core.plotting_utils import get_plot_color, overlay_mask_hatch
 
         norm = ImageNormalize(zoom_image, interval=ZScaleInterval())
-        cmap = plt.get_cmap("viridis").copy()
+        cmap = plt.get_cmap(get_plot_color("image_cmap_alt")).copy()
         cmap = cmap.with_extremes(bad="none")
         plot_zero_as_nan = bool(
             (self.input_yaml.get("plotting") or {}).get("plot_zero_as_nan", True)
@@ -2361,9 +2362,9 @@ class Aperture:
         cy_local = cy - y_min
 
         for radius, color, ls in [
-            (ap_size, "#00AA00", "-"),
-            (annulusIN, "#D94F4F", "--"),
-            (annulusOUT, "#D94F4F", "--"),
+            (ap_size, get_plot_color("aperture_marker"), "-"),
+            (annulusIN, get_plot_color("fit"), "--"),
+            (annulusOUT, get_plot_color("fit"), "--"),
         ]:
             ax_main.add_patch(
                 Circle(
@@ -2371,7 +2372,7 @@ class Aperture:
                     radius,
                     ec=color,
                     fc="none",
-                    lw=0.6 if color == "#D94F4F" else 0.5,
+                    lw=0.6 if color == get_plot_color("fit") else 0.5,
                     ls=ls,
                     zorder=5,
                 )
@@ -2461,18 +2462,19 @@ class Aperture:
                     if (enforce_nn and np.isfinite(bkg_level_raw))
                     else bkg_level_raw
                 )
-                kw_bkg = dict(color="#FFA500", lw=0.9, ls="--", alpha=0.95)
+                kw_bkg = dict(color=get_plot_color("background_level"), lw=0.9, ls="--", alpha=0.95)
                 ax_bottom.axhline(bkg_level_used, **kw_bkg, marker=None)
                 ax_right.axvline(bkg_level_used, **kw_bkg, marker=None)
                 if enforce_nn and np.isfinite(bkg_level_raw) and bkg_level_raw < 0:
                     bias_applied = True
-                    kw_bkg_raw = dict(color="#FFA500", lw=0.7, ls=":", alpha=0.8)
+                    kw_bkg_raw = dict(color=get_plot_color("background_level"), lw=0.7, ls=":", alpha=0.8)
                     ax_bottom.axhline(bkg_level_raw, **kw_bkg_raw, marker=None)
                     ax_right.axvline(bkg_level_raw, **kw_bkg_raw, marker=None)
         except Exception:
             pass
 
         ax_bottom.set_xlabel("X position (pixels)")
+        ax_main.set_ylabel("Y position (pixels)")
         ylabel = "Flux [e$^-$] + BIAS" if bias_applied else "Flux [e$^-$]"
         ax_bottom.set_ylabel(ylabel)
         ax_right.set_xlabel(ylabel)
@@ -2483,8 +2485,8 @@ class Aperture:
         from matplotlib.patches import Patch
         fig.legend(
             handles=[
-                Patch(facecolor="none", edgecolor="#00AA00", lw=0.8, label="Aperture"),
-                Patch(facecolor="none", edgecolor="#D94F4F", lw=0.8, ls="--", label="Annulus"),
+                Patch(facecolor="none", edgecolor=get_plot_color("aperture_marker"), lw=0.8, label="Aperture"),
+                Patch(facecolor="none", edgecolor=get_plot_color("fit"), lw=0.8, ls="--", label="Annulus"),
             ],
             loc="upper center",
             bbox_to_anchor=(0.5, 1.0),
@@ -2563,11 +2565,22 @@ class Aperture:
         mask: np.ndarray = None,
     ):
         """
-        Data-driven selection of the optimal aperture radius.
+        Data-driven selection of the aperture radius by encircled energy.
+
+        This is an EE convention, not an S/N optimum: the delivered radius
+        is where the median normalized curve of growth reaches
+        ``aperture_norm_factor`` (default 0.95) of the flux inside
+        ``max_radius`` (3.5 FWHM).  For a sky-limited point source the
+        S/N-maximizing radius is smaller (~0.7-1 FWHM); the EE convention
+        trades S/N for a small, stable aperture correction.  A per-frame
+        diagnostic logs the S/N-optimal radius for a representative faint
+        star.  The EE fractions are tunable via ``optimum_radius_ee_frac``
+        and ``optimum_radius_vet_ee_frac``.
 
         Selection logic
         ---------------
-        1. Per-source optimum radii via CoG + SNR guard.
+        1. Per-source radii at ``norm_factor`` EE via CoG + SNR guard
+           (vetting statistics only; not the delivered radius).
         2. Preliminary global radius = sigma-clipped median of per-source radii.
         3. Concentration gate: require a minimum enclosed-flux fraction at a
            fixed core radius (default 1.7 * FWHM) to reject very broad sources.
@@ -2579,7 +2592,9 @@ class Aperture:
            CoG is normalized 0->1 at aperture radius = max_radius (default 3.5 FWHM).
         5. Final global radius = sigma-clipped median of stable sources.
         6. Tail check w.r.t. final optimum (min_tail_flux / max_tail_excess).
-        7. Optional EE model refinement at *aperture_norm_factor*.
+        7. EE refinement: delivered radius = radius at *aperture_norm_factor*
+           of the median profile (empirical PCHIP, or analytic Moffat
+           inversion when ``optimum_radius_use_moffat_cog``).
         8. optimum_scale = ceil(optimum_radius * fwhm) + 0.5
 
         Returns
@@ -2598,6 +2613,21 @@ class Aperture:
                     f"{phot_cfg.get(key)!r}"
                 )
             return max(lo, min(hi, v))
+
+        # Config overrides for the EE fractions and vetting tolerances; the
+        # signature defaults only apply when no config key is present.
+        norm_factor = _cfg("optimum_radius_vet_ee_frac", norm_factor, 0.3, 0.98)
+        aperture_norm_factor = _cfg(
+            "optimum_radius_ee_frac", aperture_norm_factor, 0.5, 0.995
+        )
+        max_radius = _cfg("optimum_radius_max_radius_fwhm", max_radius, 1.5, 10.0)
+        sigma = _cfg("optimum_radius_sigma_clip", sigma, 1.0, 50.0)
+        max_tail_excess = _cfg(
+            "optimum_radius_max_tail_excess", max_tail_excess, 0.05, 5.0
+        )
+        min_tail_flux = _cfg(
+            "optimum_radius_min_tail_flux", min_tail_flux, 0.0, 1.0
+        )
 
         if not {"x_pix", "y_pix"}.issubset(sources.columns):
             raise ValueError(
@@ -2840,11 +2870,26 @@ class Aperture:
             tail_excess_limit = max(max_tail_excess, adaptive_tail_excess)
         else:
             tail_excess_limit = max_tail_excess
+        if tail_excess_limit > max_tail_excess:
+            # The tolerance followed the field's own contamination level, so
+            # the excess vetting self-disabled - say so in the log rather
+            # than letting the relaxed ensemble pass silently.
+            logger.warning(
+                "Optimum-radius tail-excess vetting relaxed to %.2f "
+                "(configured %.2f): the field's CoG tails are broadly "
+                "contaminated and the selected ensemble may carry residual "
+                "neighbour light.",
+                tail_excess_limit,
+                max_tail_excess,
+            )
 
         for idx in range(len(sources)):
             te = float(sources.at[idx, "tail_excess_global"])
             ms = float(sources.at[idx, "mean_slope"])
-            if np.isfinite(te) and np.isfinite(ms) and ms > 0 and te <= tail_excess_limit:
+            # ms ~ -0.1 tolerance: a converged-but-noisy profile should not be
+            # vetoed for a marginally non-positive inner slope; a genuinely
+            # declining CoG (masking/oversubtraction) is still rejected.
+            if np.isfinite(te) and np.isfinite(ms) and ms > -0.1 and te <= tail_excess_limit:
                 sources.at[idx, "stable_beyond_global"] = True
 
         stable_mask = sources["stable_beyond_global"].values & np.isfinite(
@@ -3049,6 +3094,20 @@ class Aperture:
                 # Keep this permissive to avoid excluding broad stars.
                 adaptive_min_tail = float(np.nanpercentile(np.asarray(tail_min_vals, float), 5) - 0.1)
                 min_tail_flux_final = min(min_tail_flux, adaptive_min_tail)
+            if (
+                tail_excess_limit_final > max_tail_excess
+                or min_tail_flux_final < min_tail_flux
+            ):
+                logger.warning(
+                    "Final tail-screen tolerances relaxed to the field "
+                    "distribution (tail_excess %.2f > %.2f, min_tail_flux "
+                    "%.2f < %.2f): CoG vetting is partially self-disabled "
+                    "on this field.",
+                    tail_excess_limit_final,
+                    max_tail_excess,
+                    min_tail_flux_final,
+                    min_tail_flux,
+                )
             # Outer tail should be flat/negligible (no bright source contamination).
             outer_std_max = _cfg("optimum_radius_outer_std_max", 0.05, 0.005, 1.0)
             outer_slope_abs_max = _cfg(
@@ -3153,7 +3212,7 @@ class Aperture:
                         )
 
         # ---- Optional EE model refinement ----------------------------------
-        fine_r, fine_profile = None, None
+        fine_r, fine_profile, mean_profile = None, None, None
         good_profiles = np.array(
             [profiles_map[i] for i in final_indices if i in profiles_map], dtype=float
         )
@@ -3198,22 +3257,106 @@ class Aperture:
                     # Refine optimum radius from smoothed profile.  np.interp
                     # silently returns fine_r[-1] if the profile never reaches
                     # aperture_norm_factor -- detect that and warn.
-                    r_target_pix = np.interp(aperture_norm_factor, fine_profile, fine_r)
-                    if (
-                        float(np.nanmax(fine_profile)) < aperture_norm_factor
-                    ):
-                        logger.warning(
-                            "Median CoG never reaches %.0f%% encircled flux "
-                            "(max=%.3f); optimum radius saturated at the search "
-                            "limit (%.2f FWHM).",
-                            100.0 * aperture_norm_factor,
-                            float(np.nanmax(fine_profile)),
-                            float(radii[-1] / fwhm),
+                    if use_moffat_cog:
+                        # Invert the analytic Moffat EE at the delivered
+                        # fraction so the Moffat path is internally
+                        # consistent: the empirical per-star radii are
+                        # vetting statistics only and must not leak into the
+                        # delivered radius under this flag.
+                        _b = max(float(moffat_beta), 1.01)
+                        _alpha = float(fwhm) / (
+                            2.0 * np.sqrt(2.0 ** (1.0 / _b) - 1.0)
                         )
+                        _ee = float(
+                            np.clip(aperture_norm_factor, 1e-6, 1 - 1e-6)
+                        )
+                        with np.errstate(over="ignore", invalid="ignore"):
+                            r_target_pix = _alpha * np.sqrt(
+                                (1.0 - _ee) ** (1.0 / (1.0 - _b)) - 1.0
+                            )
+                    else:
+                        r_target_pix = np.interp(
+                            aperture_norm_factor, fine_profile, fine_r
+                        )
+                        if (
+                            fine_profile is not None
+                            and float(np.nanmax(fine_profile)) < aperture_norm_factor
+                        ):
+                            logger.warning(
+                                "Median CoG never reaches %.0f%% encircled flux "
+                                "(max=%.3f); optimum radius saturated at the search "
+                                "limit (%.2f FWHM).",
+                                100.0 * aperture_norm_factor,
+                                float(np.nanmax(fine_profile)),
+                                float(radii[-1] / fwhm),
+                            )
                     if np.isfinite(r_target_pix) and r_target_pix > 0:
                         optimum_radius = float(r_target_pix / fwhm)
             except Exception as exc:
                 log_warning_from_exception(logger, "EE model fit failed", exc)
+
+        # ---- S/N diagnostic -------------------------------------------------
+        # The delivered radius is an EE convention, not an S/N optimum.  Put
+        # the trade on record: report where the sky-limited S/N maximum sits
+        # for a representative faint field star (25th-percentile flux) and
+        # what fraction of peak S/N the delivered radius keeps.  Needs the
+        # propagated error map and per-source fluxes; skipped quietly when
+        # either is unavailable.
+        try:
+            if (
+                mean_profile is not None
+                and background_rms is not None
+                and "flux_AP" in sources.columns
+            ):
+                _expt = float(self.input_yaml.get("exposure_time") or np.nan)
+                _sky_e = (
+                    float(np.nanmedian(np.asarray(background_rms, dtype=float)))
+                    * gain
+                )
+                _f = np.asarray(sources["flux_AP"], dtype=float)
+                _f = _f[np.isfinite(_f) & (_f > 0)]
+                if (
+                    np.isfinite(_expt)
+                    and _expt > 0
+                    and np.isfinite(_sky_e)
+                    and _sky_e > 0
+                    and _f.size >= 3
+                ):
+                    # flux_AP is an e-/s rate; convert to electrons.
+                    _f_e = float(np.nanpercentile(_f, 25)) * _expt
+                    _r_px = np.asarray(radii, dtype=float)
+                    _e_r = np.asarray(mean_profile, dtype=float)
+                    _ok = np.isfinite(_e_r) & np.isfinite(_r_px) & (_r_px > 0)
+                    if _ok.sum() >= 5:
+                        _e_r = np.maximum.accumulate(_e_r[_ok])
+                        _r_px = _r_px[_ok]
+                        _area = np.pi * _r_px**2
+                        # Annulus-estimator noise follows the measure()
+                        # convention: SE(bkg)*area with ~4x aperture area
+                        # of annulus pixels.
+                        _n_ann = np.maximum(4.0 * _area, 10.0)
+                        _ann_var = (
+                            1.2533 * _sky_e * _area / np.sqrt(_n_ann)
+                        ) ** 2
+                        _var = _e_r * _f_e + _area * _sky_e**2 + _ann_var
+                        _snr = _e_r * _f_e / np.sqrt(np.maximum(_var, 1e-30))
+                        _i_opt = int(np.nanargmax(_snr))
+                        _snr_del = float(
+                            np.interp(optimum_radius * fwhm, _r_px, _snr)
+                        )
+                        _ratio = _snr_del / max(float(_snr[_i_opt]), 1e-30)
+                        logger.info(
+                            "Aperture S/N check (25th-percentile field star, "
+                            "sky-limited): S/N-optimal radius %.2f FWHM "
+                            "(EE %.0f%%) vs delivered %.2f FWHM "
+                            "(keeps %.0f%% of peak S/N).",
+                            float(_r_px[_i_opt] / fwhm),
+                            100.0 * float(_e_r[_i_opt]),
+                            float(optimum_radius),
+                            100.0 * _ratio,
+                        )
+        except Exception as exc:
+            logger.debug("Aperture S/N diagnostic failed: %s", exc)
 
         # ---- Optimum scale -------------------------------------------------
         # optimum_radius is in FWHM units; convert to pixels before adding a
@@ -3249,9 +3392,9 @@ class Aperture:
             for idx, prof in profiles_map.items():
                 in_kept = idx in kept_set
                 if in_kept:
-                    ax1.step(radii / fwhm, prof, color=get_plot_color("hist_primary"), alpha=0.6, lw=0.8, where="mid")
+                    ax1.plot(radii / fwhm, prof, color=get_plot_color("hist_primary"), alpha=0.6, lw=0.8)
                 else:
-                    ax1.step(radii / fwhm, prof, color=get_plot_color("error_bar"), alpha=0.3, lw=0.5, where="mid")
+                    ax1.plot(radii / fwhm, prof, color=get_plot_color("error_bar"), alpha=0.3, lw=0.5)
 
             if fine_r is not None:
                 ax1.plot(fine_r / fwhm, fine_profile, ls="--", color="black")
@@ -3405,7 +3548,36 @@ class Aperture:
             raise ValueError(f"Invalid ap_size={ap_size}; expected finite and >0.")
 
         gain = resolve_gain_e_per_adu(None, self.input_yaml)
+        phot_cfg = self.input_yaml.get("photometry", {}) or {}
+        max_radius = float(
+            phot_cfg.get("aperture_correction_max_radius_fwhm", max_radius)
+        )
+        n_samples = int(
+            phot_cfg.get("aperture_correction_n_samples", n_samples)
+        )
         radii = np.arange(0.05, max_radius, 0.1) * fwhm
+        # Annulus geometry used for the per-star local-sky subtraction, made
+        # identical to Aperture.measure() so the measured EE fraction refers
+        # to the delivered (annulus-subtracted) flux scale, not raw sums.
+        # measure() widens sparse annuli to annulus_min_pixels; the same
+        # rule applies here.
+        crowded_field = bool(phot_cfg.get("crowded_field", False))
+        if crowded_field:
+            _gap_f = float(phot_cfg.get("annulus_gap_fwhm", 0.5))
+            _wid_f = float(phot_cfg.get("annulus_width_fwhm", 1.5))
+        else:
+            _gap_f = float(phot_cfg.get("annulus_gap_fwhm", 0.75))
+            _wid_f = float(phot_cfg.get("annulus_width_fwhm", 2.0))
+        _ann_in = float(np.ceil(ap_size + _gap_f * fwhm))
+        _ann_out = float(np.ceil(_ann_in + _wid_f * fwhm))
+        _ann_min_pix = int(phot_cfg.get("annulus_min_pixels", 20))
+        if np.pi * (_ann_out**2 - _ann_in**2) < _ann_min_pix:
+            _ann_out = float(
+                np.ceil(np.sqrt(_ann_in**2 + _ann_min_pix / np.pi) + 1)
+            )
+        _enforce_nn = bool(
+            phot_cfg.get("enforce_nonnegative_local_background", False)
+        )
         if background_rms is not None:
             # Replace NaN values (chip gaps) with median of finite values.
             _bkg_rms = np.asarray(background_rms, dtype=float)
@@ -3483,6 +3655,37 @@ class Aperture:
                     row["y_pix"],
                     float(radii[-1]),
                 )
+                # Subtract the local annulus median exactly as
+                # Aperture.measure() does, so the EE fraction refers to the
+                # delivered (annulus-subtracted) flux scale.  Wing light
+                # inside the annulus inflates the sky median; folding that
+                # into the CoG keeps the correction consistent with the
+                # fluxes it bridges.  Falls back to the raw cutout when the
+                # annulus is unusable.
+                try:
+                    _ann = CircularAnnulus(xycen, _ann_in, _ann_out)
+                    _am = _ann.to_mask(method="center")
+                    _avals = np.asarray(
+                        _am.cutout(sub_image), dtype=float
+                    )
+                    if sub_mask is not None:
+                        _mvals = np.asarray(
+                            _am.cutout(sub_mask), dtype=float
+                        )
+                        _avals[_mvals.astype(bool)] = np.nan
+                    _avals = _avals[np.isfinite(_avals) & (_avals != 0.0)]
+                    if _avals.size >= 10:
+                        _clip = sigma_clip(
+                            _avals, sigma=4.0, maxiters=3, masked=False
+                        )
+                        if _clip.size >= 10:
+                            _avals = _clip
+                        _bkg = float(np.median(_avals))
+                        if _enforce_nn:
+                            _bkg = max(_bkg, 0.0)
+                        sub_image = sub_image - _bkg
+                except Exception:
+                    pass
                 cog = CurveOfGrowth(
                     sub_image,
                     xycen,
@@ -3498,7 +3701,14 @@ class Aperture:
                 if not (cog.radii[0] <= ap_size <= cog.radii[-1]):
                     n_out_of_range += 1
                     continue
-                frac = np.interp(ap_size, cog.radii, cog.profile)
+                # A CoG is physically non-decreasing; enforce monotonicity on
+                # the finite bins so a noise dip or masked bin at ap_size
+                # cannot perturb the enclosed fraction for this star.
+                _fin = np.isfinite(cog.profile)
+                if _fin.sum() < 2:
+                    continue
+                _pmono = np.maximum.accumulate(cog.profile[_fin])
+                frac = np.interp(ap_size, cog.radii[_fin], _pmono)
                 if 0 < frac <= 1:
                     corrections.append(-2.5 * np.log10(1.0 / frac))
                     # Per-star correction error from the normalized profile
@@ -3507,7 +3717,9 @@ class Aperture:
                     frac_err = (
                         float(
                             np.interp(
-                                ap_size, cog.radii, cog.profile_error
+                                ap_size,
+                                cog.radii[_fin],
+                                np.asarray(cog.profile_error)[_fin],
                             )
                         )
                         if error is not None
