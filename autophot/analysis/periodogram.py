@@ -22,6 +22,7 @@ import pandas as pd
 from ..core.plotting_utils import (
     apply_autophot_mplstyle,
     get_plot_ext,
+    interactive_display_allowed,
     ransac_savefig,
 )
 
@@ -294,7 +295,8 @@ def plot_periodogram(
     """Two-panel product: periodogram and light curve phased at the top peak."""
     import matplotlib.pyplot as plt
 
-    plt.switch_backend("agg")
+    if not interactive_display_allowed():
+        plt.switch_backend("agg")
     apply_autophot_mplstyle()
     fig, axes = plt.subplots(
         2, 1, figsize=(8, 6), sharex=False, gridspec_kw={"hspace": 0.35}
