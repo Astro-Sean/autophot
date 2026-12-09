@@ -2153,7 +2153,17 @@ class TestMatchedFilterDetectionProb:
 
         nd = NDData(data=np.zeros((101, 101)))
 
-        def fake_statistic(ndimage, epsf_model, x, y, half_box, inverted=False):
+        def fake_statistic(
+            ndimage,
+            epsf_model,
+            x,
+            y,
+            half_box,
+            inverted=False,
+            return_diagnostics=False,
+        ):
+            if return_diagnostics:
+                return 1.0, 9.0, 81.0, 8.0, 1.0
             return 1.0, 9.0, 81.0
 
         monkeypatch.setattr(
