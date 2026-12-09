@@ -1641,6 +1641,15 @@ def run_sfft() -> Optional[int]:
     _target_xy = parse_xy_list(getattr(args, "target_xy", "[]"))
     if _target_xy is not None:
         _target_xy = _target_xy.reshape(-1, 2)[:1]
+        _tgt_fin = np.isfinite(_target_xy).all(axis=1)
+        if not _tgt_fin.all():
+            log_warning(
+                "-target_xy contained non-finite coordinate(s); dropped - "
+                "target-exclusion verification is unavailable for this run."
+            )
+            _target_xy = _target_xy[_tgt_fin]
+        if _target_xy.size == 0:
+            _target_xy = None
 
     # SFFT's XY_PriorSelect and XY_PriorBan expect 1-based FITS pixel coordinates
     # (SExtractor convention).  masked_sources are already converted to 1-based in
