@@ -49,7 +49,7 @@ _INJ_CTX: dict = {}
 
 def _injection_init_shared(
     cutout, oversampling, epsf_model, input_yaml, background_rms,
-    snr_limit, beta_n, recovery_method,
+    snr_limit, beta_n, recovery_method, mf_ctx=None,
 ):
     """ProcessPoolExecutor initializer: stash trial-invariant state per worker."""
     _INJ_CTX.update(
@@ -61,6 +61,7 @@ def _injection_init_shared(
         snr_limit=snr_limit,
         beta_n=beta_n,
         recovery_method=recovery_method,
+        mf_ctx=mf_ctx,
     )
 
 
@@ -68,22 +69,28 @@ def _injection_worker_shared(pos_and_flux):
     """Pool entry point: (x, y, F_amp[, expected_flux, seed]) per task."""
     x_inj, y_inj, F_amp = pos_and_flux[:3]
     extra = tuple(pos_and_flux[3:])
-    return _injection_worker(
-        (
-            x_inj,
-            y_inj,
-            F_amp,
-            _INJ_CTX["cutout"],
-            _INJ_CTX["oversampling"],
-            _INJ_CTX["epsf_model"],
-            _INJ_CTX["input_yaml"],
-            _INJ_CTX["background_rms"],
-            _INJ_CTX["snr_limit"],
-            _INJ_CTX["beta_n"],
-            _INJ_CTX["recovery_method"],
-        )
-        + extra
-    )
+    args = (
+        x_inj,
+        y_inj,
+        F_amp,
+        _INJ_CTX["cutout"],
+        _INJ_CTX["oversampling"],
+        _INJ_CTX["epsf_model"],
+        _INJ_CTX["input_yaml"],
+        _INJ_CTX["background_rms"],
+        _INJ_CTX["snr_limit"],
+        _INJ_CTX["beta_n"],
+        _INJ_CTX["recovery_method"],
+    ) + extra
+    # Pad the optional (expected_flux, seed) tail so the shared MF-map
+    # context lands at its fixed slot -- defaults reproduce the
+    # missing-field semantics of _injection_worker.
+    if len(args) <= 13:
+        if len(args) < 13:
+            _pad = (float(F_amp), None)
+            args = args + _pad[len(args) - 11 : 2]
+        args = args + (_INJ_CTX.get("mf_ctx"),)
+    return _injection_worker(args)
 
 
 def _wls_psf_flux(data, psf1, var, min_pix: int = 10):
@@ -493,8 +500,9 @@ def _recovered_detection_flags(
 
     ``gates`` is the per-trial list of gate extras returned by
     ``_injection_worker`` (``snr``, ``snr_ap``, ``flux_psf``, ``flux_ap``,
-    ``chi2``).  When ``gates`` or ``phot_cfg`` is None the legacy S/N-only
-    gate is applied (kept for callers that never stored extras).
+    ``chi2``, ``flux_err_stat``, ``flux_err_sys``).  When ``gates`` or
+    ``phot_cfg`` is None the legacy S/N-only gate is applied (kept for
+    callers that never stored extras).
     """
     flux = np.asarray(flux, dtype=float)
     err = np.asarray(err, dtype=float)
@@ -547,6 +555,19 @@ def _recovered_detection_flags(
             "flux_ap": g.get("flux_ap", np.nan),
             "reduced_chi2": g.get("chi2", np.nan),
         }
+        # MF-map statistics stored by the worker: the map legs of
+        # decide_detection see the same fields as the fresh trial.
+        for _mk in (
+            "mf_map_snr",
+            "mf_map_pfalse",
+            "mf_map_nvalid",
+            "mf_map_neff",
+            "mf_map_zcal",
+            "mf_map_pfalse_lo",
+            "mf_map_pfalse_hi",
+        ):
+            if _mk in g:
+                det_out[_mk] = g[_mk]
         inverted = not bool(lim_cfg.get("recovery_require_positive_flux", True))
         try:
             flags[i] = bool(
@@ -561,6 +582,25 @@ def _recovered_detection_flags(
         except Exception:
             flags[i] = False
     return np.asarray(flags, dtype=bool)
+
+
+def _scale_error_with_systematics(total_err, stat_err, scale: float):
+    """Scale only the exercised statistical component of a mixed error.
+
+    ``total_err`` may already contain systematic terms (for example an
+    uncorrected subtraction flux scale).  ``stat_err`` is the component the
+    injection trial actually exercised.  The returned error is
+
+        sqrt((stat_err * scale)^2 + max(total_err^2 - stat_err^2, 0)).
+
+    This preserves the systematic term instead of multiplying it by the
+    statistical calibration factor.
+    """
+    total = np.asarray(total_err, dtype=float)
+    stat = np.asarray(stat_err, dtype=float)
+    sys_var = np.clip(total**2 - stat**2, 0.0, None)
+    out = np.sqrt(stat**2 * float(scale) ** 2 + sys_var)
+    return np.where(np.isfinite(total) & np.isfinite(stat), out, total)
 
 
 def _recovery_systematic_flux_err(input_yaml: dict, flux: float) -> float:
@@ -790,6 +830,106 @@ def _analytic_depth_at_target(
         return np.nan
 
 
+def _trial_mf_stats(
+    z_frame,
+    stamp,
+    stamp_offset,
+    rms,
+    kernel,
+    x_eval,
+    y_eval,
+    *,
+    r_in,
+    r_out,
+    mask=None,
+    edge=0,
+    min_valid=50,
+    scan_radius=0.0,
+    resel_area=1.0,
+):
+    """Matched-filter scan-map statistics for one injection trial.
+
+    The MF scan statistic is linear in the data: the trial image is
+    ``frame + stamp``, so the trial significance map is
+    ``z_frame + z_stamp``.  ``z_stamp`` is the injected stamp's own
+    matched-filter map, evaluated on the enlarged map cutout by the same
+    ``matched_filter_snr_map`` used in production -- identical kernel
+    normalisation, inverse-variance weighting, and reduced-support
+    handling -- so the stamp's kernel-smeared wings enter the null
+    annulus exactly as a real source's would.
+
+    Parameters
+    ----------
+    z_frame      : (Ny, Nx) enlarged cutout of the frame's MF map.
+    stamp        : (ny, nx) injected stamp in *image-cutout* pixel
+                   coordinates (``psf_img``; zero at masked pixels).
+    stamp_offset : (dx, dy) shift mapping image-cutout pixels onto the
+                   map-cutout grid (integer-valued in practice: both
+                   cutouts share the same full-frame centre).
+    rms          : enlarged RMS cutout matching ``z_frame``, a positive
+                   scalar fallback, or None (no weights -> no stats).
+    kernel       : raw matched-filter kernel (sum-normalised internally,
+                   as ``matched_filter_snr_map`` does).
+    x_eval, y_eval : evaluation position in *map-cutout* coordinates
+                   (the position the trial flux was recovered at).
+    r_in, r_out, mask, edge, min_valid, scan_radius, resel_area :
+        forwarded to ``map_target_stats`` with production semantics.
+
+    Returns
+    -------
+    dict or None
+        The ``map_target_stats`` result, or None when the stamp's z
+        contribution cannot be formed (degenerate kernel, missing/shape-
+        mismatched weights, stamp outside the map cutout).
+    """
+    from ..photometry.mf_map import map_target_stats, matched_filter_snr_map
+
+    zf = np.asarray(z_frame, dtype=np.float64)
+    st = np.asarray(stamp, dtype=np.float64)
+    if zf.ndim != 2 or st.ndim != 2:
+        return None
+    ny_m, nx_m = zf.shape
+    dx_i = int(round(float(stamp_offset[0])))
+    dy_i = int(round(float(stamp_offset[1])))
+    y0 = max(0, dy_i)
+    x0 = max(0, dx_i)
+    y1 = min(ny_m, dy_i + st.shape[0])
+    x1 = min(nx_m, dx_i + st.shape[1])
+    if y1 <= y0 or x1 <= x0:
+        return None
+    placed = np.zeros_like(zf)
+    sub = st[y0 - dy_i : y1 - dy_i, x0 - dx_i : x1 - dx_i]
+    placed[y0:y1, x0:x1] = np.where(np.isfinite(sub), sub, 0.0)
+    if rms is None:
+        return None
+    s = np.asarray(rms, dtype=np.float64)
+    if s.ndim == 0:
+        sig = float(s)
+        if not (np.isfinite(sig) and sig > 0):
+            return None
+        s_use = sig
+    elif s.shape != zf.shape:
+        return None
+    else:
+        s_use = s
+    z_stamp, _amp_stamp, _kh_stamp = matched_filter_snr_map(
+        placed, s_use, kernel
+    )
+    z_trial = zf + np.asarray(z_stamp, dtype=np.float64)
+    return map_target_stats(
+        z_trial,
+        x_eval,
+        y_eval,
+        r_in=r_in,
+        r_out=r_out,
+        mask=mask,
+        edge=edge,
+        min_valid=min_valid,
+        scan_radius=scan_radius,
+        resel_area=resel_area,
+    )
+
+
 def _injection_worker(args):
     """
     Inject a scaled PSF at a jittered position and attempt recovery.
@@ -800,11 +940,16 @@ def _injection_worker(args):
         (x_inj, y_inj, F_amp, cutout, oversampling,
          epsf_model, input_yaml, background_rms,
          snr_limit, beta_n, recovery_method)
-        Optionally followed by (expected_recovered_flux, seed):
+        Optionally followed by (expected_recovered_flux, seed, mf_ctx):
         ``expected_recovered_flux`` is the recovered quantity the flux-ratio
         gate compares against (the model amplitude for PSF/EMCEE, the
         aperture rate in e-/s for AP); ``seed`` drives the per-task source
-        Poisson draw and keeps trials reproducible.
+        Poisson draw and keeps trials reproducible.  ``mf_ctx`` is the
+        trial-invariant matched-filter map context dict built by
+        ``get_injected_limit`` (enlarged z-map/RMS/mask cutouts, kernel,
+        image->map coordinate offsets, annulus/scans parameters); when
+        present the trial also exercises the shared gate's matched-filter
+        map rescue leg and map-FAP veto (see ``_trial_mf_stats``).
 
     Returns
     -------
@@ -828,9 +973,13 @@ def _injection_worker(args):
         recovery_method,
     ) = args[:11]
     # Trailing optional fields: expected recovered flux (unit-consistent
-    # gate reference) and a per-task RNG seed for the source Poisson draw.
+    # gate reference), a per-task RNG seed for the source Poisson draw,
+    # and the shared MF-map context (None when no frame map exists).
     expected_flux = float(args[11]) if len(args) > 11 else float(F_amp)
     seed = args[12] if len(args) > 12 else None
+    mf_ctx = args[13] if len(args) > 13 else None
+    if not isinstance(mf_ctx, dict):
+        mf_ctx = None
 
     try:
         ny, nx = cutout.shape
@@ -960,6 +1109,11 @@ def _injection_worker(args):
         flux_hat = np.nan
         flux_err = np.nan
         chi2_hat = np.nan
+        # Position the flux is recovered at (image-cutout coords): the
+        # injected position unless a centroid search/MCMC refit moves it.
+        # The MF-map trial statistics are evaluated at this position.
+        rec_x = float(x_inj)
+        rec_y = float(y_inj)
         # Aperture S/N and the empirical correlated-noise factor from the
         # same Aperture.measure call that gates AP recovery: the shared
         # detection gate needs the real AP fields (not aliases of the PSF
@@ -1066,6 +1220,8 @@ def _injection_worker(args):
                         offs = np.arange(-search_r, search_r + 0.5 * search_step,
                                          search_step)
                         best_snr = snr_val if np.isfinite(snr_val) else -np.inf
+                        best_dx = 0.0
+                        best_dy = 0.0
                         for dx in offs:
                             for dy in offs:
                                 try:
@@ -1080,12 +1236,16 @@ def _injection_worker(args):
                                         s_d = fh / fe
                                         if s_d > best_snr:
                                             best_snr = s_d
+                                            best_dx = float(dx)
+                                            best_dy = float(dy)
                                             flux_hat, flux_err = fh, fe
                                             chi2_hat = c2
                                 except Exception:
                                     continue
                         if np.isfinite(best_snr):
                             snr_val = best_snr
+                            rec_x = x0i + best_dx
+                            rec_y = y0i + best_dy
                 # Correlated-noise correction: the WLS variance assumes
                 # independent pixels.  The pipeline's empirical noise factor
                 # (measured from empty-aperture scatter on this image) already
@@ -1095,6 +1255,23 @@ def _injection_worker(args):
                     flux_err = float(flux_err) * noise_factor_ap
                     if np.isfinite(flux_hat):
                         snr_val = float(flux_hat) / flux_err
+                # Mirror the production error scaling (psf.py): the formal
+                # error is multiplied by sqrt(max(reduced_chi2, 1)) clipped
+                # to [1, 10] before the detection S/N is formed.  Without it
+                # the trial gate is optimistic exactly where the fit
+                # mismatch is already visible in chi2.
+                if (
+                    np.isfinite(chi2_hat)
+                    and np.isfinite(flux_err)
+                    and flux_err > 0
+                ):
+                    _chi2_sc = float(
+                        np.clip(np.sqrt(max(chi2_hat, 1.0)), 1.0, 10.0)
+                    )
+                    if _chi2_sc > 1.0:
+                        flux_err = float(flux_err) * _chi2_sc
+                        if np.isfinite(flux_hat):
+                            snr_val = float(flux_hat) / flux_err
             except Exception:
                 snr_val = np.nan
                 flux_err = np.nan
@@ -1170,6 +1347,14 @@ def _injection_worker(args):
                     i_flux = pnames.index("flux")
                     flux_hat = float(fitted.parameters[i_flux])
                     flux_err = float(getattr(fitted, "stds", np.full_like(fitted.parameters, np.nan))[i_flux])
+                    # Fitted centroid (stamp-local -> image-cutout coords)
+                    # when the model carries position parameters.
+                    if "x_0" in pnames and "y_0" in pnames:
+                        _fx0 = float(fitted.parameters[pnames.index("x_0")])
+                        _fy0 = float(fitted.parameters[pnames.index("y_0")])
+                        if np.isfinite(_fx0) and np.isfinite(_fy0):
+                            rec_x = float(x1) + _fx0
+                            rec_y = float(y1) + _fy0
                     # Same correlated-noise correction as the PSF path: the
                     # posterior width assumes independent pixel noise.
                     if (
@@ -1178,6 +1363,47 @@ def _injection_worker(args):
                         and noise_factor_ap > 1.0
                     ):
                         flux_err = float(flux_err) * noise_factor_ap
+                    # Reduced chi2 on the stamp: production scales the formal
+                    # error by clip(sqrt(max(chi2,1)), 1, 10) and the shared
+                    # detection gate vets on chi2 - both are missing without
+                    # this.  Evaluate the fitted model and reduce
+                    # sum(resid^2/var)/dof over finite pixels.
+                    try:
+                        _mod = np.asarray(fitted(gx, gy), float)
+                        _resid = stamp - _mod
+                        _vv = (
+                            rms_stamp**2
+                            if rms_stamp is not None
+                            else np.full(stamp.shape, np.nanvar(stamp))
+                        )
+                        # Match the WLS-path variance model: sky/read noise
+                        # plus the source Poisson term in image units.
+                        _g = resolve_gain_e_per_adu(None, input_yaml)
+                        if np.isfinite(_g) and _g > 0:
+                            _vv = _vv + np.maximum(_mod, 0.0) / float(_g)
+                        _okc = (
+                            np.isfinite(_resid)
+                            & np.isfinite(_vv)
+                            & (_vv > 0)
+                        )
+                        _dof = int(np.count_nonzero(_okc)) - len(
+                            fitted.parameters
+                        )
+                        if _dof > 0 and int(np.count_nonzero(_okc)) >= 10:
+                            chi2_hat = float(
+                                np.sum(_resid[_okc] ** 2 / _vv[_ok]) / _dof
+                            )
+                            _chi2_sc = float(
+                                np.clip(np.sqrt(max(chi2_hat, 1.0)), 1.0, 10.0)
+                            )
+                            if (
+                                _chi2_sc > 1.0
+                                and np.isfinite(flux_err)
+                                and flux_err > 0
+                            ):
+                                flux_err = float(flux_err) * _chi2_sc
+                    except Exception:
+                        pass
                     if np.isfinite(flux_hat) and np.isfinite(flux_err) and flux_err > 0:
                         snr_val = float(flux_hat) / flux_err  # signed, consistent with PSF path
                 except Exception:
@@ -1230,6 +1456,7 @@ def _injection_worker(args):
         # it injected trials clear the S/N gate more easily than a real source
         # of the same brightness and the limit reads deeper than the pipeline
         # can actually detect.
+        _recovered_flux_err_stat = recovered_flux_err
         _sys_err = _recovery_systematic_flux_err(input_yaml, recovered_flux)
         if (
             np.isfinite(_sys_err)
@@ -1261,8 +1488,14 @@ def _injection_worker(args):
                 and _sys_ap > 0
             ):
                 snr_ap = float(flux_ap) / float(np.hypot(_fae, _sys_ap))
-        except Exception:
-            pass
+        except Exception as _ap_sys_exc:
+            # If the AP systematic fold fails, the AP-rescue gate sees a
+            # smaller error than production applies -> optimistic rescues.
+            # Log rather than swallow so the asymmetry is diagnosable.
+            logger.debug(
+                "AP systematic-error fold skipped for injected trial: %s",
+                _ap_sys_exc,
+            )
 
         use_absolute_snr = bool(lim_cfg_det.get("recovery_use_absolute_snr", False))
         require_positive_flux = bool(
@@ -1280,15 +1513,17 @@ def _injection_worker(args):
         #    residuals - so the chi2 veto, the PSF/AP sign-consistency
         #    check, and the AP-SNR rescue branch inside decide_detection
         #    can actually fire in trials instead of being short-circuited
-        #    by aliased fields.  Branches that need image-level products a
-        #    trial cannot produce (mf_snr/prob_detect rescue, empirical
-        #    FAP, centroid separation) still cannot fire here; the net
-        #    direction of that residual gap is bounded, not guaranteed
-        #    conservative (the FAP veto removes marginal production
-        #    detections the trial would count).  Negative-injection
-        #    experiments (recovery_require_positive_flux=false) map onto
-        #    the inverted-fit sign convention, which skips the positive-
-        #    flux criterion.
+        #    by aliased fields.  When the frame carries an MF significance
+        #    map (mf_ctx set below) the map rescue leg and map-FAP veto
+        #    fire in trials too; branches that need products a trial
+        #    still cannot produce (the box mf_snr/prob_detect rescue leg,
+        #    the blank-site empirical FAP, centroid separation) cannot.
+        #    The net direction of that residual gap is bounded, not
+        #    guaranteed conservative (the FAP veto removes marginal
+        #    production detections the trial would count).  Negative-
+        #    injection experiments (recovery_require_positive_flux=false)
+        #    map onto the inverted-fit sign convention, which skips the
+        #    positive-flux criterion.
         _do_ap_only = method == "AP"
         det_output = {
             "snr": np.abs(snr_val) if use_absolute_snr else snr_val,
@@ -1297,6 +1532,78 @@ def _injection_worker(args):
             "flux_ap": flux_ap,
             "reduced_chi2": chi2_hat,
         }
+        # Matched-filter scan-map statistics.  When get_injected_limit was
+        # given the frame's MF significance map, the trial reproduces the
+        # production map measurement so the shared gate's matched-filter
+        # map rescue leg (mf_map_zcal/mf_map_snr + mf_map_pfalse_hi) and
+        # map-FAP veto (mf_map_pfalse_lo) can actually fire instead of
+        # being structurally dead.  The scan statistic is linear in the
+        # data: z_trial = z_frame + z_stamp, evaluated at the position the
+        # flux was recovered at (injection site, or the centroid-search /
+        # MCMC refit position).  Any failure leaves the fields absent --
+        # matching production rows with no map, where the legs cannot fire.
+        if mf_ctx is not None:
+            try:
+                _mf_rms_t = mf_ctx.get("rms")
+                if _mf_rms_t is None:
+                    # No enlarged RMS cutout: fall back to the median rms
+                    # near the injection site (the same role the WLS
+                    # variance fallback plays when no map exists).
+                    _sig_loc = np.nan
+                    if background_rms is not None:
+                        _bh, _bw = np.asarray(background_rms).shape
+                        _hb = 10
+                        _xs = slice(
+                            max(0, int(np.floor(x_inj)) - _hb),
+                            min(_bw, int(np.floor(x_inj)) + _hb + 1),
+                        )
+                        _ys = slice(
+                            max(0, int(np.floor(y_inj)) - _hb),
+                            min(_bh, int(np.floor(y_inj)) + _hb + 1),
+                        )
+                        _loc = np.asarray(
+                            background_rms[_ys, _xs], dtype=float
+                        )
+                        _loc = _loc[np.isfinite(_loc) & (_loc > 0)]
+                        if _loc.size:
+                            _sig_loc = float(np.median(_loc))
+                    if not (np.isfinite(_sig_loc) and _sig_loc > 0):
+                        _sig_loc = biweight_sky_sigma(new_img)
+                    if not (np.isfinite(_sig_loc) and _sig_loc > 0):
+                        _sig_loc = float(np.nanstd(new_img))
+                    _mf_rms_t = _sig_loc
+                _mf_stat = _trial_mf_stats(
+                    mf_ctx["z_frame"],
+                    psf_img,
+                    (mf_ctx["dx"], mf_ctx["dy"]),
+                    _mf_rms_t,
+                    mf_ctx["kernel"],
+                    rec_x + float(mf_ctx["dx"]),
+                    rec_y + float(mf_ctx["dy"]),
+                    r_in=mf_ctx["r_in"],
+                    r_out=mf_ctx["r_out"],
+                    mask=mf_ctx.get("mask"),
+                    edge=int(mf_ctx.get("edge", 0) or 0),
+                    min_valid=int(mf_ctx.get("min_valid", 50) or 50),
+                    scan_radius=float(mf_ctx.get("scan_radius", 0.0) or 0.0),
+                    resel_area=float(mf_ctx.get("resel_area", 1.0) or 1.0),
+                )
+                if _mf_stat is not None:
+                    det_output["mf_map_snr"] = float(_mf_stat["value"])
+                    det_output["mf_map_pfalse"] = float(_mf_stat["p_false"])
+                    det_output["mf_map_nvalid"] = int(_mf_stat["n_valid"])
+                    det_output["mf_map_neff"] = float(_mf_stat["n_eff"])
+                    det_output["mf_map_zcal"] = float(_mf_stat["z_cal"])
+                    det_output["mf_map_pfalse_lo"] = float(
+                        _mf_stat["pfalse_lo"]
+                    )
+                    det_output["mf_map_pfalse_hi"] = float(
+                        _mf_stat["pfalse_hi"]
+                    )
+            except Exception as _mf_exc:
+                logging.getLogger(__name__.rsplit(".", 1)[-1]).debug(
+                    "MF-map trial statistics failed: %s", _mf_exc
+                )
         det_shared = decide_detection(
             det_output,
             input_yaml.get("photometry") or {},
@@ -1340,8 +1647,24 @@ def _injection_worker(args):
             "snr_ap": det_output["snr_ap"],
             "flux_psf": det_output["flux_psf"],
             "flux_ap": det_output["flux_ap"],
+            "flux_err_stat": _recovered_flux_err_stat,
+            "flux_err_sys": _sys_err,
             "chi2": det_output["reduced_chi2"],
         }
+        # Carry the MF-map statistics so re-gating under a rescaled error
+        # (_recovered_detection_flags) sees the same map legs the fresh
+        # decide_detection call did.
+        for _mk in (
+            "mf_map_snr",
+            "mf_map_pfalse",
+            "mf_map_nvalid",
+            "mf_map_neff",
+            "mf_map_zcal",
+            "mf_map_pfalse_lo",
+            "mf_map_pfalse_hi",
+        ):
+            if _mk in det_output:
+                gate_extras[_mk] = det_output[_mk]
         return detected, beta_p, recovered_flux, recovered_flux_err, None, gate_extras
 
     except Exception as exc:
@@ -1516,6 +1839,10 @@ class Limits:
         target_flux: float | None = None,
         target_flux_err: float | None = None,
         target_snr: float | None = None,
+        mf_map=None,
+        mf_map_kernel=None,
+        mf_map_resel_area: float = 1.0,
+        mf_map_edge: int = 0,
     ) -> float:
         """
         Bracket-and-bisect search for the limiting magnitude by injecting
@@ -1558,11 +1885,14 @@ class Limits:
                           ``limiting_magnitude.inject_at_target``; a True
                           value also requires the config to allow it.
         primed_trials   : optional {mag_key: (expected_flux, fluxes, errs,
-                          gates)} trial products from a previous call on the
-                          same image/PSF/config.  Cached magnitudes are
-                          re-gated under this call's S/N threshold without
-                          rerunning photometry (used by the multi-S/N path
-                          so different thresholds share one site draw).
+                          gates, stat_errs)} trial products from a previous
+                          call on the same image/PSF/config.  Cached
+                          magnitudes are re-gated under this call's S/N
+                          threshold without rerunning photometry (used by
+                          the multi-S/N path so different thresholds share
+                          one site draw).  ``stat_errs`` is the
+                          pre-systematic error ledger; 4-tuples without it
+                          fall back to scaling the full error.
         primed_target   : same as ``primed_trials`` but for the
                           target-position trial stream.
         target_flux     : optional measured flux already sitting at the
@@ -1579,6 +1909,19 @@ class Limits:
                           total-flux bound.
         target_snr      : optional measured S/N at the target pixel used
                           for the residual-dominated diagnostic flag.
+        mf_map          : optional full-frame matched-filter significance
+                          map (``matched_filter_snr_map`` output on this
+                          image).  When given, each trial reconstructs
+                          the map statistics (z_frame + z_stamp) so the
+                          shared detection gate's matched-filter map
+                          legs are exercised during completeness
+                          measurement; None keeps the legacy behaviour.
+        mf_map_kernel   : the detection template the map was built with
+                          (unit-sum normalised internally); required for
+                          the stamp's z contribution.
+        mf_map_resel_area : kernel noise-equivalent area (``kernel_resel_area``)
+                          used for the null's effective-trials correction.
+        mf_map_edge     : kernel half-size border margin of the map.
 
         Returns
         -------
@@ -2736,7 +3079,119 @@ class Limits:
                         )
                 else:
                     scale_used = new_scale
-            
+
+            # =================================================================
+            # Matched-filter map context for the injection trials.
+            # The scan statistic is linear in the data, so each trial map is
+            # z_frame + z_stamp: z_frame is an enlarged cutout of the frame's
+            # MF map, z_stamp is the injected stamp's own matched-filter map
+            # (formed per trial from the shared kernel and an enlarged RMS
+            # cutout).  Trials then exercise the shared gate's map rescue
+            # leg and map-FAP veto exactly as the production target fit
+            # does.  The enlargement (r_out + 5 px margin beyond the image
+            # cutout) covers every trial site's null annulus; where the
+            # enlarged cutout exceeds the frame the trial map is defined by
+            # z_frame alone (partial-cutout NaN fill is excluded by the
+            # null's finite-value mask).  All arrays are trial-invariant and
+            # travel to pool workers once via the shared-state initializer.
+            # =================================================================
+            _mf_ctx = None
+            if mf_map is not None:
+                try:
+                    if np.shape(mf_map) != np.shape(_orig_frame):
+                        raise ValueError(
+                            f"mf_map shape {np.shape(mf_map)} does not "
+                            f"match the working image {np.shape(_orig_frame)}"
+                        )
+                    _mf_phot = local_input_yaml.get("photometry") or {}
+                    # Same annulus derivation as the production target fit
+                    # (psf.py): detection_empirical_annulus_* in FWHM units.
+                    _mf_r_in = (
+                        float(
+                            _mf_phot.get(
+                                "detection_empirical_annulus_in_fwhm", 3.0
+                            )
+                        )
+                        * float(fwhm)
+                    )
+                    _mf_r_out = (
+                        float(
+                            _mf_phot.get(
+                                "detection_empirical_annulus_out_fwhm", 8.0
+                            )
+                        )
+                        * float(fwhm)
+                    )
+                    _mf_r_out = max(_mf_r_out, _mf_r_in + 2.0)
+                    _mf_scale = float(scale_used) + _mf_r_out + 5.0
+                    _mf_res = self.get_cutout(
+                        image=mf_map,
+                        position=_orig_position,
+                        scale_override=_mf_scale,
+                    )
+                    _mf_z = None
+                    if _mf_res is not None and _mf_res[0] is not None:
+                        _mf_z = np.asarray(_mf_res[0], dtype=np.float64)
+                        _mf_map_cx = float(_mf_res[1])
+                        _mf_map_cy = float(_mf_res[2])
+                    _mf_rms_big = None
+                    if _mf_z is not None and _orig_background_rms is not None:
+                        _rm_res = self.get_cutout(
+                            image=_orig_background_rms,
+                            position=_orig_position,
+                            scale_override=_mf_scale,
+                        )
+                        if _rm_res is not None and _rm_res[0] is not None:
+                            _mf_rms_big = np.abs(
+                                np.asarray(_rm_res[0], dtype=np.float64)
+                            )
+                    _mf_msk_big = None
+                    if _mf_z is not None and _orig_mask is not None:
+                        _mm_res = self.get_cutout(
+                            image=_orig_mask,
+                            position=_orig_position,
+                            scale_override=_mf_scale,
+                        )
+                        if _mm_res is not None and _mm_res[0] is not None:
+                            _mf_msk_big = np.asarray(
+                                _mm_res[0], dtype=bool
+                            )
+                    _mf_scan_cfg = _mf_phot.get(
+                        "detection_mf_map_scan_radius_px", 1.5
+                    )
+                    if _mf_scan_cfg is None:
+                        _mf_scan_cfg = 1.5
+                    if _mf_z is not None and mf_map_kernel is not None:
+                        _mf_ctx = {
+                            "z_frame": _mf_z,
+                            "rms": _mf_rms_big,
+                            "mask": _mf_msk_big,
+                            "kernel": np.asarray(
+                                mf_map_kernel, dtype=np.float64
+                            ),
+                            # image-cutout coord + dx/dy -> map-cutout coord
+                            "dx": _mf_map_cx - float(cutout_cx),
+                            "dy": _mf_map_cy - float(cutout_cy),
+                            "map_cx": _mf_map_cx,
+                            "map_cy": _mf_map_cy,
+                            "r_in": _mf_r_in,
+                            "r_out": _mf_r_out,
+                            "edge": int(mf_map_edge or 0),
+                            "min_valid": int(
+                                _mf_phot.get(
+                                    "detection_mf_map_fap_min_px", 200
+                                )
+                                or 200
+                            ),
+                            "scan_radius": float(_mf_scan_cfg),
+                            "resel_area": float(mf_map_resel_area or 1.0),
+                        }
+                except Exception as _mf_exc:
+                    logger.debug(
+                        "MF-map injection context failed: %s", _mf_exc
+                    )
+                    _mf_ctx = None
+
             # Data-driven initial guess, used only when the caller did not
             # supply a usable one.
             use_annulus_guess = not user_supplied_guess
@@ -3386,6 +3841,7 @@ class Limits:
                 can be re-evaluated under a rescaled error or a different
                 S/N threshold without rerunning photometry.
                 """
+                nonlocal _uncal_n_total
                 if stream == "target":
                     _t_cache = _target_trial_cache
                     _f_cache = _target_flag_cache
@@ -3448,9 +3904,12 @@ class Limits:
                 if _row is not None:
                     _ef, _fl, _fe = _row[0], _row[1], _row[2]
                     _gx = _row[3] if len(_row) > 3 else None
+                    _fe_stat = _row[4] if len(_row) > 4 else _fe
                     det_flags = _recovered_detection_flags(
                         _fl,
-                        _fe * _gate_err_scale["k"],
+                        _scale_error_with_systematics(
+                            _fe, _fe_stat, _gate_err_scale["k"]
+                        ),
                         _ef,
                         snr_limit,
                         lim_cfg,
@@ -3536,6 +3995,7 @@ class Limits:
                             recovery_method,
                             expected,
                             seed,
+                            _mf_ctx,
                         )
                         for (tx, ty, _Fa, expected, seed) in task_specs
                     ]
@@ -3549,6 +4009,15 @@ class Limits:
                     r[5] if len(r) > 5 and isinstance(r[5], dict) else None
                     for r in results
                 ]
+                recovered_flux_errs_stat = np.array(
+                    [
+                        g.get("flux_err_stat", e)
+                        if isinstance(g, dict)
+                        else e
+                        for g, e in zip(gate_extras, recovered_flux_errs)
+                    ],
+                    dtype=float,
+                )
 
                 # Calibrated-gate mode: rebuild the detection flag under
                 # errors inflated by the empirical calibration factor so the
@@ -3558,7 +4027,11 @@ class Limits:
                 if _gate_err_scale["k"] != 1.0:
                     det_flags = _recovered_detection_flags(
                         recovered_fluxes,
-                        recovered_flux_errs * _gate_err_scale["k"],
+                        _scale_error_with_systematics(
+                            recovered_flux_errs,
+                            recovered_flux_errs_stat,
+                            _gate_err_scale["k"],
+                        ),
                         expected_flux,
                         snr_limit,
                         lim_cfg,
@@ -3580,7 +4053,10 @@ class Limits:
                         _f_true = float(F)
                     else:
                         _f_true = float(10.0 ** (-0.4 * float(m)))
-                    for _rf, _rfe in zip(recovered_fluxes, recovered_flux_errs):
+                    for _rf, _rfe in zip(
+                        recovered_fluxes, recovered_flux_errs_stat
+                    ):
+                        _uncal_n_total += 1
                         if np.isfinite(_rf) and np.isfinite(_rfe) and _rfe > 0:
                             _uncal_rows.append((_f_true, float(_rf), float(_rfe)))
                 # Surface worker exceptions: a systematic failure would otherwise
@@ -3594,6 +4070,38 @@ class Limits:
                         m, len(trial_errors), len(results), unique_errors[0],
                         f" (+{len(unique_errors) - 1} more)" if len(unique_errors) > 1 else "",
                     )
+
+                # Trials that returned no gate extras either raised (logged
+                # above via trial_errors) or failed the method fit before the
+                # detection gate ran - the latter currently masquerade as
+                # clean non-detections.  Count them so a systematic fitter
+                # failure is visible instead of reading as a sharp
+                # completeness cutoff.
+                _n_no_fit = sum(
+                    1 for g in gate_extras if not isinstance(g, dict)
+                )
+                _n_silent_fails = _n_no_fit - len(trial_errors)
+                if _n_silent_fails > 0:
+                    logger.debug(
+                        "inject m=%+.3f: %d/%d trials produced no "
+                        "photometry result (non-finite fit before the "
+                        "detection gate)%s",
+                        m,
+                        _n_silent_fails,
+                        len(results),
+                        "  [target]" if stream == "target" else "",
+                    )
+                    if _n_silent_fails >= max(1, 0.5 * len(results)):
+                        logger.warning(
+                            "inject m=%+.3f: %d/%d %s trials produced no "
+                            "photometry result - if systematic rather than "
+                            "Poisson-limited, the completeness drop is a "
+                            "fitter artifact, not a depth limit.",
+                            m,
+                            _n_silent_fails,
+                            len(results),
+                            recovery_method,
+                        )
 
                 _rate = float(det_flags.mean()) if len(det_flags) else 0.0
                 _n_det = int(det_flags.sum())
@@ -3626,6 +4134,7 @@ class Limits:
                     recovered_fluxes,
                     recovered_flux_errs,
                     gate_extras,
+                    recovered_flux_errs_stat,
                 )
                 if return_flags:
                     return det_rate, beta_med, flux_med, flux_err_med, det_flags
@@ -3767,6 +4276,7 @@ class Limits:
             # same scale as the recovered quantity: the model flux parameter
             # for PSF/EMCEE, the aperture rate (e-/s) for AP.
             _uncal_rows: list[tuple] = []
+            _uncal_n_total = 0
             _uncal_method = (
                 str(recovery_method).strip().upper()
                 if recovery_method is not None
@@ -3782,6 +4292,7 @@ class Limits:
                 initargs=(
                     cutout, oversampling, epsf_model, local_input_yaml,
                     background_rms, snr_limit, beta_n, recovery_method,
+                    _mf_ctx,
                 ),
             ) as pool:
 
@@ -3870,6 +4381,7 @@ class Limits:
                                         recovery_method,
                                         0.0,
                                         seed,
+                                        _mf_ctx,
                                     )
                                 )
                                 for (tx, ty, _Fa, _exp, seed) in _zero_specs
@@ -3887,6 +4399,15 @@ class Limits:
                                 else None
                                 for r in _zf_res
                             ],
+                            np.array(
+                                [
+                                    r[5].get("flux_err_stat", r[3])
+                                    if len(r) > 5 and isinstance(r[5], dict)
+                                    else r[3]
+                                    for r in _zf_res
+                                ],
+                                dtype=float,
+                            ),
                         )
                         if _n_tctrl:
                             _zt_res = _zero_res[len(_field_ctrl_idx) :]
@@ -4110,6 +4631,18 @@ class Limits:
                                 min_sources=int(
                                     lim_cfg.get("uncal_min_sources", 30)
                                 ),
+                                n_trials=_uncal_n_total,
+                                group_min_sources=int(
+                                    lim_cfg.get("uncal_group_min_sources", 15)
+                                ),
+                                max_group_factor_ratio=float(
+                                    lim_cfg.get("uncal_group_max_ratio", 1.5)
+                                ),
+                                max_invalid_fraction=float(
+                                    lim_cfg.get(
+                                        "uncal_max_invalid_fraction", 0.3
+                                    )
+                                ),
                             )
                             _kc = float(
                                 getattr(_cal_res, "calibration_factor", np.nan)
@@ -4162,9 +4695,12 @@ class Limits:
                         for _key, _row in list(_fe_cache.items()):
                             _F, _fl, _fe = _row[0], _row[1], _row[2]
                             _gx = _row[3] if len(_row) > 3 else None
+                            _fe_stat = _row[4] if len(_row) > 4 else _fe
                             _nf = _recovered_detection_flags(
                                 _fl,
-                                _fe * _snr_gate_factor,
+                                _scale_error_with_systematics(
+                                    _fe, _fe_stat, _snr_gate_factor
+                                ),
                                 _F,
                                 snr_limit,
                                 lim_cfg,
@@ -4181,9 +4717,12 @@ class Limits:
                         for _key, _row in list(_target_fe_cache.items()):
                             _F, _fl, _fe = _row[0], _row[1], _row[2]
                             _gx = _row[3] if len(_row) > 3 else None
+                            _fe_stat = _row[4] if len(_row) > 4 else _fe
                             _nf = _recovered_detection_flags(
                                 _fl,
-                                _fe * _snr_gate_factor,
+                                _scale_error_with_systematics(
+                                    _fe, _fe_stat, _snr_gate_factor
+                                ),
                                 _F,
                                 snr_limit,
                                 lim_cfg,
@@ -4525,11 +5064,51 @@ class Limits:
                         min_sources=int(
                             lim_cfg.get("uncal_min_sources", 30)
                         ),
+                        n_trials=_uncal_n_total,
+                        group_min_sources=int(
+                            lim_cfg.get("uncal_group_min_sources", 15)
+                        ),
+                        max_group_factor_ratio=float(
+                            lim_cfg.get("uncal_group_max_ratio", 1.5)
+                        ),
+                        max_invalid_fraction=float(
+                            lim_cfg.get("uncal_max_invalid_fraction", 0.3)
+                        ),
                     )
                     self.last_uncal = {
                         "result": _uncal_res,
                         "method": _uncal_method,
                     }
+                    if not getattr(_uncal_res, "subgroup_uniform", True):
+                        logger.warning(
+                            "Uncertainty calibration: per-S/N subgroup "
+                            "factors differ by %.2fx (%.2f-%.2f) - the "
+                            "pooled factor %.3f is an average over a "
+                            "non-uniform miscalibration.",
+                            getattr(_uncal_res, "subgroup_factor_ratio", np.nan),
+                            getattr(_uncal_res, "subgroup_factor_min", np.nan),
+                            getattr(_uncal_res, "subgroup_factor_max", np.nan),
+                            getattr(_uncal_res, "calibration_factor", np.nan),
+                        )
+                    _uncal_inv_frac = float(
+                        getattr(_uncal_res, "invalid_fraction", np.nan)
+                    )
+                    if (
+                        np.isfinite(_uncal_inv_frac)
+                        and _uncal_inv_frac
+                        > float(
+                            lim_cfg.get("uncal_max_invalid_fraction", 0.3)
+                        )
+                    ):
+                        logger.warning(
+                            "Uncertainty calibration: %d/%d trials "
+                            "(%.0f%%) produced no usable error - the "
+                            "calibration sample is biased toward "
+                            "well-behaved fits.",
+                            int(getattr(_uncal_res, "n_invalid", 0)),
+                            int(getattr(_uncal_res, "n_trials", 0)),
+                            100.0 * _uncal_inv_frac,
+                        )
                     logger.info(
                         "Uncertainty calibration (%s, %d trials): "
                         "z-std=%.3f factor=%.3f bias=%.2f%% "
@@ -4967,10 +5546,13 @@ class Limits:
             if _zero_flags is not None and len(_zero_flags):
                 try:
                     if _gate_err_scale["k"] != 1.0 and _zero_fe is not None:
-                        _zf, _ze, _zg = _zero_fe
+                        _zf, _ze, _zg = _zero_fe[0], _zero_fe[1], _zero_fe[2]
+                        _ze_stat = _zero_fe[3] if len(_zero_fe) > 3 else _ze
                         _zflags = _recovered_detection_flags(
                             _zf,
-                            _ze * _gate_err_scale["k"],
+                            _scale_error_with_systematics(
+                                _ze, _ze_stat, _gate_err_scale["k"]
+                            ),
                             0.0,
                             snr_limit,
                             lim_cfg,
@@ -5419,7 +6001,7 @@ class Limits:
             outdir, f"Injection_EMCEE_{base}{get_plot_ext(getattr(self, 'input_yaml', None))}"
         )
         fig.suptitle(f"EMCEE recovery diagnostic (m_inj={float(m_inj):.3f})", fontsize=10)
-        fig.savefig(save_png, dpi=300, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
+        fig.savefig(save_png, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
         plt.close(fig)
 
     def _solve_m50_logistic_emcee(
@@ -5641,7 +6223,7 @@ class Limits:
             fig, ax = plt.subplots(figsize=set_size(340, 1))
             ax.errorbar(
                 mags, emp * 100.0, yerr=emp_err * 100.0,
-                fmt="o", ms=4, color=PLOT_COLORS.get('epsf_recovery', '#7A86B5'), ecolor="0.6",
+                fmt="o", ms=4, color=PLOT_COLORS.get('epsf_recovery', '#003366'), ecolor="0.6",
                 capsize=4 / 4, elinewidth=0.5, label="empirical", zorder=4,
             )
 
@@ -5662,7 +6244,7 @@ class Limits:
                 mm,
                 np.nanpercentile(_pp, 16, axis=0),
                 np.nanpercentile(_pp, 84, axis=0),
-                color=PLOT_COLORS.get('fwhm_rejected', '#C97B74'),
+                color=PLOT_COLORS.get('fwhm_rejected', '#E31B23'),
                 alpha=0.2, lw=0, zorder=2,
                 label="logistic 16-84%",
             )
@@ -5673,7 +6255,7 @@ class Limits:
             # curve crossing 50% at the p_t location.
             m50_mid = float(np.nanmedian(_m50_all))
             p_med = 1.0 / (1.0 + np.exp(np.clip((mm - m50_mid) / s_med, -60, 60))) * 100.0
-            ax.plot(mm, p_med, "-", lw=0.8, color=PLOT_COLORS.get('fwhm_rejected', '#C97B74'),
+            ax.plot(mm, p_med, "-", lw=0.8, color=PLOT_COLORS.get('fwhm_rejected', '#E31B23'),
                     label="logistic (median)", zorder=3)
 
             ax.axhline(float(completeness_target) * 100.0, color="0.6", lw=0.5, ls="--")
@@ -5688,7 +6270,7 @@ class Limits:
             # sits at the lower right, so lower-left is free for the legend.
             ax.legend(loc="lower left", fontsize=8, frameon=False)
             safe_tight_layout(fig)
-            fig.savefig(save_png, dpi=300, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
+            fig.savefig(save_png, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
             plt.close(fig)
         except Exception:
             # Diagnostic figure only - never let it kill the solve, but do
@@ -5906,9 +6488,9 @@ class Limits:
         sc = ax.scatter(
             sources["SNR"],
             sources["apparent_mag"],
-            s=get_marker_size('medium'),
+            s=get_marker_size('medium') ** 2,
             alpha=0.3,
-            color=PLOT_COLORS.get('snr_mag_scatter', '#7FB0A8'),
+            color=PLOT_COLORS.get('snr_mag_scatter', '#4E857B'),
             label="Sources",
         )
         
@@ -5917,7 +6499,7 @@ class Limits:
                 stats["snr_median"],
                 stats["mag_median"],
                 "o",
-                color=PLOT_COLORS.get('target', '#FF0000'),
+                color=PLOT_COLORS.get('target', '#E31B23'),
                 markersize=8,
                 markeredgecolor="black",
                 markeredgewidth=1.0,
@@ -5928,7 +6510,7 @@ class Limits:
                 stats["mag_median"],
                 yerr=stats["mag_std"],
                 fmt="none",
-                color=PLOT_COLORS.get('target', '#FF0000'),
+                color=PLOT_COLORS.get('target', '#E31B23'),
                 elinewidth=0.5,
                 capsize=8 / 4,
                 alpha=0.7,
@@ -5945,7 +6527,7 @@ class Limits:
         save_loc = os.path.join(
             write_dir, f"SNR_vs_Mag_{base}{get_plot_ext(getattr(self, 'input_yaml', None))}"
         )
-        fig.savefig(save_loc, dpi=300, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
+        fig.savefig(save_loc, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
         plt.close(fig)
 
         logger.info("S/N vs magnitude plot saved to %s", save_loc)
@@ -6026,13 +6608,15 @@ class Limits:
 
         # ---- Bracket/bisection search trajectories & adopted-limit lines ----
         # Color palette for multi-S/N thresholds (up to 6 distinct)
+        # Light/dark pairs drawn from the RPTH palette + swatches
+        # (plotting_utils.RPTH / PLOT_COLORS); each threshold gets one hue.
         _palette = [
-            ("#2196F3", "#1565C0"),  # blue / dark-blue
-            ("#F44336", "#B71C1C"),  # red / dark-red
-            ("#4CAF50", "#1B5E20"),  # green / dark-green
-            ("#FF9800", "#E65100"),  # orange / dark-orange
-            ("#9C27B0", "#4A148C"),  # purple / dark-purple
-            ("#17A2B8", "#0D6577"),  # muted teal / dark-teal (was neon cyan)
+            ("#5B9BD5", "#005CAB"),  # sky blue / medium blue
+            ("#E31B23", "#8F1D22"),  # red / deep red
+            ("#FFC325", "#D9A020"),  # accent yellow / deep yellow
+            ("#4E857B", "#35655E"),  # sage / deep sage
+            ("#8FA9BD", "#4E5B7A"),  # steel / slate
+            ("#17A2B8", "#0D6577"),  # teal / dark teal (matches 'additional_target')
         ]
         _markers = ["o", "s", "^", "D", "v", "P"]
 
@@ -6120,12 +6704,12 @@ class Limits:
                 bm, bc, _ = zip(*[(s[0], s[1], s[2]) for s in bracket_steps])
                 bc_percent = np.asarray(bc, float) * 100.0
                 bm = np.asarray(bm, float)
-                ax.scatter(bm, bc_percent, s=26, color=PLOT_COLORS.get('reference', '#0072B2'), alpha=0.9,
+                ax.scatter(bm, bc_percent, s=26, color=PLOT_COLORS.get('reference', '#005CAB'), alpha=0.9,
                            edgecolors="none", label=f"Bracket search{snr_label}", zorder=4)
                 for i in range(len(bm) - 1):
                     ax.annotate("", xy=(bm[i+1], bc_percent[i+1]),
                                 xytext=(bm[i], bc_percent[i]),
-                                arrowprops=dict(arrowstyle="->", color=PLOT_COLORS.get('reference', '#0072B2'),
+                                arrowprops=dict(arrowstyle="->", color=PLOT_COLORS.get('reference', '#005CAB'),
                                                 lw=0.7, alpha=0.75))
 
             if bisect_steps:
@@ -6133,12 +6717,12 @@ class Limits:
                 bc_percent = np.asarray(bc, float) * 100.0
                 bm = np.asarray(bm, float)
                 ax.scatter(bm, bc_percent, s=26, facecolors="none",
-                           edgecolors=PLOT_COLORS.get('psf', '#00AA00'), linewidths=0.9,
+                           edgecolors=PLOT_COLORS.get('psf', '#4E857B'), linewidths=0.9,
                            label=f"Bisection{snr_label}", zorder=5)
                 for i in range(len(bm) - 1):
                     ax.annotate("", xy=(bm[i+1], bc_percent[i+1]),
                                 xytext=(bm[i], bc_percent[i]),
-                                arrowprops=dict(arrowstyle="->", color=PLOT_COLORS.get('psf', '#00AA00'),
+                                arrowprops=dict(arrowstyle="->", color=PLOT_COLORS.get('psf', '#4E857B'),
                                                 lw=0.7, alpha=0.75))
 
             _adopted_err = (
@@ -6276,7 +6860,7 @@ class Limits:
             _leg_thr = ax.legend(
                 handles=_handles,
                 loc="upper center",
-                bbox_to_anchor=(0.5, -0.08),
+                bbox_to_anchor=(0.5, -0.19),
                 fontsize=8, frameon=False,
                 ncol=min(4, max(1, len(_handles))),
                 handlelength=1.5, columnspacing=1.0,
@@ -6285,7 +6869,7 @@ class Limits:
             ax.legend(
                 handles=_role_handles,
                 loc="upper center",
-                bbox_to_anchor=(0.5, -0.16),
+                bbox_to_anchor=(0.5, -0.28),
                 fontsize=8, frameon=False,
                 ncol=3,
                 handlelength=1.5, columnspacing=1.0,
@@ -6303,7 +6887,7 @@ class Limits:
                 ax.legend(
                     [_hh[i] for i in _order], [_ll[i] for i in _order],
                     loc="upper center",
-                    bbox_to_anchor=(0.5, -0.13),
+                    bbox_to_anchor=(0.5, -0.19),
                     fontsize=8, frameon=False,
                     ncol=min(3, len(_ll)),
                     handlelength=1.5, columnspacing=1.0,
@@ -6313,7 +6897,7 @@ class Limits:
         save_loc_png = os.path.join(
             write_dir, f"Completeness_{base}{get_plot_ext(getattr(self, 'input_yaml', None))}"
         )
-        fig.savefig(save_loc_png, dpi=300, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
+        fig.savefig(save_loc_png, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
         plt.close(fig)
 
         # ---- Plot injection recovery vs magnitude (apparent vs instrumental) ----
@@ -6509,7 +7093,7 @@ class Limits:
             ax.scatter(
                 zeropoint_apparent,
                 zeropoint_apparent,
-                s=get_marker_size('medium'),
+                s=get_marker_size('medium') ** 2,
                 c=get_okabe_color('green'),
                 alpha=get_alpha('medium'),
                 marker='s',
@@ -6522,7 +7106,7 @@ class Limits:
             ax.scatter(
                 transient_apparent,
                 transient_apparent,
-                s=get_marker_size('medium'),
+                s=get_marker_size('medium') ** 2,
                 c=get_okabe_color('vermilion'),
                 alpha=get_alpha('dark'),
                 marker='*',
@@ -6538,7 +7122,7 @@ class Limits:
                 detected_recovered,
                 yerr=detected_recovered_err,
                 fmt='o',
-                ms=get_marker_size('medium'),
+                ms=get_marker_size('medium') ** 2,
                 color=get_okabe_color('blue'),
                 ecolor='lightgrey',
                 alpha=get_alpha('dark'),
@@ -6559,7 +7143,7 @@ class Limits:
             ax.scatter(
                 nondet_injected,
                 nondet_injected,
-                s=get_marker_size('medium'),
+                s=get_marker_size('medium') ** 2,
                 c=get_okabe_color('red'),
                 alpha=get_alpha('medium'),
                 marker='x',
@@ -6678,7 +7262,7 @@ class Limits:
         save_path = os.path.join(
             write_dir, f"Injection_Recovery_{base}{get_plot_ext(getattr(self, 'input_yaml', None))}"
         )
-        fig.savefig(save_path, dpi=300, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
+        fig.savefig(save_path, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
         plt.close(fig)
 
         logger.debug("Saved injection recovery plot to %s", save_path)
@@ -6753,6 +7337,10 @@ class Limits:
         target_flux=None,
         target_flux_err=None,
         target_snr=None,
+        mf_map=None,
+        mf_map_kernel=None,
+        mf_map_resel_area: float = 1.0,
+        mf_map_edge: int = 0,
     ) -> dict:
         """
         Calculate limiting magnitudes for multiple S/N thresholds using injection/recovery.
@@ -6789,6 +7377,15 @@ class Limits:
                           forwarded for the total-flux bound's error.
         target_snr      : optional measured S/N at the target pixel,
                           forwarded for the residual-dominated diagnostic.
+        mf_map          : optional matched-filter significance map on this
+                          image, forwarded to ``get_injected_limit`` so
+                          trials exercise the detection gate's map legs.
+        mf_map_kernel   : detection template the map was built with,
+                          forwarded to ``get_injected_limit``.
+        mf_map_resel_area : kernel noise-equivalent area, forwarded to
+                          ``get_injected_limit``.
+        mf_map_edge     : kernel half-size border margin of the map,
+                          forwarded to ``get_injected_limit``.
 
         Returns
         -------
@@ -6858,6 +7455,10 @@ class Limits:
                     target_flux=target_flux,
                     target_flux_err=target_flux_err,
                     target_snr=target_snr,
+                    mf_map=mf_map,
+                    mf_map_kernel=mf_map_kernel,
+                    mf_map_resel_area=mf_map_resel_area,
+                    mf_map_edge=mf_map_edge,
                 )
                 if primed_field is None:
                     primed_field = detail.get("trial_products") or None
