@@ -85,9 +85,10 @@ lines.solid_capstyle: butt
 lines.solid_joinstyle: miter
 
 # -----------------------------------------------------------------------------
-# COLORS - Muted, professional palette
+# COLORS - RPTH palette (Plante & Cushman 2020), matching plotting_utils.RPTH.
+# Entries alternate hue/lightness so adjacent series stay separable.
 # -----------------------------------------------------------------------------
-axes.prop_cycle: cycler('color', ['1f77b4', 'ff7f0e', '2ca02c', 'd62728', '9467bd', '8c564b', 'e377c2', '7f7f7f', 'bcbd22', '17becf'])
+axes.prop_cycle: cycler('color', ['005CAB', 'E31B23', 'D9A020', '4E857B', '5B9BD5', '003366', '8F1D22', '8C9B97'])
 
 # -----------------------------------------------------------------------------
 # LEGEND - Small, tight, borderless
@@ -121,8 +122,10 @@ figure.subplot.hspace: 0.15
 # -----------------------------------------------------------------------------
 # SAVE - High resolution, tight layout
 # -----------------------------------------------------------------------------
-savefig.dpi: 300
-savefig.format: pdf
+# Matches the dpi used by ransac_savefig and the diagnostic savefig call
+# sites; higher-res raster output is selected per call, not here.
+savefig.dpi: 150
+savefig.format: png
 savefig.bbox: tight
 savefig.pad_inches: 0.02       # Minimal padding
 savefig.facecolor: white
@@ -145,7 +148,7 @@ image.interpolation: nearest
 # -----------------------------------------------------------------------------
 # ERROR BARS - Minimal ink
 # -----------------------------------------------------------------------------
-errorbar.capsize: 0             # No caps (reduces ink)
+errorbar.capsize: 1.5           # Small caps (== 'medium' marker_size / 4 convention)
 
 # -----------------------------------------------------------------------------
 # HISTOGRAM - Efficient
