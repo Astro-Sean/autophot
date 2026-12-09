@@ -135,6 +135,93 @@ class TestRecoveredDetectionFlags:
         assert got.tolist() == [False, True]
 
 
+class TestScaleErrorWithSystematics:
+    """The calibrated-gate rescaling must inflate only the exercised
+    statistical error component; systematic terms folded into the gate
+    error were never exercised by the injections and must pass through
+    unchanged."""
+
+    def test_preserves_systematic_component(self):
+        from autophot.analysis.limits import _scale_error_with_systematics
+
+        # total=10, stat=8 -> systematic residual sqrt(100-64)=6.
+        total = np.array([10.0, 10.0])
+        stat = np.array([8.0, 8.0])
+        out = _scale_error_with_systematics(total, stat, 1.5)
+        expected = np.sqrt((8.0 * 1.5) ** 2 + 6.0**2)
+        np.testing.assert_allclose(out, expected)
+        # Old behaviour (total * 1.5 = 15) over-scaled the systematic.
+        assert out[0] < 15.0
+
+    def test_no_systematic_reduces_to_linear(self):
+        from autophot.analysis.limits import _scale_error_with_systematics
+
+        total = stat = np.array([10.0, 5.0])
+        out = _scale_error_with_systematics(total, stat, 2.0)
+        np.testing.assert_allclose(out, [20.0, 10.0])
+
+    def test_stat_above_total_clips_at_zero(self):
+        from autophot.analysis.limits import _scale_error_with_systematics
+
+        # Degenerate ordering (stat > total): systematic variance clips
+        # at 0 rather than going negative.
+        out = _scale_error_with_systematics(
+            np.array([5.0]), np.array([8.0]), 1.5
+        )
+        assert out[0] == pytest.approx(12.0)
+
+    def test_nonfinite_passthrough(self):
+        from autophot.analysis.limits import _scale_error_with_systematics
+
+        total = np.array([np.nan, 10.0])
+        stat = np.array([8.0, np.nan])
+        out = _scale_error_with_systematics(total, stat, 1.5)
+        np.testing.assert_array_equal(out, total)
+
+    def test_worker_gate_extras_split_stat_and_sys(self):
+        """Regression: the detection gate needs the systematic-inclusive
+        error but the uncertainty calibration needs the pre-systematic
+        statistical error.  _injection_worker must report both."""
+        rng = np.random.default_rng(3)
+        fwhm, osamp = 5.0, 2
+        model = _analytic_psf_for_injection(fwhm, oversampling=osamp)
+        assert model is not None
+        cutout = rng.normal(0.0, 10.0, size=(60, 60))
+        yaml = _lim_cfg(
+            flux_scale_discrep_frac=0.25,
+            limiting_magnitude={"inject_source_poisson_noise": False},
+        )
+        rms = np.full((60, 60), 10.0)
+        F_amp = 5.0e3
+        det, beta, f_hat, f_err, err_str, gates = _injection_worker(
+            (
+                30.0,
+                30.0,
+                F_amp,
+                cutout,
+                osamp,
+                model,
+                yaml,
+                rms,
+                3.0,
+                3.0,
+                "PSF",
+            )
+        )
+        assert err_str is None
+        assert np.isfinite(f_err) and f_err > 0
+        assert isinstance(gates, dict)
+        stat_err = gates["flux_err_stat"]
+        sys_err = gates["flux_err_sys"]
+        # The returned error is sys-inclusive: hypot(stat, sys).
+        assert stat_err == pytest.approx(
+            np.sqrt(max(f_err**2 - sys_err**2, 0.0)), rel=1e-6
+        )
+        # And the systematic term is actually present (25% of flux >> noise).
+        assert sys_err == pytest.approx(0.25 * abs(f_hat), rel=0.05)
+        assert stat_err < f_err
+
+
 class TestFluxForMag:
     def test_unit_flux_round_trip(self):
         counts_ref = 1000.0  # e- per unit flux
