@@ -415,12 +415,12 @@ def _sanitize_error_array(err: np.ndarray, fallback: float) -> np.ndarray:
     when nothing finite remains. NaN-data pixels are masked downstream,
     so this only affects finite-data pixels with uncomputable errors.
     """
-    np.maximum(err, 1e-12, out=err)
     bad = ~np.isfinite(err)
     if np.any(bad):
         finite = err[~bad]
         fill = float(np.median(finite)) if finite.size else float(fallback)
         err[bad] = fill
+    np.maximum(err, 1e-12, out=err)
     return err
 
 
@@ -2846,7 +2846,13 @@ def epsf_at_position(epsf_model, x, y):
 
 
 def matched_filter_detection_prob(
-    ndimage, epsf_model, x_fit, y_fit, half_box, inverted=False
+    ndimage,
+    epsf_model,
+    x_fit,
+    y_fit,
+    half_box,
+    inverted=False,
+    return_diagnostics=False,
 ):
     """Matched-filter detection probability for a PSF-shaped source.
 
@@ -2894,13 +2900,16 @@ def matched_filter_detection_prob(
     Returns
     -------
     (prob, z, delta_chi2) : tuple of float
-        ``prob`` = Phi(z/inflate) in (0, 1): ~0.5 at noise level, -> 1
-        for real sources, -> 0 for PSF-shaped negative dips.  ``z`` is
-        the signed matched-filter SNR and ``delta_chi2`` = z^2 is the
-        chi2 improvement over the sky-only model.  All NaN when the
-        statistic cannot be evaluated.
+        ``prob`` = Phi(z/inflate) * w_shape in (0, 1): ~0.5 at noise
+        level, -> 1 for real sources, -> 0 for PSF-shaped negative dips.
+        It is a heuristic score, not a calibrated false-alarm probability.
+        ``z`` is the signed matched-filter SNR and ``delta_chi2`` = z^2
+        is the chi2 improvement over the sky-only model.  All NaN when
+        the statistic cannot be evaluated.  With ``return_diagnostics``
+        the tuple is extended by ``z/inflate`` and ``w_shape``.
     """
     nan3 = (np.nan, np.nan, np.nan)
+    nan5 = nan3 + (np.nan, np.nan)
     try:
         data = np.asarray(ndimage.data, dtype=float)
         sigma = (
@@ -2914,7 +2923,7 @@ def matched_filter_detection_prob(
         xslc = slice(max(0, xc - half), min(data.shape[1], xc + half + 1))
         d = data[yslc, xslc]
         if d.size == 0 or not np.isfinite(d).any():
-            return nan3
+            return nan5 if return_diagnostics else nan3
         yy_b, xx_b = np.mgrid[yslc, xslc]
         # Sky level: median of the box's outer ring, matching the
         # annulus-scale background the fitter subtracts.
@@ -2927,7 +2936,7 @@ def matched_filter_detection_prob(
             dtype=float,
         )
         if p.shape != d.shape:
-            return nan3
+            return nan5 if return_diagnostics else nan3
         d = (-1.0 if inverted else 1.0) * (d - bkg)
         if sigma is not None:
             s = sigma[yslc, xslc]
@@ -2936,10 +2945,10 @@ def matched_filter_detection_prob(
             w = np.isfinite(d).astype(float)
         ok = np.isfinite(d) & np.isfinite(p) & (w > 0) & (p > 0)
         if np.count_nonzero(ok) < 5:
-            return nan3
+            return nan5 if return_diagnostics else nan3
         den = float(np.sum(w[ok] * p[ok] * p[ok]))
         if den <= 0:
-            return nan3
+            return nan5 if return_diagnostics else nan3
         a = float(np.sum(w[ok] * p[ok] * d[ok])) / den
         z = a * np.sqrt(den)
         chi2_s = float(np.sum(w[ok] * (d[ok] - a * p[ok]) ** 2))
@@ -3000,12 +3009,13 @@ def matched_filter_detection_prob(
             chi2_d = float(np.sum(w[ok] * (d[ok] - a_d * g_d[ok]) ** 2))
             pen = max(pen, chi2_s - chi2_d)
         w_shape = math.exp(-0.5 * pen / dof)
-        prob = (
-            0.5 * (1.0 + math.erf(z / inflate / math.sqrt(2.0))) * w_shape
-        )
+        z_eff = z / inflate
+        prob = (0.5 * (1.0 + math.erf(z_eff / math.sqrt(2.0)))) * w_shape
+        if return_diagnostics:
+            return prob, z, z * z, z_eff, w_shape
         return prob, z, z * z
     except Exception:
-        return nan3
+        return nan5 if return_diagnostics else nan3
 
 
 def empirical_false_alarm_prob(
@@ -3025,6 +3035,7 @@ def empirical_false_alarm_prob(
     exclude_xy=None,
     exclude_radius=0.0,
     z_row=None,
+    z_eff_row=None,
 ):
     """Empirical false-alarm probability from blank sites on the same frame.
 
@@ -3035,9 +3046,9 @@ def empirical_false_alarm_prob(
     ZOGY ``S_corr`` route), this measures the null distribution directly:
     it evaluates the same statistic at ``n_trials`` random blank
     positions in an annulus around ``(x_fit, y_fit)`` and returns the
-    empirical tail fraction. When ``z_row`` is provided, it compares the
-    unsaturated matched-filter S/N; otherwise it compares ``prob_detect``,
-    which can round to 1.0 at high significance.
+    empirical tail fraction.  When ``z_eff_row`` is finite it compares the
+    chi2-deflated matched-filter significance; ``z_row`` is the raw-statistic
+    fallback and ``prob_detect`` is the saturated-score fallback.
 
     Parameters
     ----------
@@ -3075,6 +3086,10 @@ def empirical_false_alarm_prob(
         (detected/catalogued objects).
     z_row : float, optional
         Unsaturated matched-filter S/N to use for the empirical tail comparison.
+    z_eff_row : float, optional
+        Chi-squared-deflated matched-filter significance.  When finite it is
+        preferred over ``z_row`` so the target and blank sites compare the
+        same calibrated statistic.
 
     Returns
     -------
@@ -3099,14 +3114,25 @@ def empirical_false_alarm_prob(
         if r_out <= r_in:
             return np.nan, 0
         try:
+            _z_eff_row = float(z_eff_row)
+        except (TypeError, ValueError):
+            _z_eff_row = np.nan
+        try:
             _z_row = float(z_row)
         except (TypeError, ValueError):
             _z_row = np.nan
-        _use_z = np.isfinite(_z_row)
-        try:
-            _target_stat = _z_row if _use_z else float(prob_row)
-        except (TypeError, ValueError):
-            return np.nan, 0
+        if np.isfinite(_z_eff_row):
+            _stat_mode = "z_eff"
+            _target_stat = _z_eff_row
+        elif np.isfinite(_z_row):
+            _stat_mode = "z"
+            _target_stat = _z_row
+        else:
+            _stat_mode = "prob"
+            try:
+                _target_stat = float(prob_row)
+            except (TypeError, ValueError):
+                return np.nan, 0
         if not np.isfinite(_target_stat):
             return np.nan, 0
         mask_arr = np.asarray(mask, dtype=bool) if mask is not None else None
@@ -3146,10 +3172,20 @@ def empirical_false_alarm_prob(
                 _dxs = np.asarray(site_xy) - np.asarray([xb, yb])
                 if np.any(np.hypot(_dxs[:, 0], _dxs[:, 1]) < _min_sep):
                     continue
-            pb, zb, _ = matched_filter_detection_prob(
-                ndimage, epsf_model, xb, yb, half, inverted=inverted
+            pb, zb, _, zb_eff, _ = matched_filter_detection_prob(
+                ndimage,
+                epsf_model,
+                xb,
+                yb,
+                half,
+                inverted=inverted,
+                return_diagnostics=True,
             )
-            blank_stat = zb if _use_z else pb
+            blank_stat = (
+                zb_eff if _stat_mode == "z_eff"
+                else zb if _stat_mode == "z"
+                else pb
+            )
             if np.isfinite(blank_stat):
                 stats_blank.append(float(blank_stat))
                 site_xy.append((xb, yb))
@@ -11429,7 +11465,7 @@ class PSF:
             # The image x ticks are hidden; the shared x label lives on
             # the bottom projection panel.
             ax.set_ylabel("Y [native px]")
-            ax.set_xticks([])
+            ax.tick_params(axis="x", labelbottom=False)
 
             x_phys = (np.arange(nx) + 0.5) * scale
             y_phys = (np.arange(ny) + 0.5) * scale
@@ -11440,7 +11476,7 @@ class PSF:
             hy = np.nanmean(_data_f, axis=1)
             del _data_f
 
-            ax_B.step(x_phys, hx, color=PLOT_COLORS.get('psf', '#00AA00'), lw=0.5, where="mid")
+            ax_B.step(x_phys, hx, color=PLOT_COLORS.get('psf', '#4E857B'), lw=0.5, where="mid")
             # Right panel: step() steps along x-axis (value), but we need
             # stepping along y-axis (coordinate) to match the orientation.
             _n_r = len(hy)
@@ -11449,7 +11485,7 @@ class PSF:
                 for i in range(_n_r):
                     _y_e[2 * i] = i * scale
                     _y_e[2 * i + 1] = (i + 1) * scale
-                ax_R.plot(np.repeat(hy, 2), _y_e, color=PLOT_COLORS.get('psf', '#00AA00'), lw=0.5)
+                ax_R.plot(np.repeat(hy, 2), _y_e, color=PLOT_COLORS.get('psf', '#4E857B'), lw=0.5)
             ax_B.axvline(cx, color=PLOT_COLORS.get('spine_color', '#000000'), lw=0.5, alpha=0.8, ls="--")
             ax_R.axhline(cy, color=PLOT_COLORS.get('spine_color', '#000000'), lw=0.5, alpha=0.8, ls="--")
             if _has_fwhm:
@@ -12286,8 +12322,8 @@ class PSF:
     # PLOT_COLORS so each cell reads as a distinct unit on both the
     # stamp panels and the science-image overlay.
     _GRID_CELL_COLORS = (
-        "#005CAB", "#009E73", "#D9A020", "#E31B23", "#5B9BD5",
-        "#003366", "#4E857B", "#8FA9BD", "#CC79A7",
+        "#005CAB", "#17A2B8", "#D9A020", "#E31B23", "#5B9BD5",
+        "#003366", "#4E857B", "#8FA9BD", "#8F1D22",
     )
 
     def _plot_epsf_grid(
@@ -12300,7 +12336,7 @@ class PSF:
 
         apply_autophot_mplstyle()
         plt.ioff()
-        cmap = plt.get_cmap("viridis").copy()
+        cmap = plt.get_cmap(PLOT_COLORS.get("image_cmap_alt", "viridis")).copy()
         cmap = cmap.with_extremes(bad="none")
 
         data_cube = np.asarray(gridded.data, dtype=float)
@@ -12562,7 +12598,7 @@ class PSF:
         )
 
         # Individual normalization per star (not global) for better visibility
-        cmap_vir = plt.get_cmap("viridis").copy()
+        cmap_vir = plt.get_cmap(PLOT_COLORS.get("image_cmap_alt", "viridis")).copy()
         cmap_vir = cmap_vir.with_extremes(bad="none")
         for i in range(num_stars):
             row, col = divmod(i, ncols)
@@ -12640,7 +12676,7 @@ class PSF:
 
         # 2D ePSF image (right side, top of right subgrid)
         ax_right = fig.add_subplot(right_sub[0, 0])
-        cmap_vir = plt.get_cmap("viridis").copy()
+        cmap_vir = plt.get_cmap(PLOT_COLORS.get("image_cmap_alt", "viridis")).copy()
         cmap_vir = cmap_vir.with_extremes(bad="none")
         im = ax_right.imshow(
             np.ma.array(psf_model_plot, mask=~np.isfinite(psf_model_plot)),
@@ -12658,7 +12694,7 @@ class PSF:
             Circle(
                 ctr,
                 aperture_radius,
-                color=PLOT_COLORS.get('epsf_aperture', '#CC79A7'),
+                color=PLOT_COLORS.get('epsf_aperture', '#D9A020'),
                 ls="-",
                 fill=False,
                 lw=0.5,
@@ -12714,7 +12750,7 @@ class PSF:
                     linestyle="None",
                     markersize=6,
                     markerfacecolor="none",
-                    markeredgecolor=PLOT_COLORS.get('epsf_aperture', '#CC79A7'),
+                    markeredgecolor=PLOT_COLORS.get('epsf_aperture', '#D9A020'),
                     label="Normalisation radius",
                 )
             ],
@@ -12782,9 +12818,26 @@ class PSF:
         null_mask=None,
         null_offset=None,
         null_exclude_xy=None,
+        mf_snr_map=None,
+        mf_map_offset=None,
+        mf_map_edge=0,
+        mf_map_scan_radius=None,
+        mf_map_resel_area=1.0,
     ) -> pd.DataFrame:
         """
         Tiered-SNR PSF photometry with optional MCMC error propagation.
+
+        Other Parameters
+        ----------------
+        mf_map_scan_radius : float, optional
+            Radius in pixels for the scan-symmetric matched-filter-map
+            null.  ``None`` reads ``detection_mf_map_scan_radius_px``
+            from the photometry configuration (default 1.5); zero uses
+            the older fixed-position null.
+        mf_map_resel_area : float, optional
+            Noise-equivalent correlation area of the matched-filter
+            kernel in pixel^2, used to convert annulus pixel counts to
+            effective independent trials for the tail-fraction interval.
 
         Returns
         -------
@@ -14988,7 +15041,7 @@ class PSF:
         combined_inv = None
         idx_out_inv_good = np.array([], dtype=int)
         # Snapshot of difference-image PSF fit (e-) before inverted overwrite; set when invert succeeds
-        snap_flux_e = snap_flux_err_e = None
+        snap_flux_e = snap_flux_err_e = snap_flux_err_stat_e = None
         snap_x = snap_y = snap_xe = snap_ye = None
         snap_cfit = snap_qfit = snap_chi2 = snap_flags = None
         if results_inverted:
@@ -15306,6 +15359,11 @@ class PSF:
                 float(np.max(_total_scale)),
             )
         flux_err = flux_err * _total_scale
+        # Keep the exercised statistical component separate from the
+        # model/systematic floor below.  Injection recovery uses this term
+        # for uncertainty calibration; scaling the already-combined error
+        # would also scale systematics the injections never exercised.
+        flux_err_stat = np.asarray(flux_err, dtype=float).copy()
         # Model-error floor: the chi2/ENF terms cover pixel noise and
         # visible mismatch but not a smoothly-wrong ePSF (ensemble bias,
         # spatial or brightness-regime mismatch) - such a model leaves
@@ -15351,6 +15409,7 @@ class PSF:
             _snap_chi2_scale = np.where(np.isfinite(_snap_chi2_scale) & (_snap_chi2_scale > 0), _snap_chi2_scale, 1.0)
             _snap_chi2_scale = np.clip(_snap_chi2_scale, 1.0, 10.0)
             snap_flux_err_e = snap_flux_err_e * _snap_chi2_scale * _enf
+            snap_flux_err_stat_e = np.asarray(snap_flux_err_e, dtype=float).copy()
             if _model_frac > 0:
                 _me_s = _model_frac * np.abs(
                     np.asarray(snap_flux_e, float)
@@ -15371,6 +15430,7 @@ class PSF:
                 "y_fit_err": y_err,
                 "flux_fit_e": flux_fit,
                 "flux_err_e": flux_err,
+                "flux_err_stat_e": flux_err_stat,
                 "flags": flags_out,
                 "cfit": cfit_out,
                 "qfit": qfit_out,
@@ -15387,7 +15447,10 @@ class PSF:
             "y_fit_err",
             "flux_PSF",
             "flux_PSF_err",
+            "flux_PSF_err_stat",
             "flux_PSF_normal",
+            "flux_PSF_err_normal_stat",
+            "flux_PSF_err_inverted_stat",
             "flux_PSF_err_normal",
             "x_fit_normal",
             "y_fit_normal",
@@ -15431,6 +15494,9 @@ class PSF:
             )
             updated.iloc[row_pos, updated.columns.get_indexer(["flux_PSF_err"])] = (
                 df_out["flux_err_e"].to_numpy() / exposure_time
+            )
+            updated.iloc[row_pos, updated.columns.get_indexer(["flux_PSF_err_stat"])] = (
+                df_out["flux_err_stat_e"].to_numpy() / exposure_time
             )
 
         # Compute per-source PSF SNR: |flux| / flux_err (same convention as main.py)
@@ -15480,6 +15546,10 @@ class PSF:
                     updated.iloc[_pos, _gc(["flux_PSF_err_normal"])] = (
                         snap_flux_err_e[_snap_i] / exposure_time
                     )
+                    if is_target_fit and snap_flux_err_stat_e is not None:
+                        updated.iloc[_pos, _gc(["flux_PSF_err_normal_stat"])] = (
+                            snap_flux_err_stat_e[_snap_i] / exposure_time
+                        )
                 updated.iloc[_pos, _gc(["x_fit_normal"])] = snap_x[_snap_i]
                 updated.iloc[_pos, _gc(["y_fit_normal"])] = snap_y[_snap_i]
                 updated.iloc[_pos, _gc(["x_fit_err_normal"])] = snap_xe[_snap_i]
@@ -15549,7 +15619,15 @@ class PSF:
                 _chi2_scale_inv = np.sqrt(np.maximum(_chi2_inv, 1.0))
                 _chi2_scale_inv = np.where(np.isfinite(_chi2_scale_inv) & (_chi2_scale_inv > 0), _chi2_scale_inv, 1.0)
                 _chi2_scale_inv = np.clip(_chi2_scale_inv, 1.0, 10.0)
-                flux_err_inv = flux_err_inv * _chi2_scale_inv
+                flux_err_inv = flux_err_inv * _chi2_scale_inv * _enf
+            flux_err_inv_stat = np.asarray(flux_err_inv, dtype=float).copy()
+            if is_target_fit and _model_frac > 0:
+                _me_inv = _model_frac * np.abs(np.asarray(flux_fit_inv, float))
+                flux_err_inv = np.where(
+                    np.isfinite(flux_err_inv) & np.isfinite(_me_inv),
+                    np.sqrt(np.asarray(flux_err_inv, float) ** 2 + _me_inv**2),
+                    flux_err_inv,
+                )
 
             # Flux in e/s (negative sign because this was measured on inverted image)
             flux_fit_inv_arr = np.asarray(flux_fit_inv, float)
@@ -15569,6 +15647,9 @@ class PSF:
                 updated.iloc[
                     idx_out_inv, _gc_inv(["flux_PSF_err_inverted"])
                 ] = (flux_err_inv_arr / exposure_time)
+                updated.iloc[
+                    idx_out_inv, _gc_inv(["flux_PSF_err_inverted_stat"])
+                ] = (flux_err_inv_stat / exposure_time)
             # Compute inverted instrumental magnitudes (negative flux = fading source)
             with np.errstate(divide="ignore", invalid="ignore"):
                 _inv_flux = np.asarray(updated["flux_PSF_inverted"], dtype=float)
@@ -15746,6 +15827,18 @@ class PSF:
         updated["prob_detect"] = np.nan
         updated["mf_snr"] = np.nan
         updated["delta_chi2"] = np.nan
+        updated["mf_z_eff"] = np.nan
+        updated["mf_shape_w"] = np.nan
+        # Scan-map statistics (matched-filter significance evaluated at
+        # every pixel, the Scorr-equivalent product): value at the fitted
+        # position + the map's own annulus tail fraction.
+        updated["mf_map_snr"] = np.nan
+        updated["mf_map_pfalse"] = np.nan
+        updated["mf_map_nvalid"] = np.nan
+        updated["mf_map_neff"] = np.nan
+        updated["mf_map_zcal"] = np.nan
+        updated["mf_map_pfalse_lo"] = np.nan
+        updated["mf_map_pfalse_hi"] = np.nan
         try:
             _det_inv = (
                 updated["_inverted_fit"].fillna(False).astype(bool).to_numpy()
@@ -15756,23 +15849,30 @@ class PSF:
             _pc = updated.columns.get_loc("prob_detect")
             _zc = updated.columns.get_loc("mf_snr")
             _dc = updated.columns.get_loc("delta_chi2")
+            _ec = updated.columns.get_loc("mf_z_eff")
+            _wc = updated.columns.get_loc("mf_shape_w")
             for _ri in range(len(updated)):
                 _xf = float(updated["x_fit"].iloc[_ri])
                 _yf = float(updated["y_fit"].iloc[_ri])
                 if not (np.isfinite(_xf) and np.isfinite(_yf)):
                     continue
-                _prob, _z, _dchi2 = matched_filter_detection_prob(
-                    ndimage,
-                    epsf_model,
-                    _xf,
-                    _yf,
-                    _half_det,
-                    inverted=bool(_det_inv[_ri]),
+                _prob, _z, _dchi2, _z_eff, _w_shape = (
+                    matched_filter_detection_prob(
+                        ndimage,
+                        epsf_model,
+                        _xf,
+                        _yf,
+                        _half_det,
+                        inverted=bool(_det_inv[_ri]),
+                        return_diagnostics=True,
+                    )
                 )
                 if np.isfinite(_prob):
                     updated.iat[_ri, _pc] = _prob
                     updated.iat[_ri, _zc] = _z
                     updated.iat[_ri, _dc] = _dchi2
+                    updated.iat[_ri, _ec] = _z_eff
+                    updated.iat[_ri, _wc] = _w_shape
         except Exception as _pd_exc:
             log.debug("prob_detect computation failed: %s", _pd_exc)
 
@@ -15847,10 +15947,15 @@ class PSF:
                     _yf = float(updated["y_fit"].iloc[_ri])
                     _prob_row = float(updated["prob_detect"].iloc[_ri])
                     _z_row = float(updated["mf_snr"].iloc[_ri])
+                    _z_eff_row = float(updated["mf_z_eff"].iloc[_ri])
                     if not (
                         np.isfinite(_xf)
                         and np.isfinite(_yf)
-                        and (np.isfinite(_z_row) or np.isfinite(_prob_row))
+                        and (
+                            np.isfinite(_z_eff_row)
+                            or np.isfinite(_z_row)
+                            or np.isfinite(_prob_row)
+                        )
                     ):
                         continue
                     _p_false, _nsites = empirical_false_alarm_prob(
@@ -15873,12 +15978,107 @@ class PSF:
                         exclude_xy=_excl_xy,
                         exclude_radius=_excl_r,
                         z_row=_z_row,
+                        z_eff_row=_z_eff_row,
                     )
                     if np.isfinite(_p_false):
                         updated.iat[_ri, _epc] = _p_false
                     updated.iat[_ri, _enc] = float(_nsites)
             except Exception as _emp_exc:
                 log.debug("empirical FAP computation failed: %s", _emp_exc)
+
+        # ------------------------------------------------------------------
+        # Matched-filter significance-map statistics (target fits only).
+        # mf_snr_map is the backend-agnostic S_corr-equivalent detection
+        # product evaluated at every pixel (see photometry/mf_map.py);
+        # sampling it at the fitted position gives a scan-statistic
+        # significance (mf_map_snr), and the map's own annulus tail
+        # fraction gives a fully-sampled empirical FAP (mf_map_pfalse)
+        # containing the image's real correlated noise and artifact
+        # population -- the same idea as empirical_p_false but over the
+        # complete null field rather than ~60 drawn sites.
+        # ------------------------------------------------------------------
+        if is_target_fit and mf_snr_map is not None:
+            try:
+                from .mf_map import map_target_stats
+
+                _m = np.asarray(mf_snr_map, dtype=np.float64)
+                _ox = float(mf_map_offset[0]) if mf_map_offset else 0.0
+                _oy = float(mf_map_offset[1]) if mf_map_offset else 0.0
+                _r_in_m = (
+                    float(
+                        phot_cfg.get("detection_empirical_annulus_in_fwhm", 3.0)
+                    )
+                    * float(fwhm)
+                )
+                _r_out_m = (
+                    float(
+                        phot_cfg.get(
+                            "detection_empirical_annulus_out_fwhm", 8.0
+                        )
+                    )
+                    * float(fwhm)
+                )
+                _r_out_m = max(_r_out_m, _r_in_m + 2.0)
+                _excl_r_m = max(_r_in_m, 2.5 * float(fwhm))
+                _mask_m = null_mask
+                _excl_m = null_exclude_xy
+                _minpx_m = int(
+                    phot_cfg.get("detection_mf_map_fap_min_px", 200) or 200
+                )
+                _scan_cfg_m = phot_cfg.get(
+                    "detection_mf_map_scan_radius_px", 1.5
+                )
+                if _scan_cfg_m is None:
+                    _scan_cfg_m = 1.5
+                _scan_radius_m = (
+                    float(mf_map_scan_radius)
+                    if mf_map_scan_radius is not None
+                    else float(_scan_cfg_m)
+                )
+                _resel_area_m = float(mf_map_resel_area or 1.0)
+                _c1 = updated.columns.get_loc("mf_map_snr")
+                _c2 = updated.columns.get_loc("mf_map_pfalse")
+                _c3 = updated.columns.get_loc("mf_map_nvalid")
+                _c4 = updated.columns.get_loc("mf_map_neff")
+                _c5 = updated.columns.get_loc("mf_map_zcal")
+                _c6 = updated.columns.get_loc("mf_map_pfalse_lo")
+                _c7 = updated.columns.get_loc("mf_map_pfalse_hi")
+                for _ri in range(len(updated)):
+                    _xf = float(updated["x_fit"].iloc[_ri])
+                    _yf = float(updated["y_fit"].iloc[_ri])
+                    if not (np.isfinite(_xf) and np.isfinite(_yf)):
+                        continue
+                    # Inverted fits (negative residuals, e.g. a fading
+                    # transient on ForceConv=REF differences) score on
+                    # the sign-flipped map, matching the inverted=
+                    # convention of empirical_false_alarm_prob above.
+                    _is_inv = bool(
+                        "_inverted_fit" in updated.columns
+                        and updated["_inverted_fit"].iloc[_ri]
+                    )
+                    _mf_stats = map_target_stats(
+                        -_m if _is_inv else _m,
+                        _xf + _ox,
+                        _yf + _oy,
+                        r_in=_r_in_m,
+                        r_out=_r_out_m,
+                        mask=_mask_m,
+                        exclude_xy=_excl_m,
+                        exclude_radius=_excl_r_m,
+                        edge=int(mf_map_edge or 0),
+                        min_valid=_minpx_m,
+                        scan_radius=_scan_radius_m,
+                        resel_area=_resel_area_m,
+                    )
+                    updated.iat[_ri, _c1] = _mf_stats["value"]
+                    updated.iat[_ri, _c2] = _mf_stats["p_false"]
+                    updated.iat[_ri, _c3] = float(_mf_stats["n_valid"])
+                    updated.iat[_ri, _c4] = _mf_stats["n_eff"]
+                    updated.iat[_ri, _c5] = _mf_stats["z_cal"]
+                    updated.iat[_ri, _c6] = _mf_stats["pfalse_lo"]
+                    updated.iat[_ri, _c7] = _mf_stats["pfalse_hi"]
+            except Exception as _mfm_exc:
+                log.debug("MF-map statistics failed: %s", _mfm_exc)
 
         log.debug("Fitted %s sources in %.2fs", len(updated), time.perf_counter() - t0)
 
@@ -16069,7 +16269,7 @@ class PSF:
             _col_w_factor = 1.0 + 0.15 + 0.20
             _row_h_factor = 1.0 + 0.15 + 0.20 + 0.05 + 0.05
             left, right, bottom, top = 0.05, 0.98, 0.15, 0.90
-            wspace = 0.08
+            wspace = 0.15
             hspace = 0.35
             fig_w = (
                 _col_w_factor
@@ -16163,7 +16363,7 @@ class PSF:
 
             # Target marker colors: primary=white, others=muted teal (was neon cyan)
             _tc_colors = ["white"] + [
-                PLOT_COLORS.get('target_secondary', '#17A2B8')
+                PLOT_COLORS.get('target_secondary', '#005CAB')
             ] * (len(_target_centers) - 1)
 
             kw_bottom = dict(
@@ -16199,7 +16399,6 @@ class PSF:
                     if _trow < len(_target_names)
                     else f"Target {_trow}"
                 )
-                _ax.set_title(_tname, fontsize=8, pad=3)
                 _ax.set_ylabel(_tname, fontsize=8, labelpad=4)
 
                 if plotTarget:
@@ -16217,7 +16416,7 @@ class PSF:
                     _norm = ImageNormalize(
                         _cutout, interval=ZScaleInterval(), stretch=LinearStretch()
                     )
-                _cmap = plt.get_cmap("viridis").copy()
+                _cmap = plt.get_cmap(PLOT_COLORS.get("image_cmap_alt", "viridis")).copy()
                 _cmap = _cmap.with_extremes(bad="none")
                 _im = _ax.imshow(
                     np.ma.array(first_image, mask=~np.isfinite(first_image)),
@@ -16237,7 +16436,7 @@ class PSF:
                     _xy = sources[["x_pix", "y_pix"]].to_numpy(dtype=float)
                     _circles = [Circle((x, y), r) for x, y in _xy]
                     if _circles:
-                        pc = _PC(_circles, edgecolors=PLOT_COLORS.get('epsf_aperture', '#CC79A7'), facecolors="none",
+                        pc = _PC(_circles, edgecolors=PLOT_COLORS.get('epsf_aperture', '#D9A020'), facecolors="none",
                                   linewidths=1.2, alpha=0.9, zorder=10,
                                   label="Input position")
                         _ax.add_collection(pc)
@@ -16272,7 +16471,7 @@ class PSF:
                             rc = _PC(
                                 _rects,
                                 edgecolors=PLOT_COLORS.get(
-                                    'reference', '#0072B2'
+                                    'reference', '#005CAB'
                                 ),
                                 facecolors="none",
                                 linewidths=1.0,
@@ -16383,12 +16582,6 @@ class PSF:
             if psfphot is not None:
                 for _trow, (x0, x1, y0, y1) in enumerate(_target_zooms):
                     ax2, ax2_R, ax2_B = ax_list[_trow][1]
-                    _rname = (
-                        _target_names[_trow]
-                        if _trow < len(_target_names)
-                        else f"Target {_trow}"
-                    )
-                    ax2.set_title(f"Residual - {_rname}", fontsize=8, pad=3)
                     cutout2 = second_image[y0:y1, x0:x1]
                     if plotTarget:
                         _, med2, std2 = sigma_clipped_stats(
@@ -16406,7 +16599,7 @@ class PSF:
                             interval=ZScaleInterval(),
                             stretch=LinearStretch(),
                         )
-                    cmap_vir = plt.get_cmap("viridis").copy()
+                    cmap_vir = plt.get_cmap(PLOT_COLORS.get("image_cmap_alt", "viridis")).copy()
                     cmap_vir = cmap_vir.with_extremes(bad="none")
                     im2 = ax2.imshow(
                         np.ma.array(second_image, mask=~np.isfinite(second_image)),
@@ -16474,7 +16667,7 @@ class PSF:
                     )
                     _draw_right_step(
                         ax2_R, hy2, y0, y1,
-                        color=PLOT_COLORS.get('psf', '#00AA00'),
+                        color=PLOT_COLORS.get('psf', '#4E857B'),
                     )
 
                     _lo_b = np.nanmin(hx2 - exh2)
@@ -16516,7 +16709,7 @@ class PSF:
                         interval=ZScaleInterval(),
                         stretch=LinearStretch(),
                     )
-                    cmap_vir = plt.get_cmap("viridis").copy()
+                    cmap_vir = plt.get_cmap(PLOT_COLORS.get("image_cmap_alt", "viridis")).copy()
                     cmap_vir = cmap_vir.with_extremes(bad="none")
                     im3 = ax3.imshow(
                         np.ma.array(epsf.data, mask=~np.isfinite(epsf.data)),
@@ -16527,11 +16720,6 @@ class PSF:
                     )
                     _epsf_images.append(im3)
                     overlay_mask_hatch(ax3, ~np.isfinite(epsf.data))
-                    ax3.set_title(
-                        f"Oversampled ePSF (x{epsf.oversampling})",
-                        fontsize=7,
-                        pad=2,
-                    )
 
             # ---- Colorbars -------------------------------------------------
             # Every row gets its own colorbar so each target keeps the limits
@@ -16571,7 +16759,7 @@ class PSF:
                     cbar3 = fig.colorbar(
                         _im3, cax=_epsf_cax, orientation="horizontal"
                     )
-                    cbar3.set_label("Normalised PSF")
+                    cbar3.set_label(f"Normalised ePSF (x{epsf.oversampling})")
                     _epsf_cax.xaxis.set_ticks_position("top")
                     _epsf_cax.xaxis.set_label_position("top")
 
@@ -16608,7 +16796,7 @@ class PSF:
                 # identified by its marker colour (primary=white, others=muted teal).
                 if len(_target_names) > 1:
                     for _ti, _tname in enumerate(_target_names):
-                        _mc = _tc_colors[_ti] if _ti < len(_tc_colors) else PLOT_COLORS.get('target_secondary', '#17A2B8')
+                        _mc = _tc_colors[_ti] if _ti < len(_tc_colors) else PLOT_COLORS.get('target_secondary', '#005CAB')
                         _valid.append(
                             _Line2D([0], [0], marker="x", color=_mc,
                                     markersize=6, markeredgewidth=1.5,
@@ -16796,7 +16984,7 @@ class PSF:
                 if hi is not None:
                     ax1d.axvline(hi, color="0.25", lw=0.5, ls="--")
             if orig_arr is not None and np.isfinite(orig_arr[i]):
-                ax1d.axvline(orig_arr[i], color=PLOT_COLORS.get('threshold_line', '#D9A05B'), lw=0.5, ls=":")
+                ax1d.axvline(orig_arr[i], color=PLOT_COLORS.get('threshold_line', '#D9A020'), lw=0.5, ls=":")
 
             for j in range(i):
                 ax2d = axgrid[i, j]
@@ -16812,9 +17000,9 @@ class PSF:
 
                 if orig_arr is not None:
                     if np.isfinite(orig_arr[j]):
-                        ax2d.axvline(orig_arr[j], color=PLOT_COLORS.get('threshold_line', '#D9A05B'), lw=0.5, ls=":")
+                        ax2d.axvline(orig_arr[j], color=PLOT_COLORS.get('threshold_line', '#D9A020'), lw=0.5, ls=":")
                     if np.isfinite(orig_arr[i]):
-                        ax2d.axhline(orig_arr[i], color=PLOT_COLORS.get('threshold_line', '#D9A05B'), lw=0.5, ls=":")
+                        ax2d.axhline(orig_arr[i], color=PLOT_COLORS.get('threshold_line', '#D9A020'), lw=0.5, ls=":")
 
         fig.suptitle("PSF MCMC posterior", y=0.98, fontsize=10)
         fig.savefig(
