@@ -654,6 +654,10 @@ def _extract_match_points_from_solve_field(
     Column order is not guaranteed, so we select columns by value ranges and
     validate them using angular separation between the input RA/Dec and the
     `initial_wcs` prediction at (x,y).
+
+    solve-field pixel coordinates are FITS 1-based; they are returned
+    converted to 0-based (astropy ``origin=0``) so downstream WCS evaluation
+    and refits share one convention.
     """
     if not match_path or not os.path.isfile(match_path):
         return None
@@ -663,8 +667,8 @@ def _extract_match_points_from_solve_field(
     ra_list: list[float] = []
     dec_list: list[float] = []
 
-    # FITS convention: solve-field pixel coords are treated as 1-based.
-    with open(match_path, "r", encoding="utf-8", errors="ignore") as f:
+    # solve-field pixel coords are FITS 1-based; convert to 0-based below.
+    with open(match_path, "r", encoding="utf-8") as f:
         for ln, line in enumerate(f):
             if ln >= max_lines:
                 break
@@ -739,8 +743,9 @@ def _extract_match_points_from_solve_field(
             ra_val = vals[rai]
             dec_val = vals[decj]
 
-            pix_x.append(float(x_val))
-            pix_y.append(float(y_val))
+            # 1-based FITS pixel coords -> 0-based.
+            pix_x.append(float(x_val) - 1.0)
+            pix_y.append(float(y_val) - 1.0)
             ra_list.append(float(ra_val))
             dec_list.append(float(dec_val))
 
@@ -770,6 +775,10 @@ def _extract_corr_points_from_solve_field(
 
     This is preferred over parsing *.match text because column names are explicit.
     Typical astrometry.net columns include field_x/field_y and index_ra/index_dec.
+
+    ``field_x``/``field_y`` are FITS 1-based pixel coordinates; they are
+    returned converted to 0-based (astropy ``origin=0``) so downstream WCS
+    evaluation and refits share one convention.
     """
     if not corr_path or not os.path.isfile(corr_path):
         return None
@@ -839,6 +848,10 @@ def _extract_corr_points_from_solve_field(
     if len(x) < 5:
         return None
 
+    # FITS 1-based field coords -> 0-based.
+    x = x - 1.0
+    y = y - 1.0
+
     # Cap the point count for the downstream fit; sample evenly by row order.
     if len(x) > max_points:
         idx = np.linspace(0, len(x) - 1, max_points, dtype=int)
@@ -880,29 +893,25 @@ def _best_wcs_match_separation_stats_arcsec(
     dec_deg: np.ndarray,
 ) -> tuple[float, float, float]:
     """
-    Separation stats under both pixel-origin hypotheses; returns the better.
-
-    Returns:
-        (median_arcsec, p95_arcsec, applied_shift_px)
+    Separation stats under the three pixel-origin hypotheses {-1, 0, +1};
+    returns the best.  ``applied_shift_px`` is the shift added to the input
+    coords for the winning hypothesis.
     """
     if wcs_obj is None:
         logger.debug("_best_wcs_match_separation_stats_arcsec: wcs_obj is None")
         return np.nan, np.nan, 0.0
-    med1, p951 = _wcs_match_separation_stats_arcsec(
-        wcs_obj, x_pix, y_pix, ra_deg, dec_deg
-    )
-    x0 = np.asarray(x_pix, dtype=float) + 1.0
-    y0 = np.asarray(y_pix, dtype=float) + 1.0
-    med0, p950 = _wcs_match_separation_stats_arcsec(wcs_obj, x0, y0, ra_deg, dec_deg)
-    if np.isfinite(med0) and np.isfinite(med1):
-        if med0 + 1e-6 < med1:
-            return float(med0), float(p950), 1.0
-        return float(med1), float(p951), 0.0
-    if np.isfinite(med1):
-        return float(med1), float(p951), 0.0
-    if np.isfinite(med0):
-        return float(med0), float(p950), 1.0
-    return np.nan, np.nan, 0.0
+    x_pix = np.asarray(x_pix, dtype=float)
+    y_pix = np.asarray(y_pix, dtype=float)
+    best = (np.nan, np.nan, 0.0)
+    for shift in (0.0, -1.0, 1.0):
+        med, p95 = _wcs_match_separation_stats_arcsec(
+            wcs_obj, x_pix + shift, y_pix + shift, ra_deg, dec_deg
+        )
+        if np.isfinite(med) and (
+            not np.isfinite(best[0]) or med + 1e-6 < best[0]
+        ):
+            best = (float(med), float(p95), float(shift))
+    return best
 
 
 def wcs_world_to_pixel(
@@ -1152,56 +1161,6 @@ def _log_header_distortion_coefficients(
         )
 
 
-def _filter_points_against_initial_wcs(
-    initial_wcs: WCS,
-    x_pix: np.ndarray,
-    y_pix: np.ndarray,
-    ra_deg: np.ndarray,
-    dec_deg: np.ndarray,
-    *,
-    max_sep_arcsec: float = 3.0,
-    clip_sigma: float = 3.5,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, float, float]:
-    """
-    Reject outlier pixel<->sky matches using residuals to initial_wcs.
-    Returns filtered arrays, number removed, and pre-filter med/p95 residuals.
-    """
-    sky_true = SkyCoord(ra=ra_deg * u.deg, dec=dec_deg * u.deg, frame="icrs")
-    ra_p, dec_p = initial_wcs.all_pix2world(x_pix, y_pix, 0)
-    sky_pred = SkyCoord(
-        ra=np.asarray(ra_p) * u.deg, dec=np.asarray(dec_p) * u.deg, frame="icrs"
-    )
-    sep = np.asarray(sky_pred.separation(sky_true).to(u.arcsec).value, dtype=float)
-    if sep.size == 0:
-        return x_pix, y_pix, ra_deg, dec_deg, 0, np.nan, np.nan
-
-    med0 = float(np.nanmedian(sep))
-    p950 = float(np.nanpercentile(sep, 95.0))
-    good = np.isfinite(sep)
-    if np.isfinite(max_sep_arcsec) and max_sep_arcsec > 0:
-        good &= sep <= float(max_sep_arcsec)
-
-    # MAD-based clip around the median to suppress residual outliers.
-    if np.any(good):
-        s = sep[good]
-        med = float(np.nanmedian(s))
-        mad = float(np.nanmedian(np.abs(s - med)))
-        sigma_robust = 1.4826 * mad if np.isfinite(mad) and mad > 0 else 0.0
-        if sigma_robust > 0 and np.isfinite(clip_sigma) and clip_sigma > 0:
-            good &= sep <= (med + float(clip_sigma) * sigma_robust)
-
-    removed = int(len(sep) - int(np.count_nonzero(good)))
-    return (
-        x_pix[good],
-        y_pix[good],
-        ra_deg[good],
-        dec_deg[good],
-        removed,
-        med0,
-        p950,
-    )
-
-
 def load_background_std(background_std) -> np.ndarray:
     """
     Load background standard deviation from a FITS file or use a 2D array.
@@ -1308,7 +1267,13 @@ def _build_scale_args(
         str(scale_high),
     ]
     if background_std is not None:
-        out += ["--sigma", str(background_std)]
+        try:
+            out += ["--sigma", str(float(background_std))]
+        except (TypeError, ValueError):
+            logger.warning(
+                "Ignoring non-numeric wcs background_std=%r for solve-field --sigma.",
+                background_std,
+            )
     if include_pos and ra is not None and dec is not None:
         out += [
             "--ra",
@@ -1575,7 +1540,7 @@ def _solve_nsigma_for_count(n_det, cfg_val, sparse_nsigma):
     return cfg_val
 
 
-def _detect_solve_sources(image, nsigma, max_n=500):
+def _detect_solve_sources(image, nsigma, max_n=500, fwhm=3.0):
     """
     Relaxed source detection used to feed solve-field on starved fields.
 
@@ -1601,7 +1566,12 @@ def _detect_solve_sources(image, nsigma, max_n=500):
         noise = mad_std(data[finite], ignore_nan=True)
         if not np.isfinite(noise) or noise <= 0:
             return None, None
-        finder = DAOStarFinder(fwhm=3.0, threshold=float(nsigma) * noise)
+        try:
+            finder = DAOStarFinder(
+                fwhm=float(fwhm), threshold=float(nsigma) * noise
+            )
+        except (TypeError, ValueError):
+            finder = DAOStarFinder(fwhm=3.0, threshold=float(nsigma) * noise)
         with warnings.catch_warnings():
             # NoDetectionsWarning is the common starved-field outcome.
             warnings.simplefilter("ignore")
@@ -1751,6 +1721,120 @@ def _set_flag_value(args, flag, value):
         i += 1
     out += [flag, str(value)]
     return out
+
+
+def _drop_flag(args: list, flag: str) -> list:
+    """Return args with every ``flag value`` pair (or bare flag) removed.
+
+    A following token is only consumed as the flag's value when it is not
+    itself a flag and is not the last argument (the input path is always
+    last).
+    """
+    out = []
+    i = 0
+    while i < len(args):
+        if args[i] == flag:
+            if i + 1 < len(args) - 1 and not str(args[i + 1]).startswith("--"):
+                i += 2
+            else:
+                i += 1
+            continue
+        out.append(args[i])
+        i += 1
+    return out
+
+
+_SOLVEFIELD_FLAGS_CACHE: dict = {}
+
+
+def _parse_solvefield_flags(help_text: str) -> frozenset:
+    """Long-option names present in ``solve-field --help`` output."""
+    return frozenset(re.findall(r"--[a-zA-Z0-9][a-zA-Z0-9_-]*", help_text or ""))
+
+
+def _known_solvefield_flags(exe: str) -> frozenset:
+    """Options this solve-field binary recognises (cached per executable)."""
+    key = str(exe)
+    if key not in _SOLVEFIELD_FLAGS_CACHE:
+        flags = frozenset()
+        try:
+            out = subprocess.run(
+                [key, "--help"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            flags = _parse_solvefield_flags(
+                (out.stdout or "") + (out.stderr or "")
+            )
+        except Exception:
+            flags = frozenset()
+        _SOLVEFIELD_FLAGS_CACHE[key] = flags
+    return _SOLVEFIELD_FLAGS_CACHE[key]
+
+
+def _filter_solvefield_args(args: list, exe: str) -> list:
+    """Drop ``--flag value`` pairs this solve-field build does not recognise.
+
+    A verbatim passthrough (``solve_field_extra_args``, ``--depth``,
+    ``--odds-to-solve``, ``--parity``) naming an unimplemented option makes
+    every attempt fail with "unrecognized option", burning the whole cascade
+    budget on identical errors.  Check each ``--flag`` against the binary's
+    own ``--help`` and remove unknown ones loudly.  A value token is only
+    dropped with its flag when it cannot be the input file (never the last
+    argument) and is not itself a flag.
+    """
+    known = _known_solvefield_flags(exe)
+    if not known:
+        return list(args)
+    out = []
+    dropped = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        stok = str(tok)
+        if stok.startswith("--") and stok.split("=", 1)[0] not in known:
+            dropped.append(stok)
+            # --flag=value carries its value inline; for the two-token form,
+            # drop a following value token unless it is another flag or the
+            # trailing positional (the input file is always last).
+            if (
+                "=" not in stok
+                and i + 1 < len(args) - 1
+                and not str(args[i + 1]).startswith("-")
+            ):
+                i += 2
+            else:
+                i += 1
+            continue
+        out.append(tok)
+        i += 1
+    if dropped:
+        logger.warning(
+            "solve-field at %s does not recognise %s; dropping them "
+            "from every attempt (check the flag names against `solve-field --help`).",
+            exe,
+            dropped,
+        )
+    return out
+
+
+def _remove_solver_side_products(dirname: str, image_base: str) -> None:
+    """Remove solve-field byproducts named after the input stem.
+
+    ``{base}.new`` (the fits2fits augmented FITS, image-sized) and
+    ``{base}-indx.xyls`` carry no invocation tag, so the tagged glob in
+    ``_solve_artifact_glob`` never reaches them.
+    """
+    for f in (
+        os.path.join(dirname, image_base + ".new"),
+        os.path.join(dirname, image_base + "-indx.xyls"),
+    ):
+        if os.path.isfile(f):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
 
 
 def _should_verify_input_wcs(
@@ -2197,6 +2281,12 @@ class WCSSolver:
                             os.remove(wcs_file)
                         except OSError:
                             pass
+            if not timed_out and pro.returncode not in (0, None):
+                logger.warning(
+                    "solve-field exited with code %s (see %s)",
+                    pro.returncode,
+                    logpath,
+                )
             self.clean_log(logpath)
             # An unreadable or empty index directory means every remaining
             # attempt fails identically; stop the solve rather than burn
@@ -2914,7 +3004,8 @@ class WCSSolver:
             # CD maps pixel -> tangent-plane degrees (xi, eta).
             cd11, cd12 = float(coef_xi[1]), float(coef_xi[2])
             cd21, cd22 = float(coef_eta[1]), float(coef_eta[2])
-            # CRVAL is the sky at CRPIX=(xc, yc) where dx=dy=0.
+            # CRVAL is the sky at CRPIX=(xc, yc) where dx=dy=0.  Inputs are
+            # 0-based pixels; CRPIX is a FITS (1-based) keyword -> +1.
             crval1 = ra0 + float(coef_xi[0]) / cos_dec0
             crval2 = dec0 + float(coef_eta[0])
 
@@ -2924,8 +3015,8 @@ class WCSSolver:
                     "CD1_2": cd12,
                     "CD2_1": cd21,
                     "CD2_2": cd22,
-                    "CRPIX1": xc,
-                    "CRPIX2": yc,
+                    "CRPIX1": xc + 1.0,
+                    "CRPIX2": yc + 1.0,
                     "CRVAL1": crval1,
                     "CRVAL2": crval2,
                 },
@@ -3377,23 +3468,33 @@ class WCSSolver:
         blind_timeout_sec = max(
             timeout_sec, _wcs_cfg_float(wcs_cfg, "blind_cpulimit", 300.0)
         )
+        # Whether an ordinary solve failure may fall back to the input
+        # header WCS.  When False the caller distrusts the header WCS
+        # (redo_wcs=True semantics), so internal fallbacks must return
+        # np.nan rather than self.header.
+        allow_input_fallback = _wcs_cfg_bool(
+            wcs_cfg, "allow_fallback_to_existing_on_solve_fail", False
+        )
         # Shared wall-clock budget for every solve-field attempt in this
         # call (all retries, tweak orders, and downsample levels).  Without
         # it a field that fails everywhere burns each per-attempt cpulimit
         # in sequence - tens of minutes to hours.  null or <=0 disables.
-        # When the input header already carries a usable WCS, a failed
-        # solve falls back to it anyway (see below), so a shorter budget
-        # produces the same result sooner.
+        # When the input header already carries a usable WCS AND the config
+        # permits falling back to it, a failed solve falls back anyway, so
+        # a shorter budget produces the same result sooner.  When fallback
+        # is disallowed the rescue ladder is the only thing standing
+        # between the frame and a WCS failure - give it the full budget.
         try:
             _has_input_wcs = get_wcs(self.header) is not None
         except Exception:
             _has_input_wcs = False
+        _use_input_budget = _has_input_wcs and allow_input_fallback
         _budget_key = (
             "solve_field_input_wcs_budget"
-            if _has_input_wcs
+            if _use_input_budget
             else "solve_field_total_budget"
         )
-        _budget_default = 60.0 if _has_input_wcs else 1800.0
+        _budget_default = 60.0 if _use_input_budget else 1800.0
         try:
             _total_budget_sec = float(wcs_cfg.get(_budget_key, _budget_default) or 0.0)
         except (TypeError, ValueError):
@@ -3403,7 +3504,7 @@ class WCSSolver:
                 wcs_cfg.get(_budget_key),
             )
             _total_budget_sec = 0.0
-        if _has_input_wcs and 0 < _total_budget_sec < 1800.0:
+        if _use_input_budget and 0 < _total_budget_sec < 1800.0:
             logger.debug(
                 "Input header WCS is usable; capping solve-field budget "
                 "at %.0f s (wcs.solve_field_input_wcs_budget).",
@@ -3430,7 +3531,9 @@ class WCSSolver:
         wcs_file = os.path.join(dirname, f"astrometry_{_tmp_tag}.wcs.fits")
         if os.path.isfile(wcs_file):
             os.remove(wcs_file)
-        astrometry_log_fpath = os.path.join(dirname, f"Astrometry_{base}.log")
+        astrometry_log_fpath = os.path.join(
+            dirname, f"Astrometry_{_tmp_tag}.log"
+        )
         sextractor_exe = wcs_cfg.get("sextractor_exe_loc") or _resolve_sextractor_exe()
         use_sextractor = sextractor_exe is not None
         # --- Create a temporary SExtractor config file ---
@@ -3703,29 +3806,44 @@ class WCSSolver:
             #   image already carries WCS keywords.  Handedness is an
             #   instrument property (unlike pointing, it is rarely
             #   wrong), and fixing it halves the index space searched.
-            #   --depth / --logodds: optional pass-throughs for sparse
+            #   --depth / --odds-to-solve: optional pass-throughs for sparse
             #   fields and marginal matches.
             #   solve_field_extra_args: verbatim escape hatch for any
-            #   other flag the caller wants on every attempt.
+            #   other flag the caller wants on every attempt.  Passthrough
+            #   flags are checked against `solve-field --help` below: an
+            #   unrecognised option fails every attempt identically, so
+            #   unknown flags are dropped with a warning instead.
             _parity = _solve_field_parity(wcs_cfg, self.header)
+            _parity_auto_derived = _parity is not None and str(
+                wcs_cfg.get("solve_field_parity", "auto") or ""
+            ).lower() in ("auto", "true", "yes")
+            _passthrough = []
             if _parity is not None:
-                common_args.insert(-1, "--parity")
-                common_args.insert(-1, _parity)
+                _passthrough += ["--parity", _parity]
                 logger.debug("solve-field parity hint: --parity %s", _parity)
             _depth = wcs_cfg.get("solve_field_depth", None)
             if _depth is not None:
-                common_args.insert(-1, "--depth")
-                common_args.insert(-1, str(_depth))
+                _passthrough += ["--depth", str(_depth)]
             _logodds = wcs_cfg.get("solve_field_logodds", None)
             if _logodds is not None:
-                common_args.insert(-1, "--logodds")
-                common_args.insert(-1, str(_logodds))
+                _passthrough += ["--odds-to-solve", str(_logodds)]
             _extra = wcs_cfg.get("solve_field_extra_args", None)
             if _extra:
                 if not isinstance(_extra, (list, tuple)):
                     _extra = [_extra]
                 for _a in _extra:
-                    common_args.insert(-1, str(_a))
+                    _passthrough.append(str(_a))
+            # Validate the passthrough flags against this binary's --help:
+            # an unrecognised option fails every attempt identically.  The
+            # pipeline's own structural args are always valid, so only the
+            # passthrough segment is checked (fpath appended as the
+            # protected trailing positional).
+            if _passthrough:
+                _passthrough = _filter_solvefield_args(
+                    _passthrough + [str(self.fpath)],
+                    getattr(self, "_solvefield_exe", ""),
+                )[:-1]
+                common_args[-1:-1] = _passthrough
             # Tweak order(s) for solve-field. Single int or list, e.g. YAML:
             #   solve_field_tweak_order: 5
             #   solve_field_tweak_orders: [5, 3, 2, 1, 0]
@@ -3825,6 +3943,9 @@ class WCSSolver:
                 _det_xy2, _det_flux2 = _detect_solve_sources(
                     self.image,
                     _wcs_cfg_float(wcs_cfg, "solve_field_sparse_detect_sigma", 2.5),
+                    fwhm=_resolve_sextractor_conv_fwhm_pixels(
+                        wcs_cfg, self.header, self.default_input
+                    ),
                 )
                 if _det_xy2 is not None and len(_det_xy2) >= _min_xyls_src:
                     _xyls_xy = _det_xy2
@@ -4748,6 +4869,46 @@ class WCSSolver:
                     _solved = True
                     break
 
+            # Last resort: every attempt above was constrained to the parity
+            # derived from the input header CD.  When that sign is wrong the
+            # whole cascade is guaranteed to fail - and a wrong sign is
+            # exactly the failure mode redo_wcs=True exists to fix - so make
+            # one parity-free blind attempt before giving up.
+            if (
+                not _solved
+                and not os.path.isfile(wcs_file)
+                and _parity_auto_derived
+            ):
+                logger.warning(
+                    "All solve attempts failed under the --parity hint from "
+                    "the input header; retrying once blind with no parity "
+                    "constraint (the input CD sign may be wrong)."
+                )
+                _solved_pos_hint = None
+                args_nopar = (
+                    _drop_flag(
+                        common_args
+                        + [
+                            "--tweak-order",
+                            str(tweak_orders[0]),
+                            "--no-verify",
+                        ]
+                        + scale_only_args,
+                        "--parity",
+                    )
+                )
+                args_nopar = _with_solve_cpulimit(
+                    args_nopar, blind_timeout_sec
+                )
+                if self._run_solve_field(
+                    args_nopar,
+                    wcs_file,
+                    blind_timeout_sec,
+                    astrometry_log_fpath,
+                ):
+                    logger.log(STATUS, "WCS solved with parity-free blind solve")
+                    _solved = True
+
             # The attempt cascade is over; release the shared budget so a
             # later reuse of this instance starts fresh.
             self._solve_deadline = None
@@ -4777,21 +4938,30 @@ class WCSSolver:
             # --- If still not solved, return NaN ---
             if not os.path.isfile(wcs_file):
                 # Final fallback: if the input header already contains a usable WCS,
-                # keep and return it when solve-field/scamp solving fails.
-                try:
-                    _ = get_wcs(self.header)
-                    logger.warning(
-                        "Could not solve a new WCS; falling back to original header WCS."
-                    )
-                    for f in [scamp_temp, xyls_temp, os.path.join(dirname, "none")]:
-                        if os.path.isfile(f):
-                            os.remove(f)
-                    return self.header
-                except Exception:
-                    pass
+                # keep and return it when solve-field/scamp solving fails -
+                # unless the config explicitly forbids reusing it.
+                if allow_input_fallback:
+                    try:
+                        _ = get_wcs(self.header)
+                        logger.warning(
+                            "Could not solve a new WCS; falling back to original header WCS."
+                        )
+                        for f in [scamp_temp, xyls_temp, os.path.join(dirname, "none")]:
+                            if os.path.isfile(f):
+                                os.remove(f)
+                        _remove_solver_side_products(dirname, base)
+                        return self.header
+                    except Exception:
+                        pass
                 for f in [scamp_temp, xyls_temp, os.path.join(dirname, "none")]:
                     if os.path.isfile(f):
                         os.remove(f)
+                _remove_solver_side_products(dirname, base)
+                if _has_input_wcs and not allow_input_fallback:
+                    logger.warning(
+                        "wcs.allow_fallback_to_existing_on_solve_fail=False: "
+                        "not reusing the input header WCS."
+                    )
                 logger.warning("\tCould not solve WCS - returning NaN")
                 return np.nan
 
@@ -4885,6 +5055,51 @@ class WCSSolver:
                                     _hint_dec,
                                     _pos_tol,
                                 )
+                    # Target containment: independent of how the solve
+                    # converged (hinted or blind), a WCS that places the
+                    # configured target outside the frame cannot describe
+                    # this field.  This is the only positional guard the
+                    # blind-solve path ever gets.
+                    if (
+                        _solved_scale_ok
+                        and _solved_pos_ok
+                        and ra is not None
+                        and dec is not None
+                    ):
+                        try:
+                            _tra = float(ra)
+                            _tdec = float(dec)
+                            if np.isfinite(_tra) and np.isfinite(_tdec):
+                                _tx, _ty = _solved_wcs.all_world2pix(
+                                    _tra, _tdec, 0
+                                )
+                                _tx = float(np.asarray(_tx).ravel()[0])
+                                _ty = float(np.asarray(_ty).ravel()[0])
+                                _ny_i = int(self.image.shape[0])
+                                _nx_i = int(self.image.shape[1])
+                                _marg = 0.05 * max(_nx_i, _ny_i)
+                                if not (
+                                    -_marg <= _tx <= _nx_i + _marg
+                                    and -_marg <= _ty <= _ny_i + _marg
+                                ):
+                                    _solved_pos_ok = False
+                                    logger.warning(
+                                        "Solved WCS places the target "
+                                        "(ra=%.4f dec=%.4f) at pixel "
+                                        "(%.1f, %.1f) - outside the %dx%d "
+                                        "frame; rejecting solve.",
+                                        _tra,
+                                        _tdec,
+                                        _tx,
+                                        _ty,
+                                        _nx_i,
+                                        _ny_i,
+                                    )
+                        except Exception as _cont_exc:
+                            logger.debug(
+                                "Target-containment check skipped: %s",
+                                _cont_exc,
+                            )
             except Exception as _val_exc:
                 log_warning_from_exception(
                     logger, "Solved-WCS sanity validation skipped", _val_exc
@@ -4893,22 +5108,24 @@ class WCSSolver:
                 logger.warning(
                     "Solved WCS failed sanity validation; treating solve as failed."
                 )
-                try:
-                    _ = get_wcs(self.header)
-                    logger.warning(
-                        "Solved WCS rejected; falling back to original header WCS."
-                    )
-                    for f in [
-                        scamp_temp,
-                        xyls_temp,
-                        wcs_file,
-                        os.path.join(dirname, "none"),
-                    ]:
-                        if os.path.isfile(f):
-                            os.remove(f)
-                    return self.header
-                except Exception:
-                    pass
+                if allow_input_fallback:
+                    try:
+                        _ = get_wcs(self.header)
+                        logger.warning(
+                            "Solved WCS rejected; falling back to original header WCS."
+                        )
+                        for f in [
+                            scamp_temp,
+                            xyls_temp,
+                            wcs_file,
+                            os.path.join(dirname, "none"),
+                        ]:
+                            if os.path.isfile(f):
+                                os.remove(f)
+                        _remove_solver_side_products(dirname, base)
+                        return self.header
+                    except Exception:
+                        pass
                 for f in [
                     scamp_temp,
                     xyls_temp,
@@ -4917,6 +5134,12 @@ class WCSSolver:
                 ]:
                     if os.path.isfile(f):
                         os.remove(f)
+                _remove_solver_side_products(dirname, base)
+                if _has_input_wcs and not allow_input_fallback:
+                    logger.warning(
+                        "wcs.allow_fallback_to_existing_on_solve_fail=False: "
+                        "not reusing the input header WCS."
+                    )
                 return np.nan
 
             # --- Clean up temporary files ---
@@ -5043,6 +5266,68 @@ class WCSSolver:
                                 "solved_wcs_for_compare is None, skipping comparison"
                             )
                             med_sv, p95_sv, sh_sv = np.nan, np.nan, 0.0
+                        # Out-of-sample check: the separations above are
+                        # measured on solve-field's own correspondences -
+                        # the solver was fit to them, so they flatter the
+                        # solved WCS.  Re-derive the comparison against the
+                        # detected source list instead: index positions are
+                        # projected through each WCS and matched to
+                        # detections that never entered the solver's fit.
+                        if (
+                            _det_xy is not None
+                            and len(_det_xy) >= 5
+                            and input_wcs_for_compare is not None
+                            and solved_wcs_for_compare is not None
+                        ):
+                            _ver_rad = max(
+                                2.0,
+                                2.0 * float(pixel_scale)
+                                if pixel_scale
+                                else 2.0,
+                            )
+                            _hm_in, _hp_in, _hn_in = verify_wcs_residuals(
+                                input_wcs_for_compare,
+                                _det_xy[:, 0],
+                                _det_xy[:, 1],
+                                ra_d,
+                                dec_d,
+                                _ver_rad,
+                            )
+                            _hm_sv, _hp_sv, _hn_sv = verify_wcs_residuals(
+                                solved_wcs_for_compare,
+                                _det_xy[:, 0],
+                                _det_xy[:, 1],
+                                ra_d,
+                                dec_d,
+                                _ver_rad,
+                            )
+                            if _hn_in >= 5 and _hn_sv >= 5:
+                                logger.info(
+                                    "WCS compare on detected sources "
+                                    "(out-of-sample, n=%d/%d): input "
+                                    "med/p95=%.3f/%.3f, solved "
+                                    "med/p95=%.3f/%.3f arcsec",
+                                    _hn_in,
+                                    _hn_sv,
+                                    float(_hm_in),
+                                    float(_hp_in),
+                                    float(_hm_sv),
+                                    float(_hp_sv),
+                                )
+                                med_in, p95_in = _hm_in, _hp_in
+                                med_sv, p95_sv = _hm_sv, _hp_sv
+                            elif _hn_in >= 5 > _hn_sv:
+                                # The input WCS lands index stars on real
+                                # detections while the solved WCS does not -
+                                # decisive evidence against the solve.
+                                logger.warning(
+                                    "Solved WCS matches only %d detected "
+                                    "sources to index stars (input: %d); "
+                                    "treating solve as not better.",
+                                    _hn_sv,
+                                    _hn_in,
+                                )
+                                med_sv, p95_sv = np.inf, np.inf
                         logger.log(
                             STATUS,
                             ascii_table(
@@ -5269,6 +5554,29 @@ class WCSSolver:
                         logger, "WCS input-vs-solved comparison skipped", exc
                     )
 
+                if keep_input_wcs_full and not allow_input_fallback:
+                    # keep_input_wcs_if_solved_not_better wants the input
+                    # WCS kept, but the config explicitly forbids reusing
+                    # it - the strict flag wins.
+                    logger.warning(
+                        "wcs.allow_fallback_to_existing_on_solve_fail=False "
+                        "overrides keep_input_wcs_if_solved_not_better: "
+                        "treating the solve as failed."
+                    )
+                    keep_input_wcs_full = False
+                    for f in [
+                        scamp_temp,
+                        wcs_file,
+                        os.path.join(dirname, "none"),
+                    ]:
+                        if f and os.path.isfile(f):
+                            try:
+                                os.remove(f)
+                            except OSError:
+                                pass
+                    _remove_solver_side_products(dirname, base)
+                    return np.nan
+
                 if keep_input_wcs_full:
                     try:
                         self.header["NAXIS1"] = self.image.shape[1]
@@ -5299,6 +5607,7 @@ class WCSSolver:
                                     os.remove(f)
                                 except OSError:
                                     pass
+                        _remove_solver_side_products(dirname, base)
                         logger.info(
                             "Kept original input WCS (solved WCS not better on matched points)."
                         )
@@ -5519,7 +5828,7 @@ class WCSSolver:
                                 _restore_input_wcs_inplace()
                             except Exception:
                                 return np.nan
-                            return self.header
+                            return self.header if allow_input_fallback else np.nan
                     else:
                         try:
                             scale = pixel_area_scale_arcsec(
@@ -5546,7 +5855,11 @@ class WCSSolver:
                                         _restore_input_wcs_inplace()
                                     except Exception:
                                         return np.nan
-                                    return self.header
+                                    return (
+                                        self.header
+                                        if allow_input_fallback
+                                        else np.nan
+                                    )
                                 return np.nan
                         except Exception as ev:
                             log_warning_from_exception(
@@ -5573,6 +5886,7 @@ class WCSSolver:
                                 pass
                 if os.path.isfile(wcs_file):
                     os.remove(wcs_file)
+                _remove_solver_side_products(dirname, base)
                 return self.header
             except Exception as e:
                 for f in [
@@ -5586,6 +5900,7 @@ class WCSSolver:
                         except OSError:
                             pass
                 logger.exception("Failed to update header from WCS file: %s", e)
+                _remove_solver_side_products(dirname, base)
                 if _input_header_wcs_valid:
                     # The merge may have stripped WCS keywords from
                     # self.header before failing; restore the input WCS so
@@ -5606,5 +5921,5 @@ class WCSSolver:
                         )
                     except Exception:
                         pass
-                    return self.header
+                    return self.header if allow_input_fallback else np.nan
                 return np.nan
