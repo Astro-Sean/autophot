@@ -9991,7 +9991,7 @@ class ImageDistortionCorrector:
                         ha="right",
                         va="top",
                         bbox=dict(
-                            boxstyle="round,pad=0.3", facecolor="lightgrey", alpha=0.7
+                            boxstyle="round,pad=0.3", facecolor="#8C9B97", alpha=0.7
                         ),
                         zorder=20,
                     )
@@ -10720,7 +10720,7 @@ class ImageDistortionCorrector:
                 fmt="o",
                 markersize=get_marker_size("medium"),
                 color=get_ransac_color("alignment"),
-                ecolor="lightgrey",
+                ecolor="#8C9B97",
                 elinewidth=0.5,
                 capsize=get_marker_size("medium") / 4,
                 alpha=get_alpha("dark"),
