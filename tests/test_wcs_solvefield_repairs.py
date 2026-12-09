@@ -271,3 +271,93 @@ def test_plate_solve_target_containment_rejects_wrong_field(tmp_path):
 
     out = solver.plate_solve(solvefield_exe=sys.executable)
     assert isinstance(out, float) and np.isnan(out)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="posix paths assumed")
+def test_plate_solve_strict_mode_honors_measured_keep(tmp_path, monkeypatch):
+    """A measured not-better keep is verification, not fallback: strict
+    mode must keep the input WCS rather than failing the frame."""
+    import autophot.pipeline.wcs as wcs_mod
+
+    w_in = _simple_wcs(nx=64, ny=64)
+    w_sv = _simple_wcs(nx=64, ny=64)
+    fpath = tmp_path / "frame.fits"
+    img = _write_input_fits(fpath, w_in.to_header())
+
+    def fake_solve(args, wcs_file, timeout_sec, logpath):
+        fits.writeto(
+            wcs_file,
+            np.zeros((64, 64), dtype=np.float32),
+            w_sv.to_header(),
+            overwrite=True,
+        )
+        return True
+
+    pts = (
+        np.linspace(8, 56, 10),
+        np.linspace(8, 56, 10),
+        np.full(10, 150.0),
+        np.full(10, 2.0),
+    )
+    stats = iter([(0.069, 0.189, 0.0), (0.074, 0.170, 0.0)])
+    monkeypatch.setattr(
+        wcs_mod,
+        "_extract_corr_points_from_solve_field",
+        lambda *a, **k: pts,
+    )
+    monkeypatch.setattr(
+        wcs_mod,
+        "_best_wcs_match_separation_stats_arcsec",
+        lambda *a, **k: next(stats, (np.nan, np.nan, 0.0)),
+    )
+
+    solver = WCSSolver(str(fpath), img, w_in.to_header(), _solver_cfg())
+    solver._run_solve_field = fake_solve
+
+    out = solver.plate_solve(solvefield_exe=sys.executable)
+    assert isinstance(out, fits.Header)
+    assert not solver.solved_new_wcs  # input kept, not replaced by the solve
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="posix paths assumed")
+def test_plate_solve_strict_mode_adopts_solve_when_keep_unmeasured(
+    tmp_path, monkeypatch
+):
+    """An unmeasurable input keep is vetoed by the strict flag: the
+    gate-passed solve is adopted instead of the frame failing."""
+    import autophot.pipeline.wcs as wcs_mod
+
+    w_in = _simple_wcs(nx=64, ny=64)
+    in_hdr = w_in.to_header()
+    in_hdr["CTYPE1"] = "RA---TAN-SIP"
+    in_hdr["CTYPE2"] = "DEC--TAN-SIP"
+    in_hdr["A_ORDER"] = 2
+    in_hdr["A_2_0"] = 1.0e-6
+    in_hdr["B_ORDER"] = 2
+    in_hdr["B_2_0"] = 1.0e-6
+    w_sv = _simple_wcs(nx=64, ny=64)  # TAN-only solve loses the distortion
+    fpath = tmp_path / "frame.fits"
+    img = _write_input_fits(fpath, in_hdr)
+
+    def fake_solve(args, wcs_file, timeout_sec, logpath):
+        fits.writeto(
+            wcs_file,
+            np.zeros((64, 64), dtype=np.float32),
+            w_sv.to_header(),
+            overwrite=True,
+        )
+        return True
+
+    monkeypatch.setattr(
+        wcs_mod, "_extract_corr_points_from_solve_field", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        wcs_mod, "_extract_match_points_from_solve_field", lambda *a, **k: None
+    )
+
+    solver = WCSSolver(str(fpath), img, in_hdr, _solver_cfg())
+    solver._run_solve_field = fake_solve
+
+    out = solver.plate_solve(solvefield_exe=sys.executable)
+    assert isinstance(out, fits.Header)
+    assert solver.solved_new_wcs  # adopted the fresh solve
