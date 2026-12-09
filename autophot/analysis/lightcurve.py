@@ -500,9 +500,16 @@ def _epoch_flags(df: pd.DataFrame, method: str, zp_col: str) -> pd.Series:
         if "diff_quality" in df.columns
         else pd.Series([""] * n, index=df.index)
     )
+    verdict = (
+        df["epoch_verdict"].fillna("").astype(str).str.strip()
+        if "epoch_verdict" in df.columns
+        else pd.Series([""] * n, index=df.index)
+    )
     out = []
-    for p, q, lb, d in zip(phot, qfn, lc_bad, dq):
+    for p, q, lb, d, v in zip(phot, qfn, lc_bad, dq, verdict):
         toks = []
+        if v == "no_result":
+            toks.append("epoch no_result")
         if q:
             toks.append(q)
         if p.strip():
@@ -1212,8 +1219,19 @@ def plot_lightcurve(
         # ------------------------------------------------------------------
         # Assemble detections and non-detections for this band
         # ------------------------------------------------------------------
-        all_detects = df[normal_detected | inverted_only]
-        nondetects = df[~detected_s & ~inverted_only]
+        # epoch_verdict="no_result" rows are neither detections nor
+        # non-detections: the epoch's gates relaxed past the compound-
+        # degradation trip wire, so it is an explicit non-result, not a
+        # measurement or a limit.
+        if "epoch_verdict" in df.columns:
+            _row_ok = (
+                df["epoch_verdict"].fillna("").astype(str).str.strip()
+                != "no_result"
+            )
+        else:
+            _row_ok = pd.Series(True, index=df.index)
+        all_detects = df[(normal_detected | inverted_only) & _row_ok]
+        nondetects = df[~detected_s & ~inverted_only & _row_ok]
 
         num_detect += len(all_detects)
         num_nondetect += len(nondetects)
