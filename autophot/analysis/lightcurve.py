@@ -139,6 +139,22 @@ def _load_filter_colors_from_db() -> dict:
             vs = str(v).strip()
             if ks and vs:
                 out[ks] = vs
+        # Reject entries that matplotlib cannot parse as colours: a typo in
+        # the YAML (e.g. a stray "yellow.") otherwise survives loading and
+        # crashes the first figure that draws that band.
+        try:
+            from matplotlib.colors import is_color_like
+
+            bad = {k: v for k, v in out.items() if not is_color_like(v)}
+            for k in bad:
+                out.pop(k)
+            if bad:
+                logging.getLogger(__name__.rsplit(".", 1)[-1]).warning(
+                    "filters.yml filter_colors: dropping invalid colour(s) %s",
+                    bad,
+                )
+        except Exception:
+            pass
         return out
     except Exception:
         return {}
@@ -502,8 +518,9 @@ def _epoch_flags(df: pd.DataFrame, method: str, zp_col: str) -> pd.Series:
 def _resolve_band_triplet(cols, band: str, method: str):
     """
     Resolve the (mag, err, zp) column names for a band/method.
-    Supports both exact-case columns (e.g. g_PSF) and legacy lowercase (e.g. g_psf)
-    without conflating distinct filters that differ by case (e.g. r vs R).
+    Supports both exact-case columns (e.g. g_PSF) and legacy lowercase
+    (e.g. g_psf) without conflating distinct filters that differ by case
+    (e.g. r vs R), plus inverted-image counterparts (e.g. g_psf_inverted).
     """
     # Prefer exact-case first, then lowercase legacy.
     m_low = str(method).strip().lower()
@@ -518,7 +535,19 @@ def _resolve_band_triplet(cols, band: str, method: str):
             f"zp_{band}_{method}".lower(),
         ),
     ]
+    # Inverted-image counterparts, used only if no normal triplet matches.
+    cand_inv = [
+        (f"{band}_{method}_inverted", f"{band}_{method}_err_inverted", f"zp_{band}_{method}"),
+        (
+            f"{band}_{method}_inverted".lower(),
+            f"{band}_{method}_err_inverted".lower(),
+            f"zp_{band}_{method}".lower(),
+        ),
+    ]
     for trip in cand:
+        if all(c in cols for c in trip):
+            return trip
+    for trip in cand_inv:
         if all(c in cols for c in trip):
             return trip
     return None
@@ -936,8 +965,6 @@ def plot_lightcurve(
     )
     # Switch to an interactive backend before any pyplot figure creation
     # so that plt.show() actually displays the window when show=True.
-    # plt.switch_backend() works after pyplot is already imported, unlike
-    # matplotlib.use() which silently fails once pyplot is loaded.
     apply_autophot_mplstyle()
     if show and interactive_display_allowed():
         import matplotlib
@@ -999,43 +1026,6 @@ def plot_lightcurve(
         data["mjd"].values if "mjd" in data.columns else np.array([]),
         reference_epoch,
     )
-
-    def _resolve_band_triplet(cols, band: str, method: str):
-        """
-        Resolve the (mag, err, zp) column names for a band/method.
-        Supports both legacy lowercased columns (e.g. g_psf) and case-preserving
-        columns (e.g. g_PSF / R_PSF) without conflating r and R when both exist.
-        Also supports inverted counterparts (e.g. g_psf_inverted).
-        """
-        # Prefer exact-case first, then lowercase legacy.
-        m_low = str(method).strip().lower()
-        cand = [
-            # New uniform schema (preferred)
-            (f"mag_{m_low}", f"mag_{m_low}_err", f"zp_{band}_{method}"),
-            (f"mag_{m_low}", f"mag_{m_low}_err", f"zp_{m_low}"),
-            (f"{band}_{method}", f"{band}_{method}_err", f"zp_{band}_{method}"),
-            (
-                f"{band}_{method}".lower(),
-                f"{band}_{method}_err".lower(),
-                f"zp_{band}_{method}".lower(),
-            ),
-        ]
-        # Inverted-image counterparts, used only if no normal triplet matches.
-        cand_inv = [
-            (f"{band}_{method}_inverted", f"{band}_{method}_err_inverted", f"zp_{band}_{method}"),
-            (
-                f"{band}_{method}_inverted".lower(),
-                f"{band}_{method}_err_inverted".lower(),
-                f"zp_{band}_{method}".lower(),
-            ),
-        ]
-        for trip in cand:
-            if all(c in cols for c in trip):
-                return trip
-        for trip in cand_inv:
-            if all(c in cols for c in trip):
-                return trip
-        return None
 
     # Discover which bands are actually present. For long-form CSVs (shared
     # mag_psf / zp_psf + per-row ``filter``), every band letter would otherwise
@@ -1338,7 +1328,7 @@ def plot_lightcurve(
                 all_detects["plot_mag"],
                 yerr=all_detects["plot_err"],
                 fmt='none',
-                ecolor="lightgrey",
+                ecolor="#8C9B97",
                 capsize=get_marker_size('medium') / 4,
                 capthick=0.8,
                 elinewidth=0.5,
@@ -1400,7 +1390,7 @@ def plot_lightcurve(
                     ax.scatter(
                         x_transform(good_detects.mjd),
                         good_detects["plot_mag"],
-                        s=get_marker_size('medium'),
+                        s=get_marker_size('medium') ** 2,
                         c=c,
                         marker='o',
                         edgecolors='black',
@@ -1414,7 +1404,7 @@ def plot_lightcurve(
                     ax.scatter(
                         x_transform(marginal_detects.mjd),
                         marginal_detects["plot_mag"],
-                        s=get_marker_size('medium'),
+                        s=get_marker_size('medium') ** 2,
                         facecolors='white',
                         edgecolors=c,
                         linewidth=0.8,
@@ -1433,7 +1423,7 @@ def plot_lightcurve(
                 sc = ax.scatter(
                     x_transform(inv_detects.mjd),
                     inv_detects["plot_mag"],
-                    s=get_marker_size('medium'),
+                    s=get_marker_size('medium') ** 2,
                     c=c,
                     marker='s',
                     edgecolors='black',
@@ -1445,7 +1435,7 @@ def plot_lightcurve(
                 # If only inverted detections exist for this band, add a
                 # placeholder circle to the legend so the band is still listed.
                 if normal_detects.empty:
-                    ax.scatter([], [], s=get_marker_size('medium'), c=c, marker='o', edgecolors='black',
+                    ax.scatter([], [], s=get_marker_size('medium') ** 2, c=c, marker='o', edgecolors='black',
                              linewidth=0.8, label=leg_label if leg_label else "")
 
         if show_limits and not nondetects.empty:
@@ -1474,7 +1464,7 @@ def plot_lightcurve(
                 ax.scatter(
                     [],
                     [],
-                    s=get_marker_size('medium'),
+                    s=get_marker_size('medium') ** 2,
                     c=c,
                     marker="o",
                     edgecolors="black",
@@ -1507,7 +1497,7 @@ def plot_lightcurve(
         for ax in curve_axes:
             ax.axvline(
                 x=today_rel,
-                color="#C97B74",
+                color=get_plot_color("today_line"),
                 linestyle="--",
                 alpha=0.7,
                 linewidth=1.2,
@@ -1622,7 +1612,7 @@ def plot_lightcurve(
         h_pos = ax0.scatter(
             [],
             [],
-            s=get_marker_size('medium'),
+            s=get_marker_size('medium') ** 2,
             marker="o",
             facecolors=_fc,
             edgecolors="black",
@@ -1631,7 +1621,7 @@ def plot_lightcurve(
         h_neg = ax0.scatter(
             [],
             [],
-            s=get_marker_size('medium'),
+            s=get_marker_size('medium') ** 2,
             marker="s",
             facecolors=_fc,
             edgecolors="white",
@@ -1826,7 +1816,7 @@ def plot_lightcurve(
                     color_arr,
                     yerr=err_arr,
                     color=c,
-                    ecolor="lightgrey",
+                    ecolor="#8C9B97",
                     marker="s",
                     markersize=get_marker_size('medium'),
                     ls="",
@@ -2006,7 +1996,11 @@ def generate_photometry_table(
     input_yaml=None,
     target_name=None,
 ):
-    """Generate a photometry table with MJD, ISO date, magnitude, error, filter, and limit value.
+    """Generate a photometry table with MJD, ISO date, magnitude, error, detection
+    flag, filter, and limit value.  Every row carries the measured magnitude
+    (non-detections included; non-positive flux stays "--") plus the Limit_*
+    columns, so the Detection column (True = detection, False = below the
+    gate) tells the reader which kind of value Mag is.
     Optionally build a same-night colour evolution table (e.g. g-r, r-i).
 
     Args:
@@ -2255,6 +2249,7 @@ def generate_photometry_table(
                 'Date': Time(detects["mjd"], format="mjd").iso,
                 'Mag': mag_values.round(3),
                 'Error': detects[err_col].round(3),
+                'Detection': True,
                 'Flags': _epoch_flags(detects, method, zp_col),
             }
             if _include_telescope:
@@ -2266,7 +2261,7 @@ def generate_photometry_table(
             detects = detects.assign(**row_data)
 
             # Column order: base columns first, then all Limit_* columns.
-            base_cols = ["MJD", "Date", "Mag", "Error", "Filter", "Flags"]
+            base_cols = ["MJD", "Date", "Mag", "Error", "Detection", "Filter", "Flags"]
             limit_cols = sorted([k for k in limiting_mags.keys() if k.startswith('Limit')])
             all_cols = base_cols + limit_cols + (
                 ["Telescope"] if _include_telescope else []
@@ -2339,6 +2334,7 @@ def generate_photometry_table(
                     'Date': Time(inv_detects["mjd"], format="mjd").iso,
                     'Mag': mag_value.round(3),
                     'Error': _err_s,
+                    'Detection': True,
                     'Flags': _epoch_flags(inv_detects, method, zp_col),
                 }
                 if _include_telescope:
@@ -2352,7 +2348,7 @@ def generate_photometry_table(
                 inv_detects = inv_detects.assign(**inv_row_data)
 
                 # Column order: base columns first, then all Limit_* columns.
-                base_cols = ["MJD", "Date", "Mag", "Error", "Filter", "Flags"]
+                base_cols = ["MJD", "Date", "Mag", "Error", "Detection", "Filter", "Flags"]
                 limit_cols = sorted([k for k in limiting_mags_inv.keys() if k.startswith('Limit')])
                 all_cols = base_cols + limit_cols + (
                     ["Telescope"] if _include_telescope else []
@@ -2372,12 +2368,24 @@ def generate_photometry_table(
             else:
                 band_label = label_map.get(_band_key(band), band)
 
+            # Non-detection rows still carry the measured forced magnitude
+            # (non-positive flux stays NaN); Detection=False marks them as
+            # measurements below the gate, not detections.
+            if col.startswith('inst_'):
+                nd_mag_values = (
+                    pd.to_numeric(nondetects[col], errors="coerce")
+                    + pd.to_numeric(nondetects[zp_col], errors="coerce")
+                )
+            else:
+                nd_mag_values = pd.to_numeric(nondetects[col], errors="coerce")
+
             nd_row_data = {
                 'Filter': band_label,
                 'MJD': nondetects["mjd"].round(3),
                 'Date': Time(nondetects["mjd"], format="mjd").iso,
-                'Mag': pd.Series(np.nan, index=nondetects.index, dtype=float),
-                'Error': pd.Series(np.nan, index=nondetects.index, dtype=float),
+                'Mag': nd_mag_values.round(3),
+                'Error': pd.to_numeric(nondetects[err_col], errors="coerce").round(3),
+                'Detection': False,
                 'Flags': _epoch_flags(nondetects, method, zp_col),
             }
             if _include_telescope:
@@ -2391,7 +2399,7 @@ def generate_photometry_table(
             nondetects = nondetects.assign(**nd_row_data)
 
             # Column order: base columns first, then all Limit_* columns.
-            base_cols = ["MJD", "Date", "Mag", "Error", "Filter", "Flags"]
+            base_cols = ["MJD", "Date", "Mag", "Error", "Detection", "Filter", "Flags"]
             limit_cols = sorted([k for k in limiting_mags_nd.keys() if k.startswith('Limit')])
             all_cols = base_cols + limit_cols + (
                 ["Telescope"] if _include_telescope else []
@@ -2409,7 +2417,7 @@ def generate_photometry_table(
             snr_thresholds = [3.0, 5.0]
 
         limit_cols = [f'Limit_{snr:.1f}S2N'.replace('.', 'p') for snr in snr_thresholds]
-        default_cols = ["MJD", "Date", "Mag", "Error", "Filter", "Flags"] + limit_cols + (
+        default_cols = ["MJD", "Date", "Mag", "Error", "Detection", "Filter", "Flags"] + limit_cols + (
             ["Telescope"] if _include_telescope else []
         )
         out_phot = pd.DataFrame(columns=default_cols)
