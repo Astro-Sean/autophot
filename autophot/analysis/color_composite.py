@@ -239,7 +239,14 @@ def save_rgb_png(rgb, path, title=None, dpi=200):
     """Write the RGB image through matplotlib so plot_format/mplstyle apply."""
     import matplotlib.pyplot as plt
 
-    plt.switch_backend("agg")
+    from ..core.plotting_utils import (
+        apply_autophot_mplstyle,
+        interactive_display_allowed,
+    )
+
+    if not interactive_display_allowed():
+        plt.switch_backend("agg")
+    apply_autophot_mplstyle()
 
     h, w = rgb.shape[:2]
     fig = plt.figure(figsize=(w / dpi, h / dpi), dpi=dpi)
