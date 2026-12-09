@@ -187,3 +187,78 @@ class TestLocalStructureGate:
         )
         _, _, _, meta = self._run(cfg, img, 150, 150, 5.0)
         assert meta.get("skipped") is None
+
+
+class TestMaskEdgeFlattenIsLive:
+    def test_masked_band_receives_smoothed_background(self, base_config, monkeypatch):
+        """The normalized convolution must write finite values next to masks."""
+        img = np.random.default_rng(0).normal(100.0, 5.0, (200, 200))
+        mask = np.zeros_like(img, dtype=bool)
+        mask[90:110, 90:110] = True
+
+        def fake_estimate(self, image, mask, box_size, filter_size, exclude_percentile=90.0):
+            y, x = np.mgrid[0 : image.shape[0], 0 : image.shape[1]]
+            return True, x.astype(float), np.ones_like(image, dtype=float), 100.0
+
+        monkeypatch.setattr(
+            BackgroundSubtractor, "_estimate_background", fake_estimate
+        )
+        cfg = dict(base_config)
+        cfg["background"] = {"global_mask_edge_flatten": True}
+        res = BackgroundSubtractor(cfg).remove(img, mask=mask, fwhm=4.0, plot=False)
+        # A 4-px ring immediately outside the masked square is the correction
+        # band.  The exact value is local, but a live convolution must alter
+        # the raw x-gradient there; the old NaN numerator left it untouched.
+        yy, xx = np.mgrid[0 : img.shape[0], 0 : img.shape[1]]
+        left_band = res["background"][92:108, 86:90]
+        assert np.all(np.isfinite(left_band))
+        assert np.max(np.abs(left_band - xx[92:108, 86:90])) > 0.1
+
+
+class TestLocalSurfaceProtectsNegativeSources:
+    def test_negative_wings_are_masked_from_local_fit(self, base_config):
+        """A fading/negative target must not donate its wings to the sky fit."""
+        fwhm = 5.0
+        img = _moffat_stamp((301, 301), 150, 150, -5000.0, fwhm, beta=2.0)
+        y, x = np.mgrid[0:301, 0:301]
+        ap = np.hypot(x - 150, y - 150) <= 25
+        before = float(np.sum(img[ap]))
+
+        def run(detect_negative):
+            cfg = dict(base_config)
+            cfg["background"] = {
+                "local_min_structure_ratio": 0.0,
+                "local_source_mask_detect_negative": detect_negative,
+            }
+            out, _, _, _ = BackgroundSubtractor(cfg).remove_local_surface(
+                img,
+                x0=150,
+                y0=150,
+                box_half_size=int(25 * fwhm),
+                fwhm_pixels=fwhm,
+                exclude_inner_radius=2.0 * fwhm,
+                plot=False,
+                precomputed_rms=np.full_like(img, 20.0),
+            )
+            return float(np.sum(out[ap])) - before
+
+        protected = run(True)
+        unprotected = run(False)
+        assert abs(protected) < abs(unprotected)
+
+    def test_nonfinite_flat_fallback_fails_loudly(self, base_config, monkeypatch):
+        def _boom(*a, **k):
+            raise RuntimeError("synthetic Background2D failure")
+
+        monkeypatch.setattr(bg_mod, "Background2D", _boom)
+        monkeypatch.setattr(
+            bg_mod,
+            "sigma_clipped_stats",
+            lambda *a, **k: (np.nan, np.nan, np.nan),
+        )
+        monkeypatch.setattr(
+            bg_mod, "biweight_sky_sigma", lambda *a, **k: np.nan
+        )
+        img = np.random.default_rng(0).normal(1000, 30, (128, 128))
+        with pytest.raises(RuntimeError, match="flat fallback"):
+            BackgroundSubtractor(base_config).remove(img)
