@@ -60,6 +60,7 @@ from astropy.convolution import Gaussian2DKernel, convolve
 from astropy.coordinates import SkyCoord
 from astropy.stats import SigmaClip, gaussian_fwhm_to_sigma, sigma_clipped_stats
 from astropy.visualization import ZScaleInterval
+from matplotlib.ticker import MaxNLocator
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from photutils.background import (
     Background2D,
@@ -473,6 +474,7 @@ class BackgroundSubtractor:
         # dict so callers can flag degraded background subtraction instead
         # of it being indistinguishable from a real mesh fit.
         self._bkg_method = "unset"
+        self._bkg_sparse_nodes = False
 
         apply_autophot_mplstyle()
 
@@ -2222,6 +2224,7 @@ class BackgroundSubtractor:
         if fast_mode:
             clip_maxiters = min(clip_maxiters, 5)
         clip_maxiters = max(1, clip_maxiters)
+        self._bkg_sparse_nodes = False
         for i, (bs, fs, m, p) in enumerate(attempts):
             try:
                 bkg = Background2D(
@@ -2284,7 +2287,10 @@ class BackgroundSubtractor:
                         f"Background2D succeeded on attempt {i + 1} "
                         f"(box_size={bs}, mask={'yes' if m is not None else 'no'})"
                     )
-                self._bkg_method = "mesh" if i == 0 else "mesh_retry"
+                self._bkg_method = (
+                    "mesh" if i == 0 else ("mesh_retry_sparse" if i == 2 else "mesh_retry")
+                )
+                self._bkg_sparse_nodes = i == 2
                 return True, bkg_data, bkg_rms, bkg_median
 
             except Exception as exc:
@@ -2300,6 +2306,14 @@ class BackgroundSubtractor:
         gstd = biweight_sky_sigma(image, mask=mask)
         if not np.isfinite(gstd) or gstd <= 0:
             gstd = float(_)
+        if not np.isfinite(gmed) or not np.isfinite(gstd) or gstd <= 0:
+            self.logger.error(
+                "Flat background fallback produced non-finite/invalid statistics "
+                "(median=%s, rms=%s); refusing to report a successful background.",
+                gmed,
+                gstd,
+            )
+            return False, None, None, np.nan
         bkg_surface = np.full_like(image, gmed, dtype=np.float32)
         # Floor at the same scale-relative value as the primary Background2D
         # path (rms_floor = max(median*0.1, 1e-6)) in image (ADU) units.  The
@@ -2817,6 +2831,11 @@ class BackgroundSubtractor:
             filter_size,
             exclude_percentile=exclude_percentile,
         )
+        if not success:
+            raise RuntimeError(
+                "BackgroundSubtractor: background estimation failed to produce "
+                "a finite surface/RMS even after flat fallback."
+            )
 
         # Optional: damp Background2D interpolation overshoot near masked regions.
         # This reduces "bowls/rings" around bright sources/galaxy masks caused by
@@ -2852,10 +2871,12 @@ class BackgroundSubtractor:
                 )
                 band = grow & (~m)
 
-                # Smooth background using only unmasked pixels.
-                # Use np.where to avoid a full copy: feed NaN only to the filter.
-                bkg_u = np.where(m, np.nan, bkg)
-                w = np.isfinite(bkg_u).astype(float)
+                # Smooth background using only unmasked pixels.  The numerator
+                # must zero-fill masked pixels: gaussian_filter does not ignore
+                # NaNs, so feeding NaN would make the smoothed value NaN over
+                # the whole correction band adjacent to the mask.
+                bkg_u = np.where(m, 0.0, bkg)
+                w = (np.isfinite(bkg) & ~m).astype(float)
                 # Gaussian smoothing + normalization by weights.
                 raw_sig = cfg_bkg.get("global_mask_edge_flatten_sigma_px", None)
                 sig = float(raw_sig) if raw_sig is not None else (float(r_flat) / 2.0)
@@ -2881,6 +2902,19 @@ class BackgroundSubtractor:
         # Ensure background surface preserves NaNs from original image (chip gaps)
         bkg_surface = np.where(np.isnan(image), np.nan, bkg_surface)
         sub = image - bkg_surface
+        # Diagnostic only: Background2D's RMS map is measured on the
+        # pre-subtraction image inside mesh boxes.  Compare it with the scatter
+        # of unmasked pixels left after the surface is removed so structured
+        # residuals are at least visible instead of being silently called noise.
+        residual_sigma = biweight_sky_sigma(sub, mask=mask)
+        rms_median = float(np.nanmedian(bkg_rms))
+        residual_ratio = (
+            float(residual_sigma / rms_median)
+            if np.isfinite(residual_sigma)
+            and np.isfinite(rms_median)
+            and rms_median > 0
+            else np.nan
+        )
         # SIDE EFFECT: may downgrade self.config["saturate"] to 1e12 (effectively
         # disabling saturation clipping) when the background median is within
         # 5% of the saturation level.  See _check_saturation().
@@ -2944,6 +2978,10 @@ class BackgroundSubtractor:
             "background_rms": bkg_rms,
             "background_method": self._bkg_method,
             "background_fallback": self._bkg_method == "flat_fallback",
+            "background_sparse_nodes": self._bkg_sparse_nodes,
+            "background_rms_semantics": "pre_subtraction_mesh_scatter",
+            "background_residual_sigma": residual_sigma,
+            "background_residual_ratio": residual_ratio,
             "defects_mask": defects_mask,
             "hardware_defects_mask": hardware_defects_mask,
             "source_mask": source_mask,
@@ -3082,6 +3120,9 @@ class BackgroundSubtractor:
         local_nsigma = float(bcfg.get("local_source_mask_nsigma", 5.0))
         local_npixels = int(bcfg.get("local_source_mask_npixels", 7))
         local_mask_iterations = int(bcfg.get("local_source_mask_iterations", 2))
+        local_detect_negative = bool(
+            bcfg.get("local_source_mask_detect_negative", True)
+        )
         # photutils 3.0 exclude_percentile semantics: a mesh node survives
         # while MORE than (100 - p)% of the box pixels are usable, so p=95
         # would let a 95%-masked box contribute an estimate from a few
@@ -3168,6 +3209,7 @@ class BackgroundSubtractor:
         # Use a higher nsigma and fewer iterations here so the local mask is
         # conservative, focusing on obvious compact sources and not broad
         # background gradients.
+        invalid_cutout = ~np.isfinite(cutout) | (cutout == 0.0)
         source_mask = self._make_source_mask(
             cutout,
             nsigma=local_nsigma,
@@ -3176,8 +3218,23 @@ class BackgroundSubtractor:
             dilate_factor=dilate_factor,
             n_iterations=local_mask_iterations,
             dilate_iterations=2,  # Use 2 iterations for local cutout (less aggressive)
-            initial_mask=~np.isfinite(cutout) | (cutout == 0.0),
+            initial_mask=invalid_cutout,
         )
+        # Signed residual photometry needs negative point sources protected as
+        # signal too.  detect_sources only sees positive excesses, so run the
+        # same conservative detector on the inverted cutout and union the two
+        # masks; otherwise a fading transient's wings become "background".
+        if local_detect_negative:
+            source_mask |= self._make_source_mask(
+                -cutout,
+                nsigma=local_nsigma,
+                npixels=local_npixels,
+                fwhm_pixels=fwhm_pixels,
+                dilate_factor=dilate_factor,
+                n_iterations=local_mask_iterations,
+                dilate_iterations=2,
+                initial_mask=invalid_cutout,
+            )
 
         # Optional: mask the target core region explicitly.
         if exclude_inner_radius and exclude_inner_radius > 0:
@@ -3210,8 +3267,9 @@ class BackgroundSubtractor:
         # local sky.  The metric is the scatter of the cutout smoothed at
         # ~half the mesh-box scale (large-scale structure), ratioed to the
         # per-pixel noise.  local_min_structure_ratio <= 0 disables the
-        # gate (always fit - the historical behavior).
-        min_structure_ratio = float(bcfg.get("local_min_structure_ratio", 0.0))
+        # gate.  1.0 skips fits whose smoothed residual scatter is no larger
+        # than the pixel noise; <=0 preserves the historical always-fit mode.
+        min_structure_ratio = float(bcfg.get("local_min_structure_ratio", 1.0))
         if np.isfinite(min_structure_ratio) and min_structure_ratio > 0:
             _bs = (
                 box_size[0]
@@ -3588,7 +3646,7 @@ class BackgroundSubtractor:
         )
 
         vmin, vmax = self._safe_zlimits(data, interval)
-        cmap = plt.get_cmap("gray").copy()
+        cmap = plt.get_cmap(get_plot_color("image_cmap")).copy()
         cmap = cmap.with_extremes(bad="none")
         ax.imshow(
             data,
@@ -3675,7 +3733,7 @@ class BackgroundSubtractor:
         ax_h = 3.6
         cbar_overhead = 1.18
         left, right, bottom, top = 0.045, 0.99, 0.09, 0.90
-        wspace = 0.05
+        wspace = 0.14 if aspect < 0.8 else 0.10
         fig_w = n * ax_h * aspect * (1 + wspace) / (right - left)
         fig_h = ax_h * cbar_overhead / (top - bottom)
 
@@ -3688,7 +3746,7 @@ class BackgroundSubtractor:
         for i, (ax, data, title) in enumerate(zip(axes, arrays, titles)):
             vmin, vmax = self._safe_zlimits(data, interval)
             # Non-finite regions get a transparent fill plus a hatch overlay.
-            cmap = plt.get_cmap("gray").copy()
+            cmap = plt.get_cmap(get_plot_color("image_cmap")).copy()
             cmap = cmap.with_extremes(bad="none")
 
             im = ax.imshow(
@@ -3758,3 +3816,8 @@ class BackgroundSubtractor:
         cbar.ax.xaxis.set_ticks_position("top")
         cbar.ax.xaxis.set_label_position("top")
         cbar.set_label(str(label))
+        cbar.locator = MaxNLocator(nbins=4, prune="both")
+        cbar.update_ticks()
+        if len(cbar.get_ticks()) < 2:
+            cbar.locator = MaxNLocator(nbins=4)
+            cbar.update_ticks()
