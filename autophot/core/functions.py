@@ -4131,13 +4131,23 @@ def write_output_csv(df, file_path, float_format="%.6f"):
     The output schema runs ~60 columns wide; a vertical table stays readable
     and diffs cleanly between epochs.  Row order follows the preferred
     ordering applied to the frame's columns before transposing.
+
+    The write is atomic (tmp + fsync + os.replace): this file is the
+    ``restart=False`` done-marker, so a crash mid-write must leave either
+    the old file or nothing - never a truncated CSV that ``read_output_csv``
+    would parse as a valid partial epoch.
     """
-    df.T.to_csv(
-        file_path,
-        header=["value"],
-        index_label="field",
-        float_format=float_format,
-    )
+    tmp_path = file_path + ".tmp"
+    with open(tmp_path, "w", newline="") as fh:
+        df.T.to_csv(
+            fh,
+            header=["value"],
+            index_label="field",
+            float_format=float_format,
+        )
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, file_path)
 
 
 def concatenate_csv_files(folder_path, output_filename, loc_file="output.csv"):
