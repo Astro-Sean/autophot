@@ -586,6 +586,47 @@ def _stamp_radial_fwhm(img, x, y, img_fwhm):
     return float(2.0 * (r_g[i - 1] + f * (r_g[i] - r_g[i - 1])))
 
 
+def _stamp_peak_value(arr, x, y, img_fwhm):
+    """Peak pixel value within the source core, or NaN when unmeasurable."""
+    a = np.asarray(arr, dtype=float)
+    if a.ndim != 2:
+        return float("nan")
+    ny, nx = a.shape
+    try:
+        fwhm = float(img_fwhm)
+        xi, yi = int(round(float(x))), int(round(float(y)))
+    except (TypeError, ValueError):
+        return float("nan")
+    if not np.isfinite(fwhm) or fwhm <= 0:
+        return float("nan")
+    r = max(2, int(np.ceil(0.75 * fwhm)))
+    x0, x1 = max(0, xi - r), min(nx, xi + r + 1)
+    y0, y1 = max(0, yi - r), min(ny, yi + r + 1)
+    st = a[y0:y1, x0:x1]
+    fin = np.isfinite(st)
+    if fin.sum() < 5:
+        return float("nan")
+    return float(np.nanmax(st[fin]))
+
+
+def _safe_header_saturate(hdr):
+    """Finite saturation limit from a FITS header, else the internal no-limit sentinel."""
+    raw = None
+    for key in ("SATURATE", "saturate", "SATLEVEL", "SATUR"):
+        if hdr is not None and hdr.get(key) is not None:
+            raw = hdr.get(key)
+            break
+    if raw is None:
+        return SATURATE_INTERNAL_FALLBACK
+    try:
+        sat = float(raw)
+    except (TypeError, ValueError):
+        return SATURATE_INTERNAL_FALLBACK
+    if not np.isfinite(sat) or sat <= 0 or sat >= SATURATE_SENTINEL_MIN:
+        return SATURATE_INTERNAL_FALLBACK
+    return sat
+
+
 def _stamp_peak_snr(arr, x, y, r=6):
     """Rough SNR of the peak pixel in a small stamp (for ranking).
 
@@ -688,7 +729,16 @@ def _ap_resid_terms(input_yaml):
 
 
 def _vet_sparse_prior_candidates(
-    cand_xy, image, template_image, fwhm_sci, fwhm_tpl, max_ratio
+    cand_xy,
+    image,
+    template_image,
+    fwhm_sci,
+    fwhm_tpl,
+    max_ratio,
+    sat_sci=np.nan,
+    sat_ref=np.nan,
+    mask_sci=None,
+    mask_ref=None,
 ):
     """Filter candidate kernel-prior positions by stamp morphology.
 
@@ -696,7 +746,10 @@ def _vet_sparse_prior_candidates(
     measurable, non-extended source at the position: each stamp's
     radial profile must reach a ~5-sigma peak (implicit in
     ``_stamp_radial_fwhm``) and be no wider than ``max_ratio`` x the
-    frame PSF.  Returns a boolean keep mask aligned with ``cand_xy``.
+    frame PSF.  Optional saturation limits and bad-pixel masks reject
+    sources whose catalog position looks stellar but whose stamp is
+    unusable in either image.  Returns a boolean keep mask aligned
+    with ``cand_xy``.
     """
     keep = np.zeros(len(cand_xy), dtype=bool)
     try:
@@ -705,7 +758,34 @@ def _vet_sparse_prior_candidates(
         return keep
     if not (np.isfinite(fs) and fs > 0) or not (np.isfinite(ft) and ft > 0):
         return keep
+
+    def _bad_stamp(mask, img, x, y, r):
+        if mask is None:
+            return False
+        m = np.asarray(mask, dtype=bool)
+        if m.shape != np.asarray(img).shape:
+            return False
+        ny, nx = m.shape
+        xi, yi = int(round(float(x))), int(round(float(y)))
+        x0, x1 = max(0, xi - r), min(nx, xi + r + 1)
+        y0, y1 = max(0, yi - r), min(ny, yi + r + 1)
+        st = m[y0:y1, x0:x1]
+        return st.size == 0 or float(np.mean(st)) > 0.10
+
+    stamp_r = int(np.ceil(max(fs, ft)))
     for i, (x, y) in enumerate(cand_xy):
+        if _bad_stamp(mask_sci, image, x, y, stamp_r) or _bad_stamp(
+            mask_ref, template_image, x, y, stamp_r
+        ):
+            continue
+        p_s = _stamp_peak_value(image, x, y, fs)
+        p_t = _stamp_peak_value(template_image, x, y, ft)
+        if np.isfinite(sat_sci) and sat_sci > 0:
+            if not np.isfinite(p_s) or p_s >= 0.9 * float(sat_sci):
+                continue
+        if np.isfinite(sat_ref) and sat_ref > 0:
+            if not np.isfinite(p_t) or p_t >= 0.9 * float(sat_ref):
+                continue
         w_s = _stamp_radial_fwhm(image, x, y, fs)
         if not np.isfinite(w_s) or w_s > max_ratio * fs:
             continue
@@ -729,6 +809,10 @@ def _sparse_prior_supplement(
     dedup_pix=1.5,
     ban_pix=None,
     max_add=15,
+    sat_sci=np.nan,
+    sat_ref=np.nan,
+    mask_sci=None,
+    mask_ref=None,
 ):
     """Select catalog positions usable as extra kernel priors.
 
@@ -791,7 +875,20 @@ def _sparse_prior_supplement(
     cand = cand[keep]
     if len(cand) == 0:
         return empty
-    cand = cand[_vet_sparse_prior_candidates(cand, arr, tpl, fs, ft, max_ratio)]
+    cand = cand[
+        _vet_sparse_prior_candidates(
+            cand,
+            arr,
+            tpl,
+            fs,
+            ft,
+            max_ratio,
+            sat_sci=sat_sci,
+            sat_ref=sat_ref,
+            mask_sci=mask_sci,
+            mask_ref=mask_ref,
+        )
+    ]
     if len(cand) == 0:
         return empty
     snr = np.array([_stamp_peak_snr(arr, x, y) for x, y in cand])
@@ -824,6 +921,33 @@ def _additional_target_sfft_ban_xy(
         ):
             ban_xy.append([float(x) + 1.0, float(y) + 1.0])
     return ban_xy
+
+
+def _filter_sources_to_positions(sources_df, kept_xy):
+    """Filter a source table to coordinate rows present in ``kept_xy``.
+
+    ``ConsistentSources`` is often reduced to an ``(x, y)`` list; use this
+    instead of rebuilding a two-column frame so provenance and diagnostics
+    columns survive downstream pruning.
+    """
+    if sources_df is None or len(sources_df) == 0:
+        return sources_df
+    if not {"x_pix", "y_pix"}.issubset(sources_df.columns):
+        return sources_df
+    kept = {
+        (round(float(x), 6), round(float(y), 6))
+        for x, y in np.asarray(kept_xy, dtype=float).reshape(-1, 2)
+        if np.isfinite(x) and np.isfinite(y)
+    }
+    if not kept:
+        return sources_df.iloc[0:0].copy()
+    xs = pd.to_numeric(sources_df["x_pix"], errors="coerce").to_numpy(dtype=float)
+    ys = pd.to_numeric(sources_df["y_pix"], errors="coerce").to_numpy(dtype=float)
+    mask = [
+        (round(float(x), 6), round(float(y), 6)) in kept
+        for x, y in zip(xs, ys)
+    ]
+    return sources_df.loc[mask].copy()
 
 
 def _sources_far_from_positions(xy, banned_xy, radius):
@@ -3642,6 +3766,11 @@ def run_photometry():
             float(_fwhm_err) if np.isfinite(_fwhm_err) else float("nan")
         )
 
+        # Snapshot the full detected-source table before the FWHM-only
+        # NaN-edge filter below: the solver's source count and xylist feed
+        # should describe every detection, not the FWHM-isolated subset.
+        detections_for_solve = FWHMSources
+
         # Filter sources near NaN/masked regions to improve FWHM accuracy.
         # A non-finite ImageFWHM makes the 2xFWHM radius meaningless --
         # `> 2*nan` is False everywhere and would silently drop every
@@ -4041,7 +4170,13 @@ def run_photometry():
         # redo_wcs (or a missing WCS) means the on-disk astrometry is
         # untrusted, so keeping it would leave disk and memory inconsistent.
         wcs_updated = False
-        while input_yaml["wcs"].get("redo_wcs", False):
+        # With redo_wcs=False the header WCS is trusted as-is; the
+        # verify_input_wcs gate (decided inside plate_solve) still lets a
+        # detected-source vs catalog check veto it and force a solve.
+        _verify_input_gate = bool(
+            input_yaml["wcs"].get("verify_input_wcs", False)
+        ) and existingWCS
+        while input_yaml["wcs"].get("redo_wcs", False) or _verify_input_gate:
             allow_fallback_on_fail = bool(
                 input_yaml.get("wcs", {}).get(
                     "allow_fallback_to_existing_on_solve_fail", False
@@ -4052,11 +4187,13 @@ def run_photometry():
                     updated_header = imageWCS_obj.plate_solve(
                         solvefield_exe=input_yaml["wcs"].get("solve_field_exe_loc"),
                         n_detected_sources=(
-                            len(FWHMSources) if FWHMSources is not None else None
+                            len(detections_for_solve)
+                            if detections_for_solve is not None
+                            else None
                         ),
                         # x_pix/y_pix detections feed the optional
                         # verify-input-WCS skip gate (wcs.verify_input_wcs).
-                        detected_xy=FWHMSources,
+                        detected_xy=detections_for_solve,
                     )
                 except Exception as solve_exc:
                     # A crashing solver must not kill a frame that already
@@ -4346,7 +4483,15 @@ def run_photometry():
         defects_mask = np.asarray(result["defects_mask"], dtype=bool)
         hardware_defects_mask = np.asarray(result["hardware_defects_mask"], dtype=bool)
         maximask_spike_mask = result.get("maximask_spike_mask")
+        background_method = str(result.get("background_method", "mesh"))
         background_fallback = bool(result.get("background_fallback"))
+        background_sparse_nodes = bool(result.get("background_sparse_nodes"))
+        background_residual_sigma = float(
+            result.get("background_residual_sigma", np.nan)
+        )
+        background_residual_ratio = float(
+            result.get("background_residual_ratio", np.nan)
+        )
         del result
 
         if background_fallback:
@@ -4355,6 +4500,22 @@ def run_photometry():
                 "surface was subtracted and the RMS map is a single constant. "
                 "Per-pixel error models and detection thresholds on this frame "
                 "are approximate - inspect masked fraction and residuals."
+            )
+        elif background_sparse_nodes:
+            logging.warning(
+                "Background mesh only succeeded after accepting nodes with up to "
+                "98%% masked/clipped pixels (method=%s); treat per-pixel RMS and "
+                "residual background structure as degraded on this frame.",
+                background_method,
+            )
+        if np.isfinite(background_residual_ratio) and (
+            background_residual_ratio > 1.5 or background_residual_ratio < 0.5
+        ):
+            logging.warning(
+                "Background residual scatter / mesh RMS = %.2f on this frame; "
+                "the delivered background_rms is pre-subtraction box scatter, "
+                "not a complete residual-noise model.",
+                background_residual_ratio,
             )
 
         # OR the cosmic-ray defect mask (flagged pixels + small margin) into
@@ -4946,7 +5107,16 @@ def run_photometry():
                 result["hardware_defects_mask"], dtype=bool
             )
             maximask_spike_mask = result.get("maximask_spike_mask")
-            if bool(result.get("background_fallback")):
+            background_method = str(result.get("background_method", background_method))
+            background_fallback = bool(result.get("background_fallback"))
+            background_sparse_nodes = bool(result.get("background_sparse_nodes"))
+            background_residual_sigma = float(
+                result.get("background_residual_sigma", np.nan)
+            )
+            background_residual_ratio = float(
+                result.get("background_residual_ratio", np.nan)
+            )
+            if background_fallback:
                 logging.warning(
                     "Background mesh fit failed on the resampled image; "
                     "flat global-median fallback applied."
@@ -5948,8 +6118,14 @@ def run_photometry():
             # optimum_radius above is only the equivalent for logging.
             input_yaml["photometry"]["aperture_radius"] = float(_explicit_ap_px)
         else:
-            input_yaml["photometry"]["aperture_radius"] = odd(
-                int(np.ceil(optimum_radius * ImageFWHM))
+            # Deliver the measured radius as a float: the previous
+            # odd(int(ceil())) delivery systematically inflated the radius
+            # by up to ~2 px (worst on undersampled frames, where each
+            # extra pixel of sky and each neighbour pixel matters most).
+            # Apertures are continuous; the odd-integer convention applies
+            # to cutout half-sizes (scale), not radii.
+            input_yaml["photometry"]["aperture_radius"] = float(
+                optimum_radius * ImageFWHM
             )
         aperture_radius = float(input_yaml["photometry"]["aperture_radius"])
         log_result(
@@ -7518,13 +7694,40 @@ def run_photometry():
             else:
                 # Extract slope for backwards compatibility with existing code
                 if n_segments > 1:
-                    # Piecewise linear: slopes are in coefficients[1]
-                    ImageColorTerm = color_coeffs[1][0]  # First slope
-                    ImageColorTermError = (
-                        color_coeff_errors[1][0]
-                        if color_coeff_errors is not None
+                    _sl = (
+                        color_coeffs[1]
+                        if isinstance(color_coeffs, (tuple, list))
+                        and len(color_coeffs) > 1
                         else None
                     )
+                    if isinstance(_sl, (tuple, list, np.ndarray)) and len(_sl) > 0:
+                        # Piecewise linear: (breakpoints, slopes, intercept).
+                        ImageColorTerm = _sl[0]  # First slope
+                        ImageColorTermError = (
+                            color_coeff_errors[1][0]
+                            if color_coeff_errors is not None
+                            and len(color_coeff_errors) > 1
+                            else None
+                        )
+                    else:
+                        # fit_color_term re-routed to the polynomial path
+                        # (flat (intercept, slope) pair, e.g. too few
+                        # sources for a piecewise fit) - normalise
+                        # n_segments to the format actually returned.
+                        logging.info(
+                            "Piecewise color-term fit fell back to linear; "
+                            "using the polynomial-format coefficients."
+                        )
+                        n_segments = 1
+                        ImageColorTerm = _sl
+                        ImageColorTermError = (
+                            color_coeff_errors[1]
+                            if (
+                                color_coeff_errors is not None
+                                and len(color_coeff_errors) > 1
+                            )
+                            else None
+                        )
                 else:
                     # fit_color_term can return a scalar or wrong arity when very few stars remain.
                     if (
@@ -8153,6 +8356,12 @@ def run_photometry():
                     "Matching: no detected sources and no catalog; matching list is empty"
                 )
 
+            MatchingSources["prior_origin"] = (
+                "detected" if has_detected else ("catalog" if has_catalog else "none")
+            )
+            MatchingSources["prior_flux_vetted"] = False
+            MatchingSources["prior_stamp_vetted"] = False
+
             # Prefer PSF-fitted positions (x_fit) over detection positions (x_pix).
             if "x_fit" in MatchingSources.columns:
                 MatchingSources["x_coord"] = MatchingSources["x_fit"].fillna(
@@ -8588,6 +8797,8 @@ def run_photometry():
             df_zogy_template = None
             if len(matched_df) >= 3:
                 logging.info("Sufficient sources for processing: %s", len(matched_df))
+                matched_df = matched_df.copy()
+                matched_df["match_id"] = np.arange(len(matched_df), dtype=int)
                 image_sources = matched_df.copy()
                 template_sources = matched_df.copy()
 
@@ -8839,6 +9050,40 @@ def run_photometry():
                     .to_numpy()
                 )
 
+                # Measure morphology and peak signal independently in each
+                # image.  The catalogs start as copies of one detection table;
+                # without these per-side stamp measurements the cross-image
+                # FWHM and saturation checks would compare science metadata
+                # to itself.
+                _template_saturate = _safe_header_saturate(template_header)
+                try:
+                    _sci_xy = image_sources[["x_pix", "y_pix"]].to_numpy(dtype=float)
+                    _tpl_xy = template_sources[["x_pix", "y_pix"]].to_numpy(dtype=float)
+                    image_sources["peak_flux"] = [
+                        _stamp_peak_value(image, _x, _y, ImageFWHM)
+                        for _x, _y in _sci_xy
+                    ]
+                    template_sources["peak_flux"] = [
+                        _stamp_peak_value(template_image, _x, _y, template_fwhm)
+                        for _x, _y in _tpl_xy
+                    ]
+                    image_sources["fwhm_stamp"] = [
+                        _stamp_radial_fwhm(image, _x, _y, ImageFWHM)
+                        for _x, _y in _sci_xy
+                    ]
+                    template_sources["fwhm_stamp"] = [
+                        _stamp_radial_fwhm(
+                            template_image, _x, _y, template_fwhm
+                        )
+                        for _x, _y in _tpl_xy
+                    ]
+                except Exception:
+                    logging.debug(
+                        "Per-image stamp morphology measurement failed; "
+                        "falling back to catalog metadata.",
+                        exc_info=True,
+                    )
+
                 n_removed = len(well_aligned_mask) - sum(well_aligned_mask)
                 if n_removed > 0:
                     logging.info(
@@ -8878,12 +9123,12 @@ def run_photometry():
                 # A source with very different FWHM in sci vs ref is likely
                 # blended in one image or a galaxy.  Reject FWHM ratio outliers.
                 _fwhm_sci_col = None
-                for _c in ("fwhm", "FWHM_IMAGE", "fwhm_image", "FWHM"):
+                for _c in ("fwhm_stamp", "fwhm", "FWHM_IMAGE", "fwhm_image", "FWHM"):
                     if _c in image_sources.columns:
                         _fwhm_sci_col = _c
                         break
                 _fwhm_tpl_col = None
-                for _c in ("fwhm", "FWHM_IMAGE", "fwhm_image", "FWHM"):
+                for _c in ("fwhm_stamp", "fwhm", "FWHM_IMAGE", "fwhm_image", "FWHM"):
                     if _c in template_sources.columns:
                         _fwhm_tpl_col = _c
                         break
@@ -9117,6 +9362,7 @@ def run_photometry():
                                     "gain_sci": gain,
                                     "gain_tpl": float(template_gain),
                                     "mask_sci": hardware_defects_mask,
+                                    "mask_tpl": ~np.isfinite(template_image),
                                     "model_floor_frac_tpl": _floor_ana,
                                 }
                                 if epsf_model is None:
@@ -9132,7 +9378,12 @@ def run_photometry():
                         image_sources,
                         template_sources,
                         psf_vetting=_psf_vetting,
+                        saturate_limits=(saturate, _template_saturate),
                     )
+                    if not MatchingSources.empty:
+                        MatchingSources["prior_origin"] = "flux_consistent"
+                        MatchingSources["prior_flux_vetted"] = True
+                        MatchingSources["prior_stamp_vetted"] = False
                     logging.info(
                         "Flux-consistent matching: output %s sources",
                         len(MatchingSources),
@@ -9159,7 +9410,10 @@ def run_photometry():
                         _max_fallback = int(
                             _ts_cfg.get("sfft_flux_fallback_max_sources", 30)
                         )
-                        MatchingSources = _fallback_sources.head(_max_fallback)
+                        MatchingSources = _fallback_sources.head(_max_fallback).copy()
+                        MatchingSources["prior_origin"] = "flux_fallback"
+                        MatchingSources["prior_flux_vetted"] = False
+                        MatchingSources["prior_stamp_vetted"] = False
                         logging.warning(
                             f"Flux consistency returned only\n"
                             f"    {_n_flux_consistent} sources (from\n"
@@ -9284,6 +9538,10 @@ def run_photometry():
                                     f"Excluded {_n_center_nan} NaN-flux sources with "
                                     f"NaN center pixel in science/template."
                                 )
+                            _new_sources = _new_sources.copy()
+                            _new_sources["prior_origin"] = "nan_flux_position"
+                            _new_sources["prior_flux_vetted"] = False
+                            _new_sources["prior_stamp_vetted"] = False
                             if (
                                 _nan_add_cap is not None
                                 and len(_new_sources) > _nan_add_cap
@@ -10481,7 +10739,10 @@ def run_photometry():
                             )
 
                         MatchingSources = ms
+                        MatchingSources["prior_stamp_vetted"] = True
                     except Exception as e:
+                        if MatchingSources is not None and not MatchingSources.empty:
+                            MatchingSources["prior_stamp_vetted"] = False
                         logging.getLogger(__name__.rsplit(".", 1)[-1]).warning(
                             "Refining matching sources for SFFT/HOTPANTS\n"
                             "    failed (non-fatal): %s.\n"
@@ -10641,6 +10902,20 @@ def run_photometry():
                             )
                             else np.empty((0, 2))
                         )
+                        _tpl_bad_mask = ~np.isfinite(template_image)
+                        if (
+                            "template_weight_path" in dir()
+                            and template_weight_path is not None
+                            and os.path.isfile(template_weight_path)
+                        ):
+                            try:
+                                _tpl_wt_supp = get_image(template_weight_path)
+                                if np.shape(_tpl_wt_supp) == template_image.shape:
+                                    _tpl_bad_mask |= ~np.isfinite(_tpl_wt_supp) | (
+                                        _tpl_wt_supp <= 0
+                                    )
+                            except Exception:
+                                pass
                         _supp_xy = _sparse_prior_supplement(
                             CatalogPriorsPool,
                             _ms_xy,
@@ -10655,6 +10930,14 @@ def run_photometry():
                                 _supp_max_add,
                                 _supp_target - len(MatchingSources),
                             ),
+                            sat_sci=saturate,
+                            sat_ref=(
+                                _safe_header_saturate(template_header)
+                                if "template_header" in dir()
+                                else np.nan
+                            ),
+                            mask_sci=hardware_defects_mask,
+                            mask_ref=_tpl_bad_mask,
                         )
                         if len(_supp_xy) > 0:
                             MatchingSources = pd.concat(
@@ -10664,6 +10947,9 @@ def run_photometry():
                                         {
                                             "x_pix": _supp_xy[:, 0],
                                             "y_pix": _supp_xy[:, 1],
+                                            "prior_origin": "sparse_catalog",
+                                            "prior_flux_vetted": False,
+                                            "prior_stamp_vetted": True,
                                         }
                                     ),
                                 ],
@@ -10703,10 +10989,12 @@ def run_photometry():
                 ConsistentSources = [[float(x), float(y)] for x, y in manual_sources]
                 # Downstream code reads MatchingSources even when the override
                 # bypassed the matching step that would have populated it.
-                if MatchingSources is None or len(MatchingSources) == 0:
-                    MatchingSources = pd.DataFrame(
-                        ConsistentSources, columns=["x_pix", "y_pix"]
-                    )
+                MatchingSources = pd.DataFrame(
+                    ConsistentSources, columns=["x_pix", "y_pix"]
+                )
+                MatchingSources["prior_origin"] = "manual"
+                MatchingSources["prior_flux_vetted"] = False
+                MatchingSources["prior_stamp_vetted"] = False
 
             #  Variable Sources
             # stamp_loc = None
@@ -11335,9 +11623,10 @@ def run_photometry():
                                 _defects_stamp_radius,
                             )
                         ConsistentSources = _kept
-                        # Update MatchingSources for consistency
-                        MatchingSources = pd.DataFrame(
-                            ConsistentSources, columns=["x_pix", "y_pix"]
+                        # Update MatchingSources for consistency without
+                        # discarding provenance/diagnostic columns.
+                        MatchingSources = _filter_sources_to_positions(
+                            MatchingSources, ConsistentSources
                         )
 
                 # --- Bright star proximity check ---
@@ -11518,10 +11807,42 @@ def run_photometry():
                                                     _bp,
                                                 )
                                             ConsistentSources = _kept_bs
-                                            MatchingSources = pd.DataFrame(
+                                            MatchingSources = _filter_sources_to_positions(
+                                                MatchingSources,
                                                 ConsistentSources,
-                                                columns=["x_pix", "y_pix"],
                                             )
+
+                # Persist the pipeline-selected priors with provenance.  The
+                # SFFT_Matching_Sources CSV records what SFFT ultimately used;
+                # this file records which stage admitted each supplied prior.
+                _prior_provenance = (
+                    MatchingSources.copy()
+                    if MatchingSources is not None and not MatchingSources.empty
+                    else None
+                )
+                try:
+                    if MatchingSources is not None and not MatchingSources.empty:
+                        _prior_csv = os.path.join(
+                            write_dir,
+                            f"Pipeline_Matching_Sources_{input_yaml['base']}.csv",
+                        )
+                        MatchingSources.to_csv(_prior_csv, index=False)
+                        _origin_counts = (
+                            MatchingSources["prior_origin"]
+                            .value_counts()
+                            .to_dict()
+                            if "prior_origin" in MatchingSources.columns
+                            else {}
+                        )
+                        logging.info(
+                            "Pipeline matching priors by origin: %s",
+                            _origin_counts,
+                        )
+                except Exception:
+                    logging.debug(
+                        "Failed to write pipeline matching-source provenance CSV.",
+                        exc_info=True,
+                    )
 
                 # Self-subtraction guard: subtracting an image from itself (or
                 # an identical duplicate) yields a null difference that would
@@ -11729,6 +12050,63 @@ def run_photometry():
                             "SFFT matched-sources file missing expected coordinate columns; available=%s",
                             list(MatchingSources.columns),
                         )
+
+                    MatchingSources["prior_origin"] = "sfft_unknown"
+                    MatchingSources["prior_flux_vetted"] = False
+                    MatchingSources["prior_stamp_vetted"] = False
+                    _sfft_origin = (
+                        MatchingSources["PRIOR_ORIGIN"].astype(str).str.lower()
+                        if "PRIOR_ORIGIN" in MatchingSources.columns
+                        else pd.Series("", index=MatchingSources.index)
+                    )
+                    if (_sfft_origin == "sfft_self_match").any():
+                        MatchingSources.loc[
+                            _sfft_origin == "sfft_self_match", "prior_origin"
+                        ] = "sfft_self_match"
+                    elif (_sfft_origin == "ecp_matched").any():
+                        MatchingSources.loc[
+                            _sfft_origin == "ecp_matched", "prior_origin"
+                        ] = "ecp_matched"
+                    elif (
+                        _prior_provenance is not None
+                        and (
+                            (_sfft_origin == "pipeline_priors").any()
+                            or not (_sfft_origin.str.len() > 0).any()
+                        )
+                        and {"x_pix", "y_pix"}.issubset(MatchingSources.columns)
+                        and {"x_pix", "y_pix"}.issubset(_prior_provenance.columns)
+                    ):
+                        try:
+                            _prov = _prior_provenance.copy()
+                            _prov_xy = _prov[["x_pix", "y_pix"]].to_numpy(float)
+                            _used_xy = MatchingSources[["x_pix", "y_pix"]].to_numpy(float)
+                            _valid = np.isfinite(_prov_xy).all(axis=1)
+                            _used_valid = np.isfinite(_used_xy).all(axis=1)
+                            if _valid.any() and _used_valid.any():
+                                _dist, _idx = cKDTree(_prov_xy[_valid]).query(
+                                    _used_xy[_used_valid], k=1
+                                )
+                                _prov_valid = _prov[_valid].reset_index(drop=True)
+                                _used_rows = np.flatnonzero(_used_valid)
+                                _match_rows = _used_rows[_dist <= 2.0]
+                                _prov_rows = _idx[_dist <= 2.0]
+                                for _col in (
+                                    "prior_origin",
+                                    "prior_flux_vetted",
+                                    "prior_stamp_vetted",
+                                ):
+                                    if _col in _prov_valid.columns:
+                                        MatchingSources.loc[
+                                            MatchingSources.index[_match_rows], _col
+                                        ] = _prov_valid.iloc[_prov_rows][
+                                            _col
+                                        ].to_numpy()
+                        except Exception:
+                            logging.debug(
+                                "Could not attach pipeline prior provenance to "
+                                "SFFT matched sources.",
+                                exc_info=True,
+                            )
                     os.remove(sfft_matched_sources)
 
             except Exception as e:
@@ -12567,7 +12945,7 @@ def run_photometry():
 
                                         apply_autophot_mplstyle()
                                         _zs = ZScaleInterval()
-                                        _cmap_v = plt.get_cmap("viridis").copy()
+                                        _cmap_v = plt.get_cmap(get_plot_color("image_cmap_alt")).copy()
                                         _cmap_v = _cmap_v.with_extremes(bad="none")
 
                                         _fig, _axes = plt.subplots(
@@ -12802,7 +13180,7 @@ def run_photometry():
 
                                     apply_autophot_mplstyle()
                                     _zs = ZScaleInterval()
-                                    _cmap_v = plt.get_cmap("viridis").copy()
+                                    _cmap_v = plt.get_cmap(get_plot_color("image_cmap_alt")).copy()
                                     _cmap_v = _cmap_v.with_extremes(bad="none")
 
                                     _fig, _axes = plt.subplots(1, 3, figsize=(15, 5))
@@ -13216,7 +13594,7 @@ def run_photometry():
 
                             apply_autophot_mplstyle()
                             _zs_r = ZScaleInterval()
-                            _cmap_vr = plt.get_cmap("viridis").copy()
+                            _cmap_vr = plt.get_cmap(get_plot_color("image_cmap_alt")).copy()
                             _cmap_vr = _cmap_vr.with_extremes(bad="none")
 
                             _fig_r, _axes_r = plt.subplots(1, 3, figsize=(15, 5))
@@ -14471,6 +14849,24 @@ def run_photometry():
                 len(_mask_drops),
             )
 
+        # Target-local subtraction verdicts computed on the delivered
+        # difference image (annulus residual statistics, convolved-side
+        # defect proximity, Active-Mask ban verification).  The numeric
+        # values live in the diff header cards; these strings flag the
+        # threshold failures for the quality bitmask.
+        _sub_resid_flags = (
+            input_yaml.get("subtraction_target_residual_flags") or []
+        )
+        for _srf in _sub_resid_flags:
+            if _srf not in (_target_phot_flags or []):
+                _target_phot_flags.append(_srf)
+        if _sub_resid_flags:
+            logging.warning(
+                "Subtraction-stage target flags: %s (see diff header "
+                "TANN*/TCTDIST/BAN*/TGTACTPX cards).",
+                "; ".join(_sub_resid_flags),
+            )
+
         # Centroid-refinement box: ~1xFWHM, forced odd for a central pixel.
         boxsize = int(np.ceil(ImageFWHM))
         if boxsize % 2 == 0:
@@ -14660,6 +15056,13 @@ def run_photometry():
                 logging.warning("Failed to create inverted image: %s", exc)
                 inverted_image = None
 
+        # Initialised outside the aperture-only gate so the subtraction-check
+        # panel can reference it in either mode.
+        mf_snr_map = None
+        mf_map_kernel = None
+        mf_map_edge = 0
+        mf_map_resel_area = 1.0
+
         if not do_aperture_ONLY:
             # The target fit runs in cutout-local coordinates when a cutout
             # is in use; a GriddedPSFModel would then select the ePSF cell
@@ -14706,6 +15109,172 @@ def run_photometry():
             except Exception:
                 _null_excl = None
 
+            # -----------------------------------------------------------------
+            # Matched-filter significance map (backend-agnostic S_corr
+            # equivalent): the working image, weighted by the propagated
+            # per-pixel noise, convolved with the local difference-image PSF
+            # and normalised by the matched-filter norm (Zackay & Ofek 2016
+            # S_match; the Mattox+ 1996 TS evaluated as a scan).  Computed
+            # once per frame for every backend; the target fit samples it
+            # for mf_map_snr / mf_map_pfalse and it is written as
+            # mfsig_<image>.fits.  Skipped for LUTRA, whose written diff
+            # product is a reconstruction render (zero noise floor), not a
+            # pixel difference - its amplitude map is already the MF
+            # statistic.
+            # -----------------------------------------------------------------
+            mf_snr_map = None
+            mf_map_kernel = None
+            mf_map_edge = 0
+            mf_map_resel_area = 1.0
+            _phot_cfg_mf = input_yaml.get("photometry", {}) or {}
+            try:
+                if (
+                    epsf_model is not None
+                    and bool(_phot_cfg_mf.get("detection_mf_map", True))
+                    and str(header.get("SUBALGO", "") or "").lower() != "lutra"
+                ):
+                    from ..photometry.mf_map import (
+                        kernel_resel_area,
+                        matched_filter_snr_map,
+                    )
+                    from ..photometry.psf import epsf_at_position
+
+                    _mf_fwhm = 0.0
+                    for _hk in ("DIFFFWHM", "FWHM"):
+                        try:
+                            _v = float(header.get(_hk, 0.0) or 0.0)
+                        except (TypeError, ValueError):
+                            _v = 0.0
+                        if np.isfinite(_v) and _v > 0:
+                            _mf_fwhm = _v
+                            break
+                    if _mf_fwhm <= 0:
+                        try:
+                            _mf_fwhm = float(input_yaml.get("fwhm", 3.0) or 3.0)
+                        except (TypeError, ValueError):
+                            _mf_fwhm = 3.0
+                    _kf = float(
+                        _phot_cfg_mf.get("detection_mf_map_kernel_fwhm", 3.0)
+                        or 3.0
+                    )
+                    _kh = int(np.clip(int(round(_kf * _mf_fwhm)), 3, 31))
+                    _gyk, _gxk = np.mgrid[-_kh : _kh + 1, -_kh : _kh + 1]
+                    _pm = epsf_at_position(
+                        epsf_model,
+                        float(bg_target_x_pix),
+                        float(bg_target_y_pix),
+                    )
+                    _pk = np.asarray(
+                        _pm.evaluate(_gxk, _gyk, flux=1.0, x_0=0.0, y_0=0.0),
+                        dtype=float,
+                    )
+                    if _pk.shape == _gxk.shape and np.isfinite(np.nansum(_pk)):
+                        _sig = background_rms
+                        if _sig is None or (
+                            np.ndim(_sig) == 0 and not np.isfinite(_sig)
+                        ):
+                            _sig = float(sigma_clipped_stats(image, sigma=3.0)[2])
+                        # Registration-residual noise term (S_corr-style):
+                        # sigma_ast from the Scorr/alignment header cards,
+                        # gradient from the science image on the diff grid.
+                        _sa_xy = None
+                        _gimg = None
+                        if PreformSubtraction and bool(
+                            _phot_cfg_mf.get("detection_mf_map_astrometric", True)
+                        ):
+                            try:
+                                _sx = float(header.get("ASTN_X", 0.0) or 0.0)
+                                _sy = float(header.get("ASTN_Y", 0.0) or 0.0)
+                                if not (_sx > 0 and _sy > 0):
+                                    _al = float(
+                                        header.get("ALIGRMS", 0.0) or 0.0
+                                    )
+                                    if _al > 0:
+                                        _sx = _sy = _al
+                                _fl = float(
+                                    _phot_cfg_mf.get(
+                                        "detection_mf_map_ast_floor_px", 0.02
+                                    )
+                                    or 0.02
+                                )
+                                _sx = max(_sx, _fl)
+                                _sy = max(_sy, _fl)
+                                if science_path_original and os.path.exists(
+                                    science_path_original
+                                ):
+                                    _g = np.asarray(
+                                        get_image(science_path_original),
+                                        dtype=float,
+                                    )
+                                    if _g.shape == image.shape:
+                                        _sa_xy = (_sx, _sy)
+                                        _gimg = _g
+                            except Exception as _ast_e:
+                                logging.debug(
+                                    "MF map astrometric term skipped: %s",
+                                    _ast_e,
+                                )
+                        mf_snr_map, _mf_amp_map, mf_map_edge = (
+                            matched_filter_snr_map(
+                                image,
+                                _sig,
+                                _pk,
+                                mask=hardware_defects_mask,
+                                sigma_ast_xy=_sa_xy,
+                                gradient_image=_gimg,
+                            )
+                        )
+                        _mf_resel = kernel_resel_area(_pk)
+                        mf_map_resel_area = (
+                            float(_mf_resel)
+                            if np.isfinite(_mf_resel) and _mf_resel > 0
+                            else 1.0
+                        )
+                        # Keep the detection kernel in scope so the
+                        # injection/recovery trials can reproduce the
+                        # stamp's own map contribution (z_frame + z_stamp).
+                        mf_map_kernel = _pk
+                        if bool(
+                            _phot_cfg_mf.get("detection_mf_map_write", True)
+                        ):
+                            _mh = header.copy()
+                            _mh["SIGMETH"] = (
+                                "mf",
+                                "matched-filter significance (Scorr-equivalent)",
+                            )
+                            _mh["MFKFWHM"] = (
+                                _kf,
+                                "MF kernel half-width in FWHM",
+                            )
+                            if _sa_xy is not None:
+                                _mh["ASTN_X"] = float(_sa_xy[0])
+                                _mh["ASTN_Y"] = float(_sa_xy[1])
+                            _mf_path = os.path.join(
+                                os.path.dirname(str(fpath)),
+                                "mfsig_"
+                                + os.path.splitext(
+                                    os.path.basename(str(fpath))
+                                )[0]
+                                + ".fits",
+                            )
+                            from ..subtraction.templates import write_fits
+
+                            write_fits(
+                                _mf_path,
+                                np.asarray(mf_snr_map, dtype=np.float32),
+                                _mh,
+                            )
+                            logging.info(
+                                "Wrote matched-filter significance map: %s",
+                                _mf_path,
+                            )
+            except Exception as _mf_e:
+                logging.debug("MF significance map failed: %s", _mf_e)
+                mf_snr_map = None
+                mf_map_kernel = None
+                mf_map_edge = 0
+                mf_map_resel_area = 1.0
+
             TargetPosition = PSF(
                 image=image_for_target,
                 input_yaml=input_yaml,
@@ -14724,6 +15293,10 @@ def run_photometry():
                 null_mask=hardware_defects_mask,
                 null_offset=(cutout_x0, cutout_y0),
                 null_exclude_xy=_null_excl,
+                mf_snr_map=mf_snr_map,
+                mf_map_offset=(cutout_x0, cutout_y0),
+                mf_map_edge=mf_map_edge,
+                mf_map_resel_area=mf_map_resel_area,
             )
 
         # If we used a cutout for the target fit, shift results back to full-image pixels
@@ -15118,6 +15691,7 @@ def run_photometry():
                 masked_source_centers=masked_centers,
                 kernel_half_width=kernel_half_width,
                 diff_decorrelated=diff_decorrelated,
+                mf_snr_map=mf_snr_map,
                 additional_locations=[
                     (_a.get("x_pix", np.nan), _a.get("y_pix", np.nan))
                     for _a in (_additional_targets_for_fit or [])
@@ -15835,7 +16409,18 @@ def run_photometry():
                 # skips NaN terms, so a failed fit (cal_mag NaN) would otherwise
                 # still report a finite error from the zeropoint/systematic
                 # terms.  Keep value and error null together.
-                _cal_err = quadrature_add(errorTerms)
+                _dropped_err_terms = []
+                _cal_err = quadrature_add(errorTerms, _dropped_err_terms)
+                if _dropped_err_terms and np.isfinite(cal_mag):
+                    logging.warning(
+                        "%s: %d non-finite term(s) dropped from the %s_err "
+                        "error budget - the reported error is a lower bound "
+                        "on the intended budget.",
+                        method,
+                        len(_dropped_err_terms),
+                        f"{input_yaml['imageFilter']}_{method}",
+                    )
+                    _target_phot_flags.append("mag_err_terms_missing")
                 if not np.isfinite(cal_mag):
                     _cal_err = np.nan
                 TargetPosition.at[idx, f"{input_yaml['imageFilter']}_{method}_err"] = (
@@ -16360,8 +16945,17 @@ def run_photometry():
                             ("reduced_chi2", "reduced_chi2"),
                             ("prob_detect", "prob_detect"),
                             ("mf_snr", "mf_snr"),
+                            ("mf_z_eff", "mf_z_eff"),
+                            ("mf_shape_w", "mf_shape_w"),
                             ("delta_chi2", "delta_chi2"),
                             ("empirical_p_false", "empirical_p_false"),
+                            ("mf_map_snr", "mf_map_snr"),
+                            ("mf_map_pfalse", "mf_map_pfalse"),
+                            ("mf_map_nvalid", "mf_map_nvalid"),
+                            ("mf_map_neff", "mf_map_neff"),
+                            ("mf_map_zcal", "mf_map_zcal"),
+                            ("mf_map_pfalse_lo", "mf_map_pfalse_lo"),
+                            ("mf_map_pfalse_hi", "mf_map_pfalse_hi"),
                         ):
                             if _col in TargetPosition.columns:
                                 _lim_det[_key] = float(
@@ -16728,6 +17322,10 @@ def run_photometry():
                                         target_flux=_lim_target_flux,
                                         target_flux_err=_lim_target_flux_err,
                                         target_snr=_lim_target_snr,
+                                        mf_map=mf_snr_map,
+                                        mf_map_kernel=mf_map_kernel,
+                                        mf_map_resel_area=mf_map_resel_area,
+                                        mf_map_edge=mf_map_edge,
                                     )
                                 )
 
@@ -16795,6 +17393,10 @@ def run_photometry():
                                     target_flux=_lim_target_flux,
                                     target_flux_err=_lim_target_flux_err,
                                     target_snr=_lim_target_snr,
+                                    mf_map=mf_snr_map,
+                                    mf_map_kernel=mf_map_kernel,
+                                    mf_map_resel_area=mf_map_resel_area,
+                                    mf_map_edge=mf_map_edge,
                                 )
                                 if isinstance(_lim_details, dict):
                                     InjectedLimit = float(
@@ -17049,6 +17651,14 @@ def run_photometry():
             # no usable pixels and the photometry is unreliable.
             "target_mask_frac": _target_mask_frac,
             "target_annulus_mask_frac": _target_annulus_mask_frac,
+            # Background-estimation provenance: sparse mesh retries and flat
+            # fallbacks change the meaning of the delivered RMS and must not
+            # be discoverable only by parsing the log.
+            "background_method": background_method,
+            "background_fallback": background_fallback,
+            "background_sparse_nodes": background_sparse_nodes,
+            "background_residual_sigma": background_residual_sigma,
+            "background_residual_ratio": background_residual_ratio,
             # Semicolon-separated quality tokens (mask relaxations, aperture
             # fail reasons) so a compromised epoch is visible without
             # parsing the log.
@@ -17194,6 +17804,16 @@ def run_photometry():
                 output["flux_psf"] = float(TargetPosition.at[idx, "flux_PSF"])
             if "flux_PSF_err" in TargetPosition.columns:
                 output["flux_psf_err"] = float(TargetPosition.at[idx, "flux_PSF_err"])
+            # Pre-systematic statistical ledgers the calibration scales:
+            # flux_*_err = hypot(flux_*_err_stat, unexercised systematics).
+            if "flux_AP_err_stat" in TargetPosition.columns:
+                output["flux_ap_err_stat"] = float(
+                    TargetPosition.at[idx, "flux_AP_err_stat"]
+                )
+            if "flux_PSF_err_stat" in TargetPosition.columns:
+                output["flux_psf_err_stat"] = float(
+                    TargetPosition.at[idx, "flux_PSF_err_stat"]
+                )
             if "reduced_chi2" in TargetPosition.columns:
                 output["reduced_chi2"] = float(TargetPosition.at[idx, "reduced_chi2"])
             # Matched-filter detection diagnostics (PSF-shape-aware LRT;
@@ -17201,9 +17821,18 @@ def run_photometry():
             for _pcol in (
                 "prob_detect",
                 "mf_snr",
+                "mf_z_eff",
+                "mf_shape_w",
                 "delta_chi2",
                 "empirical_p_false",
                 "empirical_n_sites",
+                "mf_map_snr",
+                "mf_map_pfalse",
+                "mf_map_nvalid",
+                "mf_map_neff",
+                "mf_map_zcal",
+                "mf_map_pfalse_lo",
+                "mf_map_pfalse_hi",
             ):
                 if _pcol in TargetPosition.columns:
                     output[_pcol] = float(TargetPosition.at[idx, _pcol])
@@ -17217,6 +17846,21 @@ def run_photometry():
         output["uncal_n_sources"] = _uncal_nsrc
         output["uncal_z_std"] = float(getattr(_uncal_res, "z_std", np.nan)) if _uncal_res is not None else np.nan
         output["uncal_z_mad_std"] = _uncal_zstd
+        output["uncal_invalid_fraction"] = (
+            float(getattr(_uncal_res, "invalid_fraction", np.nan))
+            if _uncal_res is not None
+            else np.nan
+        )
+        output["uncal_subgroup_factor_ratio"] = (
+            float(getattr(_uncal_res, "subgroup_factor_ratio", np.nan))
+            if _uncal_res is not None
+            else np.nan
+        )
+        output["uncal_subgroup_uniform"] = (
+            bool(getattr(_uncal_res, "subgroup_uniform", True))
+            if _uncal_res is not None
+            else True
+        )
 
         # -------------------------------------------------------------------------
         # Multi-criteria detection flag
@@ -17238,21 +17882,32 @@ def run_photometry():
                 )
             _det_cfg = input_yaml.get("photometry", {}) or {}
             _is_inverted = bool(output.get("_inverted_fit", False))
+            _det_reason = {}
             is_det = _decide_detection(
                 output,
                 _det_cfg,
                 detection_limit,
                 do_aperture_ONLY,
                 _is_inverted,
+                _det_reason,
             )
+            output["detection_reason"] = str(
+                _det_reason.get("detection_reason", "unknown")
+            )
+            output["detection_unvalidated"] = bool(
+                _det_reason.get("detection_unvalidated", False)
+            )
+            output["detection_gate_version"] = "mfscan1"
+            output["detection_limit"] = float(detection_limit)
             best_snr = float(output.get("snr", np.nan))
             det_thresh = float(detection_limit)
 
             # --- Log detection decision with all metrics ---
             _det_status = "DETECTION" if is_det else "non-detection"
             log_result(
-                "Detection decision: %s (SNR %.2f vs threshold %.1f)",
+                "Detection decision: %s via %s (SNR %.2f vs threshold %.1f)",
                 _det_status,
+                output["detection_reason"],
                 best_snr if np.isfinite(best_snr) else -1,
                 det_thresh,
             )
@@ -17270,10 +17925,42 @@ def run_photometry():
                             ),
                         ],
                         [
+                            "mf_z_eff",
+                            (
+                                f"{float(output.get('mf_z_eff', np.nan)):.2f}"
+                                if np.isfinite(output.get("mf_z_eff", np.nan))
+                                else "N/A"
+                            ),
+                        ],
+                        [
                             "FAP",
                             (
                                 f"{float(output.get('empirical_p_false', np.nan)):.3f}"
                                 if np.isfinite(output.get("empirical_p_false", np.nan))
+                                else "N/A"
+                            ),
+                        ],
+                        [
+                            "mf_map_snr",
+                            (
+                                f"{float(output.get('mf_map_snr', np.nan)):.2f}"
+                                if np.isfinite(output.get("mf_map_snr", np.nan))
+                                else "N/A"
+                            ),
+                        ],
+                        [
+                            "mf_map_zcal",
+                            (
+                                f"{float(output.get('mf_map_zcal', np.nan)):.2f}"
+                                if np.isfinite(output.get("mf_map_zcal", np.nan))
+                                else "N/A"
+                            ),
+                        ],
+                        [
+                            "mf_map_pfalse",
+                            (
+                                f"{float(output.get('mf_map_pfalse', np.nan)):.4f}"
+                                if np.isfinite(output.get("mf_map_pfalse", np.nan))
                                 else "N/A"
                             ),
                         ],
@@ -17294,8 +17981,12 @@ def run_photometry():
 
             output["is_detection"] = is_det
         except Exception as _det_exc:
-            logging.debug("Detection flag computation failed: %s", _det_exc)
+            logging.warning("Detection flag computation failed: %s", _det_exc)
             output["is_detection"] = False
+            output["detection_reason"] = "evaluation_failed"
+            output["detection_unvalidated"] = False
+            output["detection_gate_version"] = "mfscan1"
+            output["detection_limit"] = float(detection_limit)
 
         try:
             # Add inverted fit parameters if inverted fit was used
@@ -17488,6 +18179,41 @@ def run_photometry():
                 output["subtraction_artifact_regions"] = 0
         else:
             output["subtraction_artifact_regions"] = 0
+
+        # Target-local subtraction-quality measurements (stamped on the
+        # diff header by the subtraction stage).  These are the observable
+        # for "was the subtraction clean AT the target" - the annulus
+        # residual statistics of the delivered product, the convolved-side
+        # defect distance, and the Active-Mask ban verification.
+        _tgt_sub_cards = (
+            ("sub_tgt_ann_med", "TANNMED"),
+            ("sub_tgt_ann_std", "TANNSTD"),
+            ("sub_tgt_ann_max", "TANNMAX"),
+            ("sub_tgt_ann_asym", "TANNASY"),
+            ("sub_tgt_ann_std_ratio", "TANNRAT"),
+            ("sub_tgt_core_sum", "TCORSUM"),
+            ("sub_tgt_convd_defect_px", "TCTDIST"),
+            ("sub_tgt_ban_active_px", "TGTACTPX"),
+            ("sub_tgt_ban_miss", "BANMISS"),
+        )
+        if PreformSubtraction:
+            for _col, _card in _tgt_sub_cards:
+                try:
+                    _v = header.get(_card, None)
+                    output[_col] = float(_v) if _v is not None else np.nan
+                except (TypeError, ValueError):
+                    output[_col] = np.nan
+            try:
+                _tok = header.get("TGTBANOK", None)
+                output["sub_tgt_ban_ok"] = (
+                    bool(_tok) if _tok is not None else np.nan
+                )
+            except Exception:
+                output["sub_tgt_ban_ok"] = np.nan
+        else:
+            for _col, _card in _tgt_sub_cards:
+                output[_col] = np.nan
+            output["sub_tgt_ban_ok"] = np.nan
 
         # Alignment quality provenance from the aligned template header.
         # The alignment RMS keywords (ALIGRMS, ALIGMED, etc.) are written
@@ -17840,9 +18566,23 @@ def run_photometry():
             "limit_consistent",
             "prob_detect",
             "mf_snr",
+            "mf_z_eff",
+            "mf_shape_w",
             "delta_chi2",
             "empirical_p_false",
             "empirical_n_sites",
+            "mf_map_snr",
+            "mf_map_pfalse",
+            "mf_map_nvalid",
+            "mf_map_neff",
+            "mf_map_zcal",
+            # mf_map_pfalse_lo/hi are copied above as gate inputs.  The
+            # preferred list only orders columns (extras are retained), so
+            # they remain trailing internal diagnostics rather than schema columns.
+            "detection_reason",
+            "detection_unvalidated",
+            "detection_gate_version",
+            "detection_limit",
             "target_mask_frac",
             "target_annulus_mask_frac",
             "photometry_flags",
@@ -18011,6 +18751,28 @@ def run_photometry():
                     # Threshold
                     _at_out["threshold"] = float(_at_row.get("threshold", np.nan))
 
+                    # Matched-filter and empirical-null diagnostics used by
+                    # the detection gate and retained in the output schema.
+                    for _det_col in (
+                        "prob_detect",
+                        "mf_snr",
+                        "mf_z_eff",
+                        "mf_shape_w",
+                        "delta_chi2",
+                        "empirical_p_false",
+                        "empirical_n_sites",
+                        "mf_map_snr",
+                        "mf_map_pfalse",
+                        "mf_map_nvalid",
+                        "mf_map_neff",
+                        "mf_map_zcal",
+                        "mf_map_pfalse_lo",
+                        "mf_map_pfalse_hi",
+                    ):
+                        _at_out[_det_col] = float(
+                            _at_row.get(_det_col, np.nan)
+                        )
+
                     # FWHM
                     if "fwhm_psf" in _at_row.index:
                         _at_out["fwhm_psf"] = float(_at_row.get("fwhm_psf", np.nan))
@@ -18175,6 +18937,9 @@ def run_photometry():
                     # photometric SNR suppressed by systematic error terms.
                     # _at_row carries the mf diagnostics; the fluxes come
                     # from the normalized output dict.
+                    _at_reason = (
+                        "primary_snr" if _is_det else "non_detection"
+                    )
                     if not _is_det:
                         _det_cfg_at = input_yaml.get("photometry", {}) or {}
                         _at_mf_in = dict(_at_row)
@@ -18182,7 +18947,20 @@ def run_photometry():
                         _at_mf_in["flux_ap"] = _at_out["flux_ap"]
                         if _matched_filter_rescue(_at_mf_in, _det_cfg_at):
                             _is_det = True
+                            _at_reason = "matched_filter_rescue"
                     _at_out["is_detection"] = _is_det
+                    _at_out["detection_reason"] = _at_reason
+                    _at_out["detection_limit"] = float(detection_limit)
+                    _at_out["detection_unvalidated"] = bool(
+                        _is_det
+                        and _at_reason == "matched_filter_rescue"
+                        and not np.isfinite(
+                            float(_at_row.get("empirical_p_false", np.nan))
+                        )
+                        and not np.isfinite(
+                            float(_at_row.get("mf_map_pfalse", np.nan))
+                        )
+                    )
                     _at_out["diff_quality"] = str(
                         input_yaml.get("_sub_diffqual", "") or ""
                     )
