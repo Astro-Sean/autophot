@@ -5236,6 +5236,7 @@ class WCSSolver:
                         wcs_cfg.get("keep_input_wcs_if_solved_not_better", True)
                     )
                     clear_gain = False
+                    input_compare_measured = False
                     if diag_points is not None:
                         x_d, y_d, ra_d, dec_d = diag_points
                         matched_points_for_refine = (
@@ -5328,6 +5329,9 @@ class WCSSolver:
                                     _hn_in,
                                 )
                                 med_sv, p95_sv = np.inf, np.inf
+                        input_compare_measured = bool(
+                            np.isfinite(med_in) and np.isfinite(p95_in)
+                        )
                         logger.log(
                             STATUS,
                             ascii_table(
@@ -5430,6 +5434,36 @@ class WCSSolver:
                                 "the requested tweak order): keeping original "
                                 "input WCS for this frame."
                             )
+                    # Strict-fallback interaction: under
+                    # allow_fallback_to_existing_on_solve_fail=False the
+                    # input WCS must not survive unverified.  A keep decided
+                    # on a measured comparison is verification, not
+                    # fallback - the input was evaluated against the same
+                    # matched/index sources and found equivalent to the
+                    # fresh solve - so keep_input_wcs_if_solved_not_better
+                    # still applies.  An unmeasurable keep (e.g. too few
+                    # matched points for the comparison to run) is
+                    # downgraded to adopting the gate-passed solve with the
+                    # input distortion model preserved.
+                    if keep_input_wcs_full and not allow_input_fallback:
+                        if input_compare_measured:
+                            logger.info(
+                                "allow_fallback_to_existing_on_solve_fail="
+                                "False: the input WCS keep is verified by "
+                                "the matched-point comparison; honoring "
+                                "keep_input_wcs_if_solved_not_better."
+                            )
+                        else:
+                            logger.warning(
+                                "allow_fallback_to_existing_on_solve_fail="
+                                "False overrides keep_input_wcs_if_solved_"
+                                "not_better: the input WCS could not be "
+                                "measured on matched points; adopting the "
+                                "freshly solved WCS with the input "
+                                "distortion model preserved."
+                            )
+                            keep_input_wcs_full = False
+                            force_preserve_input_distortion = True
                     # --- Robust linear WCS refinement from matched stars ---
                     # Refit the solved WCS linear terms (center, scale, rotation)
                     # from the solve-field matched (pixel, sky) pairs with
@@ -5553,29 +5587,6 @@ class WCSSolver:
                     log_warning_from_exception(
                         logger, "WCS input-vs-solved comparison skipped", exc
                     )
-
-                if keep_input_wcs_full and not allow_input_fallback:
-                    # keep_input_wcs_if_solved_not_better wants the input
-                    # WCS kept, but the config explicitly forbids reusing
-                    # it - the strict flag wins.
-                    logger.warning(
-                        "wcs.allow_fallback_to_existing_on_solve_fail=False "
-                        "overrides keep_input_wcs_if_solved_not_better: "
-                        "treating the solve as failed."
-                    )
-                    keep_input_wcs_full = False
-                    for f in [
-                        scamp_temp,
-                        wcs_file,
-                        os.path.join(dirname, "none"),
-                    ]:
-                        if f and os.path.isfile(f):
-                            try:
-                                os.remove(f)
-                            except OSError:
-                                pass
-                    _remove_solver_side_products(dirname, base)
-                    return np.nan
 
                 if keep_input_wcs_full:
                     try:
