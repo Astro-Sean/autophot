@@ -347,3 +347,65 @@ def aggregate_epoch_flags(
     }:
         qf |= QualityFlag.SUBTRACTION_TARGET_RISK
     return qf
+
+
+# ---------------------------------------------------------------------------
+# Per-epoch verdict (compound-degradation accounting)
+# ---------------------------------------------------------------------------
+
+def count_flag_bits(flags_value) -> int:
+    """Number of set bits in a ``quality_flags`` value; NaN/invalid -> 0."""
+    try:
+        v = int(flags_value)
+    except (TypeError, ValueError):
+        return 0
+    if not np.isfinite(_coerce_float(flags_value)):
+        return 0
+    return len(QualityFlag(v).flag_names())
+
+
+def compute_epoch_verdict(
+    quality_flags_value,
+    *,
+    is_detection=None,
+    psf_relaxed_cuts: int = 0,
+    max_degradations: int = 8,
+) -> tuple:
+    """Compound-degradation verdict for one epoch.
+
+    ``quality_flags`` counts the failure modes that reach the bitmask;
+    ``psf_relaxed_cuts`` counts ePSF vetting cuts skipped/relaxed to keep
+    the pool (PSFNCUTR in the PSF FITS header) - these relaxations never
+    enter the bitmask, so the sum is the per-epoch degradation load.
+
+    Verdicts:
+
+    - ``"no_result"``: the epoch should not be consumed as a measurement
+      at all.  Triggered by (a) a fatal flag on a claimed detection, or
+      (b) a degradation load at/above ``max_degradations`` regardless of
+      detection status - the latter is the compound-failure case where
+      correlated gate relaxations defeat the per-gate flags.
+    - ``"degraded"``: usable with caution (any flag or any relaxed cut).
+      On non-detections a fatal fitter flag lands here rather than
+      ``no_result`` because the delivered product is the upper limit,
+      which the failed target fit does not produce.
+    - ``"ok"``: nothing flagged.
+    - ``"unknown"``: ``quality_flags`` itself is missing/non-finite, so
+      the load cannot be assessed; a CSV truncation or aggregation
+      failure must not read as a clean epoch.
+
+    Returns ``(verdict, degradation_count)``; the count is NaN when the
+    bitmask is missing.
+    """
+    flags_f = _coerce_float(quality_flags_value)
+    if not np.isfinite(flags_f):
+        return "unknown", np.nan
+    qf = QualityFlag(int(flags_f))
+    n_load = len(qf.flag_names()) + int(psf_relaxed_cuts or 0)
+    if n_load >= int(max_degradations):
+        return "no_result", n_load
+    if bool(is_detection) and qf.is_fatal():
+        return "no_result", n_load
+    if n_load > 0:
+        return "degraded", n_load
+    return "ok", n_load
