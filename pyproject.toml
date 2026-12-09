@@ -20,29 +20,34 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Astronomy",
 ]
 dependencies = [
-  "astroalign>=2.6.2",
-  "astropy>=7.0",
+  # Numerics-bearing libraries are capped at the next major/minor line:
+  # the pipeline's answers ARE these libraries' semantics (photutils 3.x
+  # already changed EPSFStar.estimate_flux once), so an uncapped >= lets a
+  # future major silently shift photometry between epochs of one
+  # lightcurve.  Bump the cap deliberately, after a reference run.
+  "astroalign>=2.6.2,<3",
+  "astropy>=7.0,<9",
   "astroquery>=0.4.11",
   "astroscrappy==1.2.0",
   "corner>=2.2.3",
   "ccdproc>=2.5.1",
-  "emcee>=3.1.6",
-  "lmfit>=1.3.4",
+  "emcee>=3.1.6,<4",
+  "lmfit>=1.3.4,<2",
   "matplotlib>=3.10",
-  "numpy>=2.0",
-  "pandas>=3.0",
+  "numpy>=2.0,<3",
+  "pandas>=3.0,<4",
   # photutils 3.1 provides the compiled aperture/deblend/catalog paths the
   # pipeline uses (AperturePhotometry, n_threads, pixel-integrated PRFs).
-  "photutils>=3.1",
+  "photutils>=3.1,<4",
   "PyYAML>=6.0",
   # pyvo ships its own SAMP implementation from 1.9; 1.8.x imports the
   # astropy.samp module deprecated under astropy 8.
   "pyvo>=1.9",
-  "reproject>=0.20",
+  "reproject>=0.20,<1",
   "requests>=2.34",
-  "scikit-image>=0.24",
-  "scikit-learn>=1.9",
-  "scipy>=1.17",
+  "scikit-image>=0.24,<0.27",
+  "scikit-learn>=1.9,<2",
+  "scipy>=1.17,<2",
   "sfft==1.7.3",
   "sip_tpv==1.1",
   "tqdm>=4.68",
@@ -51,7 +56,7 @@ dependencies = [
   "llvmlite>=0.36",
   "numba>=0.53",
   "pyfftw>=0.12",
-  "sep>=1.0",
+  "sep>=1.0,<3",
 ]
 
 [project.optional-dependencies]
