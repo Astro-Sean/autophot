@@ -27,7 +27,7 @@ except ImportError:
     logger.warning("plotting_utils module not found, some plotting features may be limited")
     apply_autophot_mplstyle = lambda: None
     get_divergent_color = None
-    get_marker_size = None
+    get_marker_size = lambda name=None: {"small": 4, "medium": 6, "large": 10}.get(name, 6)
     get_plot_color = None
     get_plot_ext = lambda _iy=None: ".png"
     interactive_display_allowed = lambda: False
@@ -234,6 +234,7 @@ class Plot:
         masked_source_centers=None,
         kernel_half_width=None,
         diff_decorrelated=None,
+        mf_snr_map=None,
         additional_locations=None,
     ):
         """
@@ -258,6 +259,10 @@ class Plot:
         diff_decorrelated (ndarray or None): Decorrelated difference image for additional panel (SFFT v1.5.0+). 
                                               If provided, main diff is non-decorrelated (for photometry), 
                                               diff_decorrelated is decorrelated (for detection).
+        mf_snr_map (ndarray or None): Matched-filter significance map (mfsig_*.fits product,
+                                              the backend-agnostic S_corr equivalent) for an additional
+                                              diverging-colormap panel showing where significance
+                                              concentrates.
         additional_locations (list or None): Additional full-frame ``(x, y)``
             transient positions to mark and keep inside the target inset.
         """
@@ -289,6 +294,9 @@ class Plot:
             if diff_decorrelated is not None:
                 images["Decorrelated (Detection)"] = diff_decorrelated
 
+            if mf_snr_map is not None:
+                images["MF significance"] = mf_snr_map
+
             for key, img_data in images.items():
                 finite_frac = np.sum(np.isfinite(img_data)) / img_data.size * 100
                 logger.debug(
@@ -317,6 +325,21 @@ class Plot:
                     logger.warning("subtraction_check: zscale failed for %s, using min/max: %s", key, e)
                     vmins[key] = np.nanmin(img_data)
                     vmaxs[key] = np.nanmax(img_data)
+
+            # The significance map is a signed statistic: symmetrise the
+            # display limits about zero so the diverging colormap reads
+            # correctly (red = positive residual, blue = negative dip).
+            if "MF significance" in vmins:
+                _sig_lim = float(
+                    np.nanmax(
+                        np.abs(
+                            [vmins["MF significance"], vmaxs["MF significance"]]
+                        )
+                    )
+                )
+                if np.isfinite(_sig_lim) and _sig_lim > 0:
+                    vmins["MF significance"] = -_sig_lim
+                    vmaxs["MF significance"] = _sig_lim
 
             n_images = len(images)
             # Panels use aspect="equal" on the Image dimensions, so size the
@@ -374,8 +397,13 @@ class Plot:
                 logger.debug("subtraction_check: %s shape=%s", title, images[title].shape)
             for i, (ax, title) in enumerate(zip(axes, image_titles)):
                 img_data = images[title]
-                # Grayscale keeps colored markers readable.
-                cmap = plt.get_cmap(PLOT_COLORS.get('image_cmap', 'gray')).copy()
+                # Grayscale keeps colored markers readable; the significance
+                # panel uses a diverging map (signed statistic).
+                cmap = plt.get_cmap(
+                    "RdBu_r"
+                    if title == "MF significance"
+                    else PLOT_COLORS.get('image_cmap', 'gray')
+                ).copy()
                 cmap = cmap.with_extremes(bad="none")
                 ax.imshow(
                     img_data,
@@ -385,7 +413,7 @@ class Plot:
                     vmin=vmins[title],
                     vmax=vmaxs[title],
                 )
-                if title != "Difference":
+                if title not in ("Difference", "MF significance"):
                     overlay_mask_hatch(ax, ~np.isfinite(np.asarray(img_data)))
                 ax.set_xlim(0, ref_width)
                 ax.set_ylim(0, ref_height)
@@ -400,7 +428,7 @@ class Plot:
 
             if _additional_locs.size:
                 for _panel_idx, ax in enumerate(axes):
-                    if _panel_idx == 2:
+                    if _panel_idx == 2 or image_titles[_panel_idx] == "MF significance":
                         continue
                     for ax_x, ax_y in _additional_locs:
                         ax.add_patch(
@@ -470,7 +498,7 @@ class Plot:
                     # Draw all matched sources, even out-of-bounds, so the
                     # full matching result stays visible.
                     for panel_idx, ax in enumerate(axes):
-                        if panel_idx == 2:
+                        if panel_idx == 2 or image_titles[panel_idx] == "MF significance":
                             continue
                         rects = [
                             patches.Rectangle(
@@ -530,7 +558,7 @@ class Plot:
                             circle = mpatches.Circle(
                                 (x, y),
                                 cross_len * 2,
-                                edgecolor=PLOT_COLORS.get('target', '#FF0000'),
+                                edgecolor=PLOT_COLORS.get('target', '#E31B23'),
                                 facecolor="none",
                                 zorder=4,
                                 lw=0.5,
@@ -561,7 +589,7 @@ class Plot:
                                 ha="center",
                                 va="bottom",
                                 fontsize=3,
-                                color=PLOT_COLORS.get('target', '#FF0000'),
+                                color=PLOT_COLORS.get('target', '#E31B23'),
                                 zorder=3,
                             )
 
@@ -596,12 +624,12 @@ class Plot:
                             )
                         ]
                         for _panel_idx, ax in enumerate(axes):
-                            if _panel_idx == 2:
+                            if _panel_idx == 2 or image_titles[_panel_idx] == "MF significance":
                                 continue
                             ax.add_collection(
                                 LineCollection(
                                     _cross_segs,
-                                    colors=PLOT_COLORS.get('target', '#FF0000'),
+                                    colors=PLOT_COLORS.get('target', '#E31B23'),
                                     linewidths=0.5,
                                     zorder=2,
                                 )
@@ -666,7 +694,11 @@ class Plot:
 
                     inset_pct = float(np.clip(30.0 * zoom_half / inset_size, 30.0, 55.0))
                     ax_inset = inset_axes(ax, width=f"{inset_pct:.0f}%", height=f"{inset_pct:.0f}%", loc=inset_loc)
-                    cmap = plt.get_cmap(PLOT_COLORS.get('image_cmap', 'gray')).copy()
+                    cmap = plt.get_cmap(
+                        "RdBu_r"
+                        if title == "MF significance"
+                        else PLOT_COLORS.get('image_cmap', 'gray')
+                    ).copy()
                     cmap = cmap.with_extremes(bad="none")
                     ax_inset.imshow(
                         img_data,
@@ -676,7 +708,7 @@ class Plot:
                         vmin=vmins[title],
                         vmax=vmaxs[title],
                     )
-                    if i != 2:
+                    if i != 2 and title != "MF significance":
                         overlay_mask_hatch(
                             ax_inset, ~np.isfinite(np.asarray(img_data))
                         )
@@ -686,7 +718,7 @@ class Plot:
                         mpatches.Circle(
                             (exp_x, exp_y),
                             aperture_size,
-                            edgecolor=PLOT_COLORS.get("target", "#FF0000"),
+                            edgecolor=PLOT_COLORS.get("target", "#E31B23"),
                             facecolor="none",
                             linewidth=0.6,
                         )
@@ -707,7 +739,7 @@ class Plot:
                     # Red frame ties the inset to the red zoom rectangle
                     # on the main panel.
                     for spine in ax_inset.spines.values():
-                        spine.set_color(PLOT_COLORS.get('target', '#FF0000'))
+                        spine.set_color(PLOT_COLORS.get('target', '#E31B23'))
                         spine.set_linewidth(1.0)
                     inset_axes_list.append(ax_inset)
                     panel_to_inset[i] = ax_inset
@@ -717,7 +749,7 @@ class Plot:
                         2 * zoom_half,
                         2 * zoom_half,
                         linewidth=0.5,
-                        edgecolor=PLOT_COLORS.get('target', '#FF0000'),
+                        edgecolor=PLOT_COLORS.get('target', '#E31B23'),
                         facecolor="none",
                     )
                     ax.add_patch(rect)
@@ -753,21 +785,23 @@ class Plot:
                                 coordsB=ax_inset.transAxes,
                                 axesA=ax,
                                 axesB=ax_inset,
-                                color=PLOT_COLORS.get('target', '#FF0000'),
+                                color=PLOT_COLORS.get('target', '#E31B23'),
                                 linewidth=0.5,
                             )
                         )
 
-            # Optional mask overlay. The Difference panel and its inset stay
-            # clean; the decorrelated panel only carries it in the inset.
+            # Optional mask overlay. The Difference and MF-significance
+            # panels (and their insets) stay clean; the decorrelated
+            # panel only carries it in the inset.
             if mask is not None:
                 for i, ax in enumerate(axes):
-                    if i == 2:
+                    _t = image_titles[i]
+                    if _t in ("Difference", "MF significance"):
                         continue
                     ax_inset = panel_to_inset.get(i)
                     if ax_inset is not None:
                         overlay_mask_hatch(ax_inset, mask)
-                    if n_images == 4 and i == 3:
+                    if _t == "Decorrelated (Detection)":
                         continue
                     overlay_mask_hatch(ax, mask)
 
@@ -779,7 +813,7 @@ class Plot:
                         circle = mpatches.Circle(
                             fitted_location,
                             radius,
-                            edgecolor=PLOT_COLORS.get('target', '#FF0000'),
+                            edgecolor=PLOT_COLORS.get('target', '#E31B23'),
                             facecolor="none",
                             linewidth=0.5,
                             transform=ax.transData,
@@ -828,7 +862,7 @@ class Plot:
                 legend_handles.append(
                     mlines.Line2D(
                         [], [], marker="x", linestyle="None", markersize=6,
-                        color=PLOT_COLORS.get('target', '#FF0000'),
+                        color=PLOT_COLORS.get('target', '#E31B23'),
                         label="Masked variable",
                     )
                 )
@@ -987,8 +1021,8 @@ class Plot:
             cut, origin="lower", cmap=cmap_vir, vmin=vmin, vmax=vmax
         )
         overlay_mask_hatch(axes[0], ~np.isfinite(np.asarray(cut)))
-        axes[0].axvline(tx, color=PLOT_COLORS.get('reference', '#0072B2'), lw=0.6, alpha=0.9)
-        axes[0].axhline(ty, color=PLOT_COLORS.get('reference', '#0072B2'), lw=0.6, alpha=0.9)
+        axes[0].axvline(tx, color=PLOT_COLORS.get('reference', '#005CAB'), lw=0.6, alpha=0.9)
+        axes[0].axhline(ty, color=PLOT_COLORS.get('reference', '#005CAB'), lw=0.6, alpha=0.9)
         if (
             aperture_radius is not None
             and np.isfinite(aperture_radius)
@@ -998,7 +1032,7 @@ class Plot:
                 mpatches.Circle(
                     (tx, ty),
                     float(aperture_radius),
-                        edgecolor=PLOT_COLORS.get('reference', '#0072B2'),
+                        edgecolor=PLOT_COLORS.get('reference', '#005CAB'),
                     facecolor="none",
                     lw=0.8,
                 )
@@ -1015,25 +1049,25 @@ class Plot:
             axes[1].contour(
                 seg,
                 levels=levels,
-                colors=PLOT_COLORS.get('segmentation', '#00AA00'),
+                colors=PLOT_COLORS.get('segmentation', '#4E857B'),
                 linewidths=0.4,
                 alpha=0.9,
             )
             seg_drawn = True
-        axes[1].axvline(tx, color=PLOT_COLORS.get('reference', '#0072B2'), lw=0.6, alpha=0.9)
-        axes[1].axhline(ty, color=PLOT_COLORS.get('reference', '#0072B2'), lw=0.6, alpha=0.9)
+        axes[1].axvline(tx, color=PLOT_COLORS.get('reference', '#005CAB'), lw=0.6, alpha=0.9)
+        axes[1].axhline(ty, color=PLOT_COLORS.get('reference', '#005CAB'), lw=0.6, alpha=0.9)
 
         axes[2].imshow(
             cut, origin="lower", cmap=cmap_vir, vmin=vmin, vmax=vmax
         )
         overlay_mask_hatch(axes[2], nmask | ~np.isfinite(np.asarray(cut)))
-        axes[2].axvline(tx, color=PLOT_COLORS.get('reference', '#0072B2'), lw=0.6, alpha=0.9)
-        axes[2].axhline(ty, color=PLOT_COLORS.get('reference', '#0072B2'), lw=0.6, alpha=0.9)
+        axes[2].axvline(tx, color=PLOT_COLORS.get('reference', '#005CAB'), lw=0.6, alpha=0.9)
+        axes[2].axhline(ty, color=PLOT_COLORS.get('reference', '#005CAB'), lw=0.6, alpha=0.9)
 
         handles = [
             mlines.Line2D(
                 [0], [0],
-                color=PLOT_COLORS.get('reference', '#0072B2'),
+                color=PLOT_COLORS.get('reference', '#005CAB'),
                 lw=0.8,
                 label="Target",
             )
@@ -1043,7 +1077,7 @@ class Plot:
                 mlines.Line2D(
                     [0], [0],
                     marker="o",
-                    color=PLOT_COLORS.get('reference', '#0072B2'),
+                    color=PLOT_COLORS.get('reference', '#005CAB'),
                     markerfacecolor="none",
                     markersize=6,
                     linestyle="None",
@@ -1054,7 +1088,7 @@ class Plot:
             handles.append(
                 mlines.Line2D(
                     [0], [0],
-                    color=PLOT_COLORS.get('segmentation', '#00AA00'),
+                    color=PLOT_COLORS.get('segmentation', '#4E857B'),
                     lw=0.8,
                     label="Segmentation",
                 )
@@ -1285,7 +1319,7 @@ class Plot:
                 except Exception as e:
                     logger.debug("SourceCheck marker-alignment estimate skipped: %s", e)
 
-            edge_color = PLOT_COLORS.get('target', '#FF0000')
+            edge_color = PLOT_COLORS.get('target', '#E31B23')
             circle = Circle(
                 (self.input_yaml["target_x_pix"], self.input_yaml["target_y_pix"]),
                 radius,
@@ -1318,7 +1352,7 @@ class Plot:
                     ax1.add_collection(
                         PatchCollection(
                             hexagons,
-                            edgecolor=PLOT_COLORS.get('psf', '#00AA00'),
+                            edgecolor=PLOT_COLORS.get('psf', '#4E857B'),
                             facecolor="none",
                             linewidth=0.5,
                             zorder=1,
@@ -1346,7 +1380,7 @@ class Plot:
                     ax1.add_collection(
                         PatchCollection(
                             squares,
-                            edgecolor=PLOT_COLORS.get('reference', '#0072B2'),
+                            edgecolor=PLOT_COLORS.get('reference', '#005CAB'),
                             facecolor="none",
                             zorder=1,
                             linewidth=0.5,
@@ -1404,7 +1438,7 @@ class Plot:
                 if len(variable_sources) > 0:
 
                     cross_len = scale / 4
-                    _gold = PLOT_COLORS.get('variable', '#FFD700')
+                    _gold = PLOT_COLORS.get('variable', '#FFC325')
                     _cross_segs = []
 
                     for x, y, otype, name in zip(
@@ -1567,7 +1601,7 @@ class Plot:
                     numVertices=6,
                     radius=1,
                     orientation=np.pi / 6,
-                    edgecolor=PLOT_COLORS.get('psf', '#00AA00'),
+                    edgecolor=PLOT_COLORS.get('psf', '#4E857B'),
                     facecolor="none",
                     linewidth=0.5,
                 )
@@ -1576,7 +1610,7 @@ class Plot:
                     (0, 0),
                     1,
                     1,
-                    edgecolor=PLOT_COLORS.get('reference', '#0072B2'),
+                    edgecolor=PLOT_COLORS.get('reference', '#005CAB'),
                     facecolor="none",
                     linewidth=0.5,
                 )
@@ -1671,8 +1705,6 @@ class Plot:
         """
         # Switch to an interactive backend before any pyplot figure creation
         # so that plt.show() actually displays the window when show=True.
-        # plt.switch_backend() works after pyplot is already imported, unlike
-        # matplotlib.use() which silently fails once pyplot is loaded.
         if show and interactive_display_allowed():
             import matplotlib
             import matplotlib.pyplot as _plt_check
@@ -1711,7 +1743,11 @@ class Plot:
         bandlist = "FSDNAuUBgcVwrRoGEiIzyYJHKWQ"
 
         markers = ["x", "o", "^", "s", "D"]
-        marker_iterator = iter(markers)
+        # cycle(), not iter(): more bands than markers must repeat the cycle
+        # rather than raise StopIteration mid-plot.
+        from itertools import cycle
+
+        marker_iterator = cycle(markers)
 
         data = pd.read_csv(output_file)
         if _normalize_photometry_columns is not None:
@@ -2227,7 +2263,7 @@ class Plot:
                     xerr=df_plot["x_fit_err"],
                     yerr=df_plot["y_fit_err"],
                     fmt="none",
-                    ecolor=PLOT_COLORS.get('error_bar', '#999999'),
+                    ecolor=PLOT_COLORS.get('error_bar', '#8C9B97'),
                     elinewidth=0.5,
                     capsize=1.5,
                     alpha=0.5,
@@ -2254,7 +2290,7 @@ class Plot:
                     df_plot["dy"],
                     s=12,
                     marker="o",
-                    facecolor=PLOT_COLORS.get('scatter_primary', '#0072B2'),
+                    facecolor=PLOT_COLORS.get('scatter_primary', '#005CAB'),
                     edgecolor="none",
                     alpha=0.7,
                     zorder=3,
@@ -2311,42 +2347,42 @@ class Plot:
                 ) * 1.1
             ax.set_xlim(-_lim, _lim)
             ax.set_ylim(-_lim, _lim)
-            ax.axhline(0, color=PLOT_COLORS.get('zero_line', '#FF0000'), lw=0.8, ls="--", alpha=0.5, zorder=1)
-            ax.axvline(0, color=PLOT_COLORS.get('zero_line', '#FF0000'), lw=0.8, ls="--", alpha=0.5, zorder=1)
+            ax.axhline(0, color=PLOT_COLORS.get('zero_line', '#E31B23'), lw=0.8, ls="--", alpha=0.5, zorder=1)
+            ax.axvline(0, color=PLOT_COLORS.get('zero_line', '#E31B23'), lw=0.8, ls="--", alpha=0.5, zorder=1)
 
             ax.set_xlabel(r"$\Delta x = x_{\mathrm{PSF}} - x_{\mathrm{WCS}}$ [px]")
             ax.set_ylabel(r"$\Delta y = y_{\mathrm{PSF}} - y_{\mathrm{WCS}}$ [px]")
 
             if pixel_scale is not None and pixel_scale > 0:
-                # Twin axes show the same offsets in arcsec.
-                ax_top = ax.twiny()
-                ax_right = ax.twinx()
-                # set_aspect is incompatible with shared/twin axes; the symmetric
-                # +/-_lim xlim/ylim already enforces a square data region.
-
-                ax_top.set_xlim(ax.get_xlim())
-                ax_right.set_ylim(ax.get_ylim())
-
-                x_lim_arcsec = np.array(ax.get_xlim()) * pixel_scale
-                y_lim_arcsec = np.array(ax.get_ylim()) * pixel_scale
-
-                ax_top.set_xticks(ax.get_xticks())
-                ax_top.set_xticklabels([f"{x*pixel_scale:.2f}" for x in ax.get_xticks()])
+                _ps = float(pixel_scale)
+                ax_top = ax.secondary_xaxis(
+                    "top",
+                    functions=(lambda x, s=_ps: x * s, lambda x, s=_ps: x / s),
+                )
+                ax_right = ax.secondary_yaxis(
+                    "right",
+                    functions=(lambda y, s=_ps: y * s, lambda y, s=_ps: y / s),
+                )
                 ax_top.set_xlabel(r"$\Delta$RA [arcsec]", fontsize="small")
-
-                ax_right.set_yticks(ax.get_yticks())
-                ax_right.set_yticklabels([f"{y*pixel_scale:.2f}" for y in ax.get_yticks()])
                 ax_right.set_ylabel(r"$\Delta$Dec [arcsec]", fontsize="small")
+            ax.set_aspect("equal", adjustable="box")
 
-                ax_top.tick_params(axis="x", which="both", labeltop=True, labelbottom=False)
-                ax_right.tick_params(axis="y", which="both", labelright=True, labelleft=False)
-            else:
-                # No twin axes - safe to enforce equal aspect.
-                ax.set_aspect("equal", adjustable="box")
-
-            # --- Colorbar (manually positioned to avoid twin axis overlap) ---
+            # --- Colorbar anchored to the axes box ---------------------
+            # append_axes tracks the aspect-shrunken box at draw time, so
+            # the colorbar stays height-aligned with the image axes no
+            # matter how equal-aspect reshapes it.  The pad must clear the
+            # arcsec tick labels + axis label of the secondary y axis
+            # (~0.5 in); fixed inch sizes keep the geometry independent of
+            # the figure width.
+            _has_twin = pixel_scale is not None and pixel_scale > 0
             if _sc_obj is not None:
-                _cax = fig.add_axes([0.88, 0.12, 0.025, 0.80])
+                from mpl_toolkits.axes_grid1 import Size, make_axes_locatable
+
+                _cax = make_axes_locatable(ax).append_axes(
+                    "right",
+                    size=Size.Fixed(0.14),
+                    pad=Size.Fixed(0.52 if _has_twin else 0.12),
+                )
                 cbar = fig.colorbar(_sc_obj, cax=_cax)
                 cbar.set_label("Distance from target [px]", fontsize="small")
                 cbar.ax.tick_params(labelsize="x-small")
@@ -2384,11 +2420,10 @@ class Plot:
                 fontsize="small",
             )
 
-            # Right margin: only reserve space when a colorbar or the
-            # arcsec twin-axis labels actually need it.
-            _has_twin = pixel_scale is not None and pixel_scale > 0
-            _right = 0.78 if _sc_obj is not None else (0.86 if _has_twin else 0.95)
-            fig.subplots_adjust(left=0.12, right=_right, top=0.92, bottom=0.12)
+            # The divider carves the colorbar out of the axes cell, so the
+            # margins only need to hold the outer tick/axis labels; the
+            # tight bbox picks up the colorbar label beyond the right edge.
+            fig.subplots_adjust(left=0.10, right=0.86, top=0.90, bottom=0.14)
 
             fig.savefig(save_path, dpi=150, bbox_inches="tight",
                         facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
@@ -2678,7 +2713,7 @@ class Plot:
                     xerr=dx_err_plot,
                     yerr=dy_err_plot,
                     fmt="none",
-                    ecolor=PLOT_COLORS.get('error_bar', '#999999'),
+                    ecolor=PLOT_COLORS.get('error_bar', '#8C9B97'),
                     elinewidth=0.5,
                     capsize=1.5,
                     alpha=0.5,
@@ -2705,7 +2740,7 @@ class Plot:
                     dy_plot,
                     s=12,
                     marker="o",
-                    facecolor=PLOT_COLORS.get('scatter_primary', '#0072B2'),
+                    facecolor=PLOT_COLORS.get('scatter_primary', '#005CAB'),
                     edgecolor="none",
                     alpha=0.7,
                     zorder=3,
@@ -2751,8 +2786,8 @@ class Plot:
             )
             ax.set_xlim(-_lim, _lim)
             ax.set_ylim(-_lim, _lim)
-            ax.axhline(0, color=PLOT_COLORS.get('zero_line', '#FF0000'), lw=0.8, ls="--", alpha=0.5, zorder=1)
-            ax.axvline(0, color=PLOT_COLORS.get('zero_line', '#FF0000'), lw=0.8, ls="--", alpha=0.5, zorder=1)
+            ax.axhline(0, color=PLOT_COLORS.get('zero_line', '#E31B23'), lw=0.8, ls="--", alpha=0.5, zorder=1)
+            ax.axvline(0, color=PLOT_COLORS.get('zero_line', '#E31B23'), lw=0.8, ls="--", alpha=0.5, zorder=1)
 
             ax.set_xlabel(
                 r"$\Delta x = x_{\mathrm{sci}} - x_{\mathrm{ref}}$ [px]"
@@ -2762,40 +2797,35 @@ class Plot:
             )
 
             if pixel_scale is not None and pixel_scale > 0:
-                ax_top = ax.twiny()
-                ax_right = ax.twinx()
-
-                ax_top.set_xlim(ax.get_xlim())
-                ax_right.set_ylim(ax.get_ylim())
-
-                ax_top.set_xticks(ax.get_xticks())
-                ax_top.set_xticklabels(
-                    [f"{x*pixel_scale:.2f}" for x in ax.get_xticks()]
+                _ps = float(pixel_scale)
+                ax_top = ax.secondary_xaxis(
+                    "top",
+                    functions=(lambda x, s=_ps: x * s, lambda x, s=_ps: x / s),
+                )
+                ax_right = ax.secondary_yaxis(
+                    "right",
+                    functions=(lambda y, s=_ps: y * s, lambda y, s=_ps: y / s),
                 )
                 ax_top.set_xlabel(r"$\Delta$RA [arcsec]", fontsize="small")
-
-                ax_right.set_yticks(ax.get_yticks())
-                ax_right.set_yticklabels(
-                    [f"{y*pixel_scale:.2f}" for y in ax.get_yticks()]
-                )
                 ax_right.set_ylabel(r"$\Delta$Dec [arcsec]", fontsize="small")
+            ax.set_aspect("equal", adjustable="box")
 
-                ax_top.tick_params(
-                    axis="x", which="both", labeltop=True, labelbottom=False
-                )
-                ax_right.tick_params(
-                    axis="y", which="both", labelright=True, labelleft=False
-                )
-            else:
-                ax.set_aspect("equal", adjustable="box")
-
-            # --- Colorbar (manually positioned to avoid twin axis overlap) ---
-            # _has_twin decides how much room the right margin must leave
-            # between the axes and the colorbar for the arcsec tick labels.
+            # --- Colorbar anchored to the axes box ---------------------
+            # append_axes tracks the aspect-shrunken box at draw time, so
+            # the colorbar stays height-aligned with the image axes no
+            # matter how equal-aspect reshapes it.  The pad must clear the
+            # arcsec tick labels + axis label of the secondary y axis
+            # (~0.5 in); fixed inch sizes keep the geometry independent of
+            # the figure width.
             _has_twin = pixel_scale is not None and pixel_scale > 0
-            _cbar_x = 0.88
             if _sc_obj is not None:
-                _cax = fig.add_axes([_cbar_x, 0.12, 0.025, 0.80])
+                from mpl_toolkits.axes_grid1 import Size, make_axes_locatable
+
+                _cax = make_axes_locatable(ax).append_axes(
+                    "right",
+                    size=Size.Fixed(0.14),
+                    pad=Size.Fixed(0.52 if _has_twin else 0.12),
+                )
                 cbar = fig.colorbar(_sc_obj, cax=_cax)
                 cbar.set_label("Distance from target [px]", fontsize="small")
                 cbar.ax.tick_params(labelsize="x-small")
@@ -2828,15 +2858,10 @@ class Plot:
                 fontsize="small",
             )
 
-            # Right margin: only reserve space when a colorbar or the
-            # arcsec twin-axis labels actually need it.  With a colorbar
-            # the twin tick labels and axis label sit between the axes
-            # edge and the bar, so the gap must be wide enough for both.
-            if _sc_obj is not None:
-                _right = _cbar_x - (0.10 if _has_twin else 0.04)
-            else:
-                _right = 0.88 if _has_twin else 0.95
-            fig.subplots_adjust(left=0.10, right=_right, top=0.93, bottom=0.12)
+            # The divider carves the colorbar out of the axes cell, so the
+            # margins only need to hold the outer tick/axis labels; the
+            # tight bbox picks up the colorbar label beyond the right edge.
+            fig.subplots_adjust(left=0.10, right=0.86, top=0.90, bottom=0.14)
 
             fig.savefig(save_path, dpi=150, bbox_inches="tight",
                         facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
@@ -2863,19 +2888,30 @@ class Plot:
                 # so the figure height must follow the image aspect: a
                 # fixed golden-ratio height letterboxes each axes inside
                 # its cell and the dead strips stack into a wide gap
-                # between the panels.  The 1.55 factor covers the golden
-                # ratio plus the colorbar/margin allowance per cell.
+                # between the panels.  Margins and the inter-panel gap are
+                # specified in inches (each panel carries a right colorbar
+                # plus tick labels and a "residual [px]" label, ~0.75 in
+                # total) and converted to figure fractions.
                 _panel_ar = (
                     _ny / _nx
                     if np.isfinite(_nx) and np.isfinite(_ny) and _nx > 0
                     else 1.0
                 )
-                _fs2 = set_size(width_pt, aspect=1.55 * _panel_ar)
-                fig2, (ax2, ax3) = plt.subplots(
-                    1,
-                    2,
-                    figsize=(_fs2[0] * 2.0, _fs2[1]),
-                    gridspec_kw={"wspace": 0.28},
+                ax_h = min(5.5, max(3.5, 4.0 * _panel_ar))
+                ax_w = ax_h / _panel_ar
+                import matplotlib.patheffects as pe
+                _left_in, _right_in = 0.65, 0.85
+                _gap_in, _bottom_in, _top_in = 0.85, 0.55, 0.25
+                fig_w = _left_in + 2.0 * ax_w + _gap_in + _right_in
+                fig_h = _bottom_in + ax_h + _top_in
+                _wspace = _gap_in / ax_w
+                fig2, (ax2, ax3) = plt.subplots(1, 2, figsize=(fig_w, fig_h))
+                fig2.subplots_adjust(
+                    left=_left_in / fig_w,
+                    right=1.0 - _right_in / fig_w,
+                    bottom=_bottom_in / fig_h,
+                    top=1.0 - _top_in / fig_h,
+                    wspace=_wspace,
                 )
                 # Underlay the science image so coherent residual
                 # structure can be tied to detector features (edges,
@@ -2923,17 +2959,29 @@ class Plot:
                     ax2.scatter(
                         _tx, _ty, marker="s", s=70,
                         facecolor="none",
-                        edgecolor=PLOT_COLORS.get("variable", "#FFD700"),
+                        edgecolor=PLOT_COLORS.get("variable", "#FFC325"),
                         linewidths=1.6, zorder=5,
                     )
                     if _ti < len(_target_labels):
+                        _near_right = _tx > 0.7 * _nx
+                        _near_top = _ty > 0.9 * _ny
                         ax2.text(
-                            _tx + 4, _ty + 4, _target_labels[_ti],
+                            _tx - 4 if _near_right else _tx + 4,
+                            _ty - 4 if _near_top else _ty + 4,
+                            _target_labels[_ti],
                             color=PLOT_COLORS.get(
-                                "variable_label", "#B8860B"
+                                "variable_label", "#D9A020"
                             ),
                             fontsize="x-small", fontweight="bold",
-                            ha="left", va="bottom", zorder=6,
+                            ha="right" if _near_right else "left",
+                            va="top" if _near_top else "bottom",
+                            clip_on=True,
+                            zorder=6,
+                            path_effects=[
+                                pe.withStroke(
+                                    linewidth=1.4, foreground="black", alpha=0.8
+                                )
+                            ],
                         )
                 # Anchor the colorbar to the axes so it matches the plot
                 # height exactly (the aspect-equal axes is shorter than
@@ -3105,13 +3153,6 @@ class Plot:
                         transform=ax3.transAxes, ha="center", va="center",
                         fontsize="x-small",
                     )
-                fig2.subplots_adjust(
-                    left=0.07,
-                    right=0.96,
-                    top=0.96,
-                    bottom=0.12,
-                    wspace=0.28,
-                )
                 _vec_path = os.path.join(
                     write_dir,
                     f"Alignment_Vectors_{base}{get_plot_ext(self.input_yaml)}",
@@ -3292,7 +3333,7 @@ class Plot:
                     ax1.scatter(
                         sci_all[_sci_unmatched, 0],
                         sci_all[_sci_unmatched, 1],
-                        marker="x", s=12, c=PLOT_COLORS.get('unmatched', '#FF0000'), alpha=0.6,
+                        marker="x", s=12, c=PLOT_COLORS.get('unmatched', '#E31B23'), alpha=0.6,
                         linewidths=0.5, zorder=3,
                     )
             if tpl_all_xy is not None:
@@ -3302,7 +3343,7 @@ class Plot:
                     ax2.scatter(
                         tpl_all[_tpl_unmatched, 0],
                         tpl_all[_tpl_unmatched, 1],
-                        marker="x", s=12, c=PLOT_COLORS.get('unmatched', '#FF0000'), alpha=0.6,
+                        marker="x", s=12, c=PLOT_COLORS.get('unmatched', '#E31B23'), alpha=0.6,
                         linewidths=0.5, zorder=3,
                     )
 
@@ -3311,7 +3352,7 @@ class Plot:
             ax1.add_collection(
                 PatchCollection(
                     [Circle((sx, sy), _r_sci) for sx, sy in sci_matched_xy],
-                    edgecolor=PLOT_COLORS.get('matched', '#0072B2'),
+                    edgecolor=PLOT_COLORS.get('matched', '#005CAB'),
                     facecolor="none",
                     linewidth=0.5,
                     zorder=5,
@@ -3320,7 +3361,7 @@ class Plot:
             ax2.add_collection(
                 PatchCollection(
                     [Circle((tx, ty), _r_tpl) for tx, ty in tpl_matched_xy],
-                    edgecolor=PLOT_COLORS.get('matched', '#0072B2'),
+                    edgecolor=PLOT_COLORS.get('matched', '#005CAB'),
                     facecolor="none",
                     linewidth=0.5,
                     zorder=5,
@@ -3333,9 +3374,11 @@ class Plot:
                 sx, sy = sci_matched_xy[i]
                 tx, ty = tpl_matched_xy[i]
                 ax1.text(sx, sy + _r_sci + 1, str(i),
-                         color=PLOT_COLORS.get('matched', '#0072B2'), fontsize=4, ha="center", va="bottom")
+                         color=PLOT_COLORS.get('matched', '#005CAB'), fontsize=4, ha="center", va="bottom",
+                         clip_on=True)
                 ax2.text(tx, ty + _r_tpl + 1, str(i),
-                         color=PLOT_COLORS.get('matched', '#0072B2'), fontsize=4, ha="center", va="bottom")
+                         color=PLOT_COLORS.get('matched', '#005CAB'), fontsize=4, ha="center", va="bottom",
+                         clip_on=True)
 
             from matplotlib.patches import Rectangle as _Rect
 
@@ -3417,14 +3460,14 @@ class Plot:
                 ax1.add_patch(_Rect(
                     (_tx - _box_half, _ty - _box_half),
                     _box_size, _box_size,
-                    edgecolor=PLOT_COLORS.get('variable', '#FFD700'),
+                    edgecolor=PLOT_COLORS.get('variable', '#FFC325'),
                     facecolor="none", linewidth=1.5, linestyle="-", zorder=10,
                 ))
                 if _ti < len(_target_labels) and _target_labels[_ti]:
                     ax1.text(
                         _tx, _ty + _box_half + 2,
                         _target_labels[_ti],
-                        color=PLOT_COLORS.get('variable_label', '#B8860B'),
+                        color=PLOT_COLORS.get('variable_label', '#D9A020'),
                         fontsize=5, fontweight="bold",
                         ha="center", va="bottom", zorder=11,
                     )
@@ -3432,14 +3475,14 @@ class Plot:
                 ax2.add_patch(_Rect(
                     (_tx - _box_half, _ty - _box_half),
                     _box_size, _box_size,
-                    edgecolor=PLOT_COLORS.get('variable', '#FFD700'),
+                    edgecolor=PLOT_COLORS.get('variable', '#FFC325'),
                     facecolor="none", linewidth=1.5, linestyle="-", zorder=10,
                 ))
                 if _ti < len(_target_labels) and _target_labels[_ti]:
                     ax2.text(
                         _tx, _ty + _box_half + 2,
                         _target_labels[_ti],
-                        color=PLOT_COLORS.get('variable_label', '#B8860B'),
+                        color=PLOT_COLORS.get('variable_label', '#D9A020'),
                         fontsize=5, fontweight="bold",
                         ha="center", va="bottom", zorder=11,
                     )
