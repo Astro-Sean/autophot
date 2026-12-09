@@ -843,8 +843,8 @@ def _run_main_subprocess(
             f"[INTERRUPTED] {filename}: run aborted by user interrupt (SIGINT)"
         )
         raise
-    except Exception:
-        return filename, 1, ""
+    except Exception as _spawn_exc:
+        return filename, 1, repr(_spawn_exc)[:200]
 
 
 def _positive_scale(value):
@@ -3904,7 +3904,11 @@ class AutomatedPhotometry:
                                 try:
                                     fname, rc, err_tail = fut.result()
                                 except Exception as exc:
-                                    fname, rc, err_tail = futures[fut], 1, ""
+                                    fname, rc, err_tail = (
+                                        futures[fut],
+                                        1,
+                                        str(exc)[:200],
+                                    )
                                     _log_always(f"[WORKER ERROR] {fname}: {exc}")
                                 done_t += 1
                                 if rc != 0:
@@ -4027,7 +4031,11 @@ class AutomatedPhotometry:
                                 try:
                                     fname, rc, err_tail = fut.result()
                                 except Exception as exc:
-                                    fname, rc, err_tail = futures[fut], 1, ""
+                                    fname, rc, err_tail = (
+                                        futures[fut],
+                                        1,
+                                        str(exc)[:200],
+                                    )
                                     _log_always(f"[WORKER ERROR] {fname}: {exc}")
                                 counter += 1
                                 _fkey = _folder_of(fname)
