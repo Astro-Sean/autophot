@@ -334,7 +334,7 @@ class RemoveCosmicRays:
         # --- Left panel: original with CR pixels in red ---
         # Mask CR pixels so they show as the "bad" colour (red) in the colormap
         original_masked = np.ma.array(original, mask=cr_mask)
-        cmap_orig = plt.get_cmap("gray").copy()
+        cmap_orig = plt.get_cmap(get_plot_color("image_cmap")).copy()
         cmap_orig = cmap_orig.with_extremes(bad="none")
         im0 = axes[0].imshow(
             original_masked,
@@ -352,7 +352,7 @@ class RemoveCosmicRays:
         _cb0.set_label("ADU", fontsize=8)
 
         # --- Right panel: cleaned image ---
-        cmap_clean = plt.get_cmap("gray").copy()
+        cmap_clean = plt.get_cmap(get_plot_color("image_cmap")).copy()
         cmap_clean = cmap_clean.with_extremes(bad="none")
         im1 = axes[1].imshow(
             cleaned,
