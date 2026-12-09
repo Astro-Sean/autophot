@@ -265,6 +265,113 @@ def test_flux_matching_keeps_consistent_stars_across_brightness_range():
     assert set(output["source_id"]) == set(range(23)) - {2}
 
 
+def test_flux_matching_spatial_thinning_uses_xy_pix_and_iloc():
+    xs = np.full(25, 100.0)
+    ys = np.full(25, 100.0)
+    flux = np.full(25, 15000.0)
+    cat = pd.DataFrame(
+        {
+            "x_pix": xs,
+            "y_pix": ys,
+            "flux_AP": flux,
+            "flux_AP_err": 0.01 * flux,
+            "threshold": np.full(25, 100.0),
+            "source_id": np.arange(25),
+            "match_id": np.arange(25),
+        },
+        index=np.zeros(25, dtype=int),
+    )
+    cat_t = cat.copy()
+    cat_t["flux_AP"] = 0.5 * flux
+    cat_t["flux_AP_err"] = 0.005 * flux
+
+    params = templates_mod.FluxMatchParams(
+        use_spatial_thinning=True,
+        spatial_n_bins=10,
+        spatial_max_per_bin=10,
+        min_absolute_samples=3,
+    )
+    out, _ = Templates(input_yaml={}).find_flux_consistent_sources(
+        cat, cat_t, params=params, make_plot=False
+    )
+
+    assert len(out) == 10
+    assert set(out["source_id"]) == set(range(10))
+
+
+def test_flux_matching_rejects_misaligned_match_ids():
+    flux = np.linspace(2000.0, 1500.0, 6)
+    cat = pd.DataFrame(
+        {
+            "flux_AP": flux,
+            "flux_AP_err": 0.02 * flux,
+            "threshold": np.full(6, 100.0),
+            "match_id": np.arange(6),
+        }
+    )
+    cat_t = cat.copy()
+    cat_t["flux_AP"] = 0.5 * flux
+    cat_t["match_id"] = np.arange(6)[::-1]
+
+    out, _ = Templates(input_yaml={}).find_flux_consistent_sources(
+        cat, cat_t, make_plot=False
+    )
+
+    assert out.empty
+
+
+def test_flux_matching_saturation_uses_each_images_limit():
+    flux = np.linspace(2000.0, 1300.0, 8)
+    cat = pd.DataFrame(
+        {
+            "flux_AP": flux,
+            "flux_AP_err": 0.02 * flux,
+            "threshold": np.full(8, 100.0),
+            "source_id": np.arange(8),
+            "peak_flux": np.full(8, 1000.0),
+        }
+    )
+    cat_t = cat.copy()
+    cat_t["flux_AP"] = 0.5 * flux
+    cat_t["flux_AP_err"] = 0.01 * flux
+    cat_t.loc[2, "peak_flux"] = 9000.0
+
+    out, _ = Templates(input_yaml={}).find_flux_consistent_sources(
+        cat,
+        cat_t,
+        make_plot=False,
+        saturate_limits=(65000.0, 10000.0),
+    )
+
+    assert len(out) == 7
+    assert 2 not in out["source_id"].to_numpy()
+
+
+def test_flux_matching_flags_variable_suspects():
+    flux = np.linspace(2000.0, 1300.0, 8)
+    flux_t = 0.5 * flux
+    flux_t[3] *= 0.8  # ~0.19 mag residual: kept, but flagged
+    cat = pd.DataFrame(
+        {
+            "flux_AP": flux,
+            "flux_AP_err": 0.02 * flux,
+            "threshold": np.full(8, 100.0),
+            "source_id": np.arange(8),
+        }
+    )
+    cat_t = cat.copy()
+    cat_t["flux_AP"] = flux_t
+    cat_t["flux_AP_err"] = 0.02 * flux_t
+
+    out, _ = Templates(input_yaml={}).find_flux_consistent_sources(
+        cat, cat_t, make_plot=False
+    )
+
+    row = out.loc[out["source_id"] == 3]
+    assert len(row) == 1
+    assert bool(row["is_variable_suspect"].iloc[0])
+
+
 def test_sfft_matching_positions_read_actual_zero_based_sources(tmp_path):
     source_file = tmp_path / "SFFT_Matching_Sources.csv"
     pd.DataFrame(
