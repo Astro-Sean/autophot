@@ -1412,16 +1412,23 @@ class TestTargetBoundFlagging:
     def test_faint_edge_bound_flagged(self, tmp_path):
         # A quiet patch around the target pixel makes the target stream
         # detect at every evaluated magnitude down to the grid edge: the
-        # reported target depth is then a flagged faint-side bound.
+        # reported target depth is then a flagged faint-side bound.  The
+        # patch must carry genuinely reduced pixel noise, not just a low
+        # rms entry: the WLS chi2 veto rejects trials whose realized
+        # residuals are inconsistent with the passed noise model.
         rms = np.full((160, 160), 20.0)
         rms[70:91, 70:91] = 5.0
+        img = _noise_image()
+        img[70:91, 70:91] = np.random.default_rng(8).normal(
+            0.0, 5.0, size=(21, 21)
+        )
         yaml = _lim_cfg(
             fpath=str(tmp_path / "x.fits"),
             write_dir=str(tmp_path),
             limiting_magnitude={"inject_target_n_reps": 12},
         )
         det = Limits(yaml).get_injected_limit(
-            full_image=_noise_image(),
+            full_image=img,
             position=(80.0, 80.0),
             initialGuess=-3.5,
             detection_limit=3.0,
