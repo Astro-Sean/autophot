@@ -64,6 +64,9 @@ class QualityFlag(IntFlag):
     # ---- Pipeline / calibration (0x1000000+) ----
     NO_ZEROPOINT = 1 << 26            # No zeropoint available
     ZEROPOINT_FEW_STARS = 1 << 27     # Too few stars for zeropoint
+    DETECTION_UNVALIDATED = 1 << 28   # Detection rescue lacked an empirical null
+    SUBTRACTION_TARGET_RISK = 1 << 29 # Subtraction-side residual/defect/ban
+                                      # indicator local to the target
     ALIGNMENT_POOR = 1 << 30          # Template/difference-image quality poor
     # Bit 31 reserved (sign bit in some contexts)
 
@@ -99,6 +102,8 @@ class QualityFlag(IntFlag):
             | cls.POSTERIOR_DEGENERACY
             | cls.NO_ZEROPOINT
             | cls.ZEROPOINT_FEW_STARS
+            | cls.DETECTION_UNVALIDATED
+            | cls.SUBTRACTION_TARGET_RISK
             | cls.ALIGNMENT_POOR
         )
 
@@ -284,7 +289,12 @@ def aggregate_epoch_flags(
 
     if out.get("is_detection"):
         try:
-            thr = float(out.get("threshold", 3.0))
+            thr = float(
+                out.get(
+                    "detection_limit",
+                    out.get("detection_snr_limit", out.get("threshold", 3.0)),
+                )
+            )
         except (TypeError, ValueError):
             thr = 3.0
         if not np.isfinite(thr):
@@ -302,11 +312,20 @@ def aggregate_epoch_flags(
             if np.isfinite(fv) and fv <= 0:
                 qf |= QualityFlag.NEGATIVE_FLUX
                 break
+        if bool(out.get("detection_unvalidated")):
+            qf |= QualityFlag.DETECTION_UNVALIDATED
 
     tmf = _coerce_float(out.get("target_mask_frac"))
     if np.isfinite(tmf) and tmf > 0.2:
         qf |= QualityFlag.HIGH_MASK_FRACTION
     if "target_annulus_mask_gt50" in set(photometry_flags or ()):
+        qf |= QualityFlag.BAD_BACKGROUND
+    if bool(out.get("background_fallback")) or bool(
+        out.get("background_sparse_nodes")
+    ):
+        qf |= QualityFlag.BAD_BACKGROUND
+    resid_ratio = _coerce_float(out.get("background_residual_ratio"))
+    if np.isfinite(resid_ratio) and (resid_ratio > 1.5 or resid_ratio < 0.5):
         qf |= QualityFlag.BAD_BACKGROUND
     zp_finite = any(
         np.isfinite(_coerce_float(out.get(zk))) for zk in ("zp_psf", "zp_ap")
@@ -315,4 +334,16 @@ def aggregate_epoch_flags(
         qf |= QualityFlag.NO_ZEROPOINT
     if str(out.get("diff_quality") or "") in ("downgrade", "fail"):
         qf |= QualityFlag.ALIGNMENT_POOR
+    # Subtraction-stage target-local verdicts: elevated/structured annulus
+    # residuals, a convolved-side defect inside the kernel footprint, or a
+    # verifiably incomplete prior-ban at the target.
+    if set(photometry_flags or ()) & {
+        "target_subtraction_resid_hot",
+        "target_subtraction_resid_asym",
+        "target_subtraction_resid_peak",
+        "target_convd_defect_within_kernel",
+        "target_exposed_in_kernel_solve",
+        "subtraction_prior_ban_incomplete",
+    }:
+        qf |= QualityFlag.SUBTRACTION_TARGET_RISK
     return qf
