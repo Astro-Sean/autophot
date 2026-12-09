@@ -70,10 +70,11 @@ class PenalisedSlopeRegressor(BaseEstimator, RegressorMixin):
     Linear regressor whose slope is softly constrained to ``slope_constraint``
     via an L-BFGS-B penalty.
 
-    Replaces the near-identical ``ConstantRegressor`` (used in
-    ``_robust_RANSAC_fit``) and ``ConstrainedSlopeRegressor`` (used in
-    ``fit_color_term``).  Both had the same loss function and fit/predict
-    logic; only the default ``slope_tolerance`` differed.
+    Replaces the near-identical ``ConstantRegressor`` and
+    ``ConstrainedSlopeRegressor``; both had the same loss function and
+    fit/predict logic - only the default ``slope_tolerance`` differed.
+    Used by ``fit_color_term``'s RANSAC inlier screen.  ``fit`` requires a
+    single-column design matrix.
 
     Parameters
     ----------
@@ -189,6 +190,17 @@ class Zeropoint:
         Returns the median and SE(median) from MAD, ignoring *errors*.
         Kept only for backward compatibility with older call sites.
         """
+        warnings.warn(
+            "weighted_average() ignores its 'errors' argument and returns "
+            "median + SE(median); use _median_with_se() instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self._median_with_se(values)
+
+    @staticmethod
+    def _median_with_se(values):
+        """Median and SE(median) = 1.858*MAD/sqrt(N) over finite values."""
         values = np.asarray(values, float)
         values = values[np.isfinite(values)]
         if values.size == 0:
@@ -305,7 +317,7 @@ class Zeropoint:
                     if np.isfinite(_x).any() and np.isfinite(_y).any():
                         _fb_x, _fb_y = _x, _y
                 if _fb_x is not None and np.isfinite(median_zp):
-                    _se_sp, _n_eff = self._block_bootstrap_se(
+                    _se_sp, _n_eff = self._spatial_block_se(
                         delta - median_zp, _fb_x, _fb_y
                     )
                     # Correlated residuals floor the statistical error
@@ -526,33 +538,22 @@ class Zeropoint:
                 intercept, slope = fixed_color_coeffs
                 delta_corr = delta_mag - slope * color_diff
 
-                if color_coeff_errors is not None:
-                    intercept_err, slope_err = color_coeff_errors
-                    term_color_measure = abs(slope) * sigma_color
-                    term_color_slope = abs(slope_err) * np.abs(color_diff)
-                    color_corr_err = np.sqrt(
-                        term_color_measure**2 + term_color_slope**2
-                    )
-                else:
-                    color_corr_err = abs(slope) * sigma_color
+                # Per-point error is the colour-measurement term only.  The
+                # fitted slope's uncertainty shifts the whole correction
+                # (-slope_err * colour) coherently, so it is a ZP-level
+                # systematic folded in once at field level via
+                # |median_colour| * slope_err - adding it here per point
+                # would double-count it.
+                color_corr_err = abs(slope) * sigma_color
             elif len(fixed_color_coeffs) == 3:
                 # Quadratic color term
                 intercept, slope, quad = fixed_color_coeffs
                 delta_corr = delta_mag - (quad * color_diff**2 + slope * color_diff)
 
-                if color_coeff_errors is not None:
-                    intercept_err, slope_err, quad_err = color_coeff_errors
-                    # d(correction)/d(color) = 2*quad*color + slope
-                    d_correction = 2 * quad * color_diff + slope
-                    term_color_measure = np.abs(d_correction) * sigma_color
-                    term_color_slope = abs(slope_err) * np.abs(color_diff)
-                    term_color_quad = abs(quad_err) * color_diff**2
-                    color_corr_err = np.sqrt(
-                        term_color_measure**2 + term_color_slope**2 + term_color_quad**2
-                    )
-                else:
-                    d_correction = 2 * quad * color_diff + slope
-                    color_corr_err = np.abs(d_correction) * sigma_color
+                # Same rationale as the linear branch: coefficient errors
+                # propagate at field level, not per point.
+                d_correction = 2 * quad * color_diff + slope
+                color_corr_err = np.abs(d_correction) * sigma_color
             else:
                 raise ValueError(
                     f"Unsupported number of polynomial coefficients: {len(fixed_color_coeffs)}"
@@ -1321,9 +1322,7 @@ class Zeropoint:
                 zp_arr = np.asarray(zp)
                 zp_err_arr = np.asarray(zp_err)
                 if weighted_average:
-                    image_zp, image_zp_err = self.weighted_average(
-                        zp_arr[valid], zp_err_arr[valid]
-                    )
+                    image_zp, image_zp_err = self._median_with_se(zp_arr[valid])
                 else:
                     image_zp, _, mad_val = sigma_clipped_stats(
                         zp_arr[valid],
@@ -1421,9 +1420,13 @@ class Zeropoint:
         return float(np.std(np.median(boot, axis=1)))
 
     @staticmethod
-    def _block_bootstrap_se(resid, xpos, ypos):
+    def _spatial_block_se(resid, xpos, ypos):
         """
-        Spatial block-bootstrap standard error of the ZP mean.
+        Spatial batch-mean standard error of the ZP mean.
+
+        NOTE: despite the name this used to carry, nothing is
+        resampled here - it is the dispersion of spatial block means
+        (batch-means SE), not a bootstrap.
 
         Calibrator residuals that vary smoothly across the detector
         (patchy flats, PSF variation, mis-registration) are spatially
@@ -1432,17 +1435,19 @@ class Zeropoint:
         sigma/sqrt(N) error understates the true calibration
         uncertainty.  Partitioning the field into contiguous blocks
         and measuring the dispersion of the block means folds the
-        intra-block correlation into the standard error (Kunsch 1989;
+        intra-block correlation into the standard error (batch-means;
         Carlstein 1986).  On iid residuals the estimate recovers
         sigma/sqrt(N).
 
-        The estimate depends on block size relative to the
-        correlation length, so the maximum over two grid resolutions
-        (G = 2 and G = 3) is returned.
+        The estimate only sees correlation on scales at or below the
+        block size and assumes the (few) block means are independent,
+        so it is a lower bound on the true spatial term - correlation
+        longer than a block is invisible to it.  The maximum over two
+        grid resolutions (G = 2 and G = 3, i.e. 4-9 blocks) is returned.
 
         Returns
         -------
-        (se, n_eff) : block-bootstrap standard error of the mean and
+        (se, n_eff) : spatial batch-mean standard error of the mean and
             the implied effective calibrator count
             (sigma_MAD/se)^2, capped at N.  NaN when unusable.
         """
@@ -1501,7 +1506,7 @@ class Zeropoint:
         Models ``delta_mag - ZP`` as a low-order polynomial of the
         detector position - the smooth field-dependent offset
         (vignetting, flat-field residuals, mis-registration) that the
-        block-bootstrap and gradient diagnostics only flag.  Coordinates
+        spatial-block and gradient diagnostics only flag.  Coordinates
         are recentred and scaled to [-1, 1] for conditioning; the stored
         normalisation lets ``eval_spatial_zp_surface`` reproduce the
         surface anywhere on the frame.
@@ -1844,9 +1849,14 @@ class Zeropoint:
 
             # Cap the clip width (sigmaMax-style): an unbounded MAD on
             # contaminated data inflates the acceptance window until no
-            # outlier is ever rejected.  The gate uses the RAW median
-            # per-source variance - the floored variance carries the MAD
-            # back into the gate and defeats the clip.
+            # outlier is ever rejected.  The gate is a PER-POINT pull:
+            # |resid_i| < 3*sqrt(mad_clip^2 + var_i), so a discrepant
+            # low-error source faces a tight gate instead of hiding
+            # inside the locus scatter (a single tiny-error outlier used
+            # to pass the uniform gate and then dominate the weighted
+            # mean).  The gate uses the RAW per-source variances - the
+            # floored variance carries the MAD back into the gate and
+            # defeats the clip.
             mad_clip = mad_res
             if sigma_clip_max > 0 and mad_res > sigma_clip_max:
                 mad_clip = sigma_clip_max
@@ -1855,9 +1865,7 @@ class Zeropoint:
                     sigma_clip_max,
                     mad_res,
                 )
-            threshold = 3.0 * np.sqrt(
-                mad_clip**2 + np.median(var_perp_raw)
-            )
+            threshold = 3.0 * np.sqrt(mad_clip**2 + var_perp_raw)
             prev_mask = inlier_mask_local
             inlier_mask_local = np.abs(residuals) < threshold
 
@@ -1897,22 +1905,51 @@ class Zeropoint:
 
         delta_in = delta[inlier_mask_local]
 
-        # Refit the excess-variance floor on the converged locus: the
-        # pre-clip floor used the all-points MAD, which contaminating
-        # outliers inflate, giving every surviving point too much
-        # variance and a too-conservative weighting.  The inlier floor
-        # is the actual intrinsic scatter of the calibration
-        # population: sigma_int^2 = MAD_in^2 - median(var_perp_in).
+        # Effective variance per point: max(claimed, observed locus
+        # variance).  A calibrator may legitimately carry a *larger*
+        # error than the locus scatter (it is down-weighted, safely),
+        # but it may not claim a *smaller* one: a low-error point
+        # embedded in a broader locus is either a population member with
+        # an over-optimistic error bar or a coincident outlier, and
+        # letting its claimed sigma stand hands it disproportionate
+        # weight (a single 4-mmag point used to carry >70% of the total
+        # weight inside a sigma~0.03 locus).  Flooring at MAD_in^2 -
+        # measured on the converged inlier set, not the contaminated
+        # all-points sample - is the standard intrinsic-scatter floor,
+        # and unlike the additive sigma_int^2 = MAD^2 - med(var) model
+        # it cannot silently vanish when the claimed errors are
+        # pessimistic (med(var) > MAD^2).
         _mad_odr_in = (
             np.nanmedian(np.abs(delta_in - np.nanmedian(delta_in))) * 1.4826
         )
-        _med_var_in_raw = float(np.median(var_perp_raw[inlier_mask_local]))
-        _sys_floor_in = max(0.0, _mad_odr_in**2 - _med_var_in_raw)
-        var_in = var_perp_raw[inlier_mask_local] + _sys_floor_in
+        var_in = np.maximum(var_perp_raw[inlier_mask_local], _mad_odr_in**2)
 
         # Keep unnormalized weights: the error formula below needs w_sum.
         w_raw = 1.0 / np.clip(var_in, 1e-12, None)
         w_sum = w_raw.sum()
+
+        # Weight-concentration guard (same idea as the MCMC fast-path's
+        # _max_wfrac check): when the locus scatter is at or below the
+        # claimed per-source errors the excess-variance floor is zero and
+        # a single discrepant low-error calibrator can carry most of the
+        # total weight, dragging the mean.  Cap one source at half the
+        # total weight; the pull gate above removes genuine outliers, so
+        # this only limits an in-gate point's leverage.
+        if w_sum > 0 and w_raw.size >= 4:
+            _w_max = float(w_raw.max())
+            if _w_max > 0.5 * w_sum:
+                _i_dom = int(np.argmax(w_raw))
+                logger.warning(
+                    "ODR: single calibrator carries %.0f%% of the "
+                    "zeropoint weight (delta=%.3f, sigma=%.4f); capping "
+                    "its weight at 50%%.",
+                    100.0 * _w_max / w_sum,
+                    delta_in[_i_dom],
+                    np.sqrt(var_in[_i_dom]),
+                )
+                w_raw[_i_dom] = w_sum - _w_max  # -> exactly 50% of total
+                w_sum = w_raw.sum()
+
         weights = w_raw / w_sum if w_sum > 0 else w_raw
         zp = np.average(delta_in, weights=weights)
 
@@ -1938,6 +1975,41 @@ class Zeropoint:
             scale = np.sqrt(chi2 / dof)
             zp_err *= scale
             logger.debug("ODR DEBUG: scaled zp_err by %.2f -> %.4f", scale, zp_err)
+
+        # Second-locus diagnostic: the inlier count alone cannot flag a
+        # contaminating population that WON the anchor (e.g. spurious
+        # faint catalog entries forming a coherent offset locus - the
+        # 2025-08-07 ZTF-i mode).  If the rejected points themselves
+        # cluster tightly, warn that the retained locus may be the wrong
+        # population: every internal diagnostic (scatter floors, chi2)
+        # only measures dispersion WITHIN the retained locus.
+        _rej = ~inlier_mask_local
+        if _rej.sum() >= max(3, len(delta) // 5):
+            _rej_d = delta[_rej]
+            _rej_mad = (
+                np.nanmedian(
+                    np.abs(_rej_d - np.nanmedian(_rej_d))
+                )
+                * 1.4826
+            )
+            _in_mad = (
+                np.nanmedian(np.abs(delta_in - np.nanmedian(delta_in)))
+                * 1.4826
+            )
+            if (
+                np.isfinite(_rej_mad)
+                and np.isfinite(_in_mad)
+                and _rej_mad < 2.0 * _in_mad
+            ):
+                logger.warning(
+                    "ODR: %d rejected calibrators cluster on a second "
+                    "delta locus (MAD=%.3f vs inlier %.3f) - the retained "
+                    "locus may be the contaminating population; check "
+                    "the catalog for spurious entries.",
+                    int(_rej.sum()),
+                    _rej_mad,
+                    _in_mad,
+                )
 
         # Map back to original input length (including non-finite points)
         full_mask = np.zeros(n_input, dtype=bool)
@@ -2709,191 +2781,13 @@ class Zeropoint:
         return zp, zp_err, full_mask
 
     # -----------------------------------------------------------------------
-    # RANSAC outlier-rejection fit helper
-    # -----------------------------------------------------------------------
-
-    def _robust_RANSAC_fit(
-        self,
-        x_indep,
-        delta_mag,
-        w_mag,
-        x_err=None,
-        slope: float = 0.0,
-        slope_err: float = 0.0,
-        slope_tolerance: float = 0.5,
-        penalty_weight: float = 100.0,
-        max_trials: int = 1000,
-        ransac_min_samples: int = 2,
-        random_state: int = 42,
-    ):
-        """
-        Fit delta_mag = ZP (constant) vs *x_indep* with RANSAC outlier rejection
-        and an inverse-variance weighted mean on the inlier set.
-
-        Parameters
-        ----------
-        x_indep   : independent variable (instrumental mag or colour)
-        delta_mag : dependent variable  (m_ref - m_inst[+/-colour])
-        w_mag     : inverse-variance weights
-        x_err     : optional uncertainty on x_indep
-        slope     : forced slope value (0 -> constant)
-        slope_err : uncertainty on the slope (passed through to covariance)
-        max_trials, ransac_min_samples, random_state : RANSAC settings
-
-        Returns
-        -------
-        (ZP, slope, inlier_mask, cov) : (float, float, ndarray, ndarray)
-        """
-        logger.info("Starting RANSAC constant fit (robust errors).")
-
-        x = np.asarray(x_indep, float)
-        y = np.asarray(delta_mag, float)
-        w0 = np.asarray(w_mag, float)
-        x_err = np.zeros_like(x) if x_err is None else np.asarray(x_err, float)
-
-        orig_size = len(x)
-
-        # Quality filter: finite values, positive weights, error <= 0.5 mag.
-        # NOTE: weights are still used internally for RANSAC conditioning, but we do not
-        # propagate weighted errors as output uncertainties.
-        mag_err = 1.0 / np.sqrt(np.clip(w0, 1e-12, None))
-        finite = (
-            np.isfinite(x)
-            & np.isfinite(y)
-            & np.isfinite(w0)
-            & (w0 > 0)
-            & np.isfinite(x_err)
-            & (mag_err <= 0.5)
-        )
-        x, y, w0, x_err, mag_err = (
-            x[finite],
-            y[finite],
-            w0[finite],
-            x_err[finite],
-            mag_err[finite],
-        )
-        keep_idx = np.where(finite)[0]
-        logger.info("Filtered %s/%s points.", len(x), orig_size)
-
-        # Trivial fallback for very sparse data (median and SE from MAD).
-        if len(x) < 3:
-            yv = y[np.isfinite(y)]
-            ZP = float(np.nanmedian(yv)) if yv.size else np.nan
-            mad0 = (
-                float(median_abs_deviation(yv, nan_policy="omit"))
-                if yv.size
-                else np.nan
-            )
-            n0 = int(yv.size)
-            zp_se = (1.858 * mad0 / np.sqrt(n0)) if n0 >= 2 else mad0
-            # zp_se (MAD/sqrt(N)) already captures measurement noise in the
-            # observed scatter.  For N >= 2, use it directly.  For N == 1,
-            # MAD = 0, so fall back to the per-source measurement error
-            # (sqrt(x_err^2 + y_err^2) = perpendicular uncertainty).
-            if n0 >= 2 and np.isfinite(zp_se) and zp_se > 0:
-                total_zp_err = float(zp_se)
-            else:
-                y_err_finite = mag_err[np.isfinite(y)]
-                x_err_finite = x_err[np.isfinite(y)]
-                mean_var_perp = (
-                    float(np.nanmedian(x_err_finite**2 + y_err_finite**2))
-                    if x_err_finite.size
-                    else 0.0
-                )
-                total_zp_err = (
-                    float(np.sqrt(mean_var_perp)) if mean_var_perp > 0 else float(zp_se)
-                )
-            full = np.zeros(orig_size, dtype=bool)
-            full[keep_idx] = True
-            return ZP, slope, full, np.diag([total_zp_err**2, slope_err**2])
-
-        # Y-errors from weights for ODR.
-        mag_err = 1.0 / np.sqrt(np.clip(w0, 1e-12, None))
-
-        # ODR accounts for errors in both X and Y; the slope-1 fit runs with
-        # iterative outlier rejection.
-        logger.info("Using ODR fit with robust outlier rejection (X,Y errors).")
-
-        # y = m_cat (catalog magnitude), x = m_inst (instrumental magnitude)
-        # delta_mag = m_cat - m_inst, so m_cat = delta_mag + m_inst
-        y_cal = y + x
-        y_err = mag_err
-
-        ZP, zp_std, inlier_mask = self._odr_slope1_fit(
-            x,
-            y_cal,
-            x_err,
-            y_err,
-            max_iter=10,  # Iterative sigma clipping
-            min_points=ransac_min_samples,
-        )
-
-        # inlier_mask indexes the finite-filtered arrays; map back to input.
-        full_mask = np.zeros(orig_size, dtype=bool)
-        full_mask[keep_idx] = inlier_mask
-
-        logger.info(
-            "ODR: %s/%s inliers, ZP=%.4f +/- %.4f",
-            inlier_mask.sum(),
-            len(x),
-            ZP,
-            zp_std,
-        )
-
-        # If ODR fails or rejects too many points, fall back to simple median
-        if not np.isfinite(ZP) or inlier_mask.sum() < 2:
-            logger.warning(
-                "ODR failed or found too few inliers; falling back to median."
-            )
-            yv = y[np.isfinite(y)]
-            ZP = float(np.nanmedian(yv)) if yv.size else np.nan
-            mad0 = (
-                float(median_abs_deviation(yv, nan_policy="omit"))
-                if yv.size
-                else np.nan
-            )
-            n0 = int(yv.size)
-            zp_se = (1.858 * mad0 / np.sqrt(n0)) if n0 >= 2 else mad0
-            # zp_se (MAD/sqrt(N)) already captures measurement noise.
-            # For N >= 2, use it directly.  For N == 1, fall back to
-            # per-source perpendicular uncertainty.
-            if n0 >= 2 and np.isfinite(zp_se) and zp_se > 0:
-                zp_std = float(zp_se)
-            else:
-                mean_var_perp = (
-                    float(np.nanmedian(x_err**2 + mag_err**2)) if x_err.size else 0.0
-                )
-                zp_std = (
-                    float(np.sqrt(mean_var_perp)) if mean_var_perp > 0 else float(zp_se)
-                )
-            full_mask = np.zeros(orig_size, dtype=bool)
-            full_mask[keep_idx] = True
-            return ZP, slope, full_mask, np.diag([zp_std**2, slope_err**2])
-
-        # If ODR rejects >50% of points, warn but keep the result
-        if inlier_mask.sum() < 0.5 * len(x) and len(x) > 10:
-            logger.warning(
-                "ODR rejected >50% of points (%s/%s); consider checking data quality",
-                inlier_mask.sum(),
-                len(x),
-            )
-
-        # zp_std already includes X-error propagation from ODR; no refit needed.
-        cov = np.diag([zp_std**2, slope_err**2])
-
-        logger.info("ZP = %.4f +/- %.4f (ODR fit with X,Y errors)", ZP, zp_std)
-        return ZP, slope, full_mask, cov
-
-    # -----------------------------------------------------------------------
-    # Public: RANSAC-based zeropoint fit
+    # Public: zeropoint fit
     # -----------------------------------------------------------------------
 
     def fit_zeropoint(
         self,
         catalog: pd.DataFrame,
         threshold: float = 3.0,
-        max_trials: int = 4000,
-        ransac_min_samples: int = 2,
         n_jobs: int | None = 1,
         random_state: int | None = 42,
         min_sources: int = 1,
@@ -2901,11 +2795,12 @@ class Zeropoint:
         fixed_color_coeff_errors=None,
         fit_mode="polynomial",
         n_segments=1,
-        fit_method="mcmc",  # "mcmc" (default), "odr", or "ransac"
+        fit_method="mcmc",  # "mcmc" (default) or "odr"; "ransac" is a deprecated alias
     ):
         """
-        Fit ZP = m_cat - m_inst[+/-c*(c1-c2)] vs m_inst via MCMC, ODR, or RANSAC.
-        Supports linear, quadratic, and piecewise linear color terms.
+        Fit ZP = m_cat - m_inst[+/-c*(c1-c2)] vs m_inst via MCMC or the
+        sigma-clipped slope-1 ODR weighted mean.
+        Supports linear and continuous piecewise (n_segments=2) color terms.
 
         Notes
         -----
@@ -2927,19 +2822,22 @@ class Zeropoint:
         Parameters
         ----------
         fit_method : str
-            "mcmc" for Bayesian MCMC (default), "odr" for Orthogonal Distance
-            Regression, or "ransac" for RANSAC-based outlier rejection.
-            MCMC provides posterior estimates with proper X,Y errors.
+            "mcmc" for the Bayesian mixture fit (default) or "odr" for the
+            sigma-clipped slope-1 Orthogonal Distance Regression weighted
+            mean.  "ransac" is accepted as a deprecated alias for "odr"
+            (it always ran that engine); any other value warns and falls
+            back to "mcmc".
         fixed_color_coeffs : tuple or None
             For linear: (intercept, slope)
-            For quadratic: (intercept, slope, quad_coeff)
             For piecewise (n=2): ((breakpoint,), (slope1, slope2), intercept)
         fixed_color_coeff_errors : tuple or None
             Corresponding errors for the coefficients
         fit_mode : str
             "polynomial" or "piecewise"
         n_segments : int
-            Number of segments for piecewise fitting
+            Number of segments for piecewise fitting; only 2 is supported -
+            other values disable the colour correction with a warning
+            rather than collapsing the zeropoint.
 
         Returns
         -------
@@ -2961,6 +2859,25 @@ class Zeropoint:
             fit_method = zp_cfg.get("fit_method", fit_method)
             _rs = zp_cfg.get("random_state", random_state)
             random_state = int(_rs) if _rs is not None else None
+
+            # Normalise the fit method once: every downstream branch must
+            # be honest about which estimator actually ran.
+            fit_method = str(fit_method or "mcmc").strip().lower()
+            if fit_method == "ransac":
+                # 'ransac' never ran a real RANSAC - it dispatched to the
+                # same sigma-clipped ODR weighted mean as 'odr', with dead
+                # RANSAC parameters in its signature.  It survives only as
+                # a deprecated alias so existing configs keep working.
+                logger.warning(
+                    "zeropoint.fit_method 'ransac' is deprecated: it always "
+                    "ran the same clipped ODR engine as 'odr'. Using 'odr'."
+                )
+                fit_method = "odr"
+            elif fit_method not in ("mcmc", "odr"):
+                logger.warning(
+                    "Unknown zeropoint.fit_method %r; using 'mcmc'.", fit_method
+                )
+                fit_method = "mcmc"
 
             if not use_filter:
                 raise ValueError("Missing 'imageFilter' in input YAML.")
@@ -3009,6 +2926,47 @@ class Zeropoint:
                 )
             except Exception:
                 has_color_term, color1, color2 = False, None, None
+
+            # Keep fit_mode/n_segments consistent with the coefficient
+            # SHAPE: a mismatch reaches _apply_color_correction as an
+            # unpack or indexing error inside the fit loop, and the
+            # swallowed exception empties the whole zeropoint.  Degrade
+            # the mode, not the ZP.
+            if has_color_term and fixed_color_coeffs is not None:
+                _pw_shape = (
+                    len(fixed_color_coeffs) == 3
+                    and isinstance(
+                        fixed_color_coeffs[0], (tuple, list, np.ndarray)
+                    )
+                    and isinstance(
+                        fixed_color_coeffs[1], (tuple, list, np.ndarray)
+                    )
+                )
+                if _pw_shape and (fit_mode != "piecewise" or n_segments != 2):
+                    logger.warning(
+                        "piecewise-shaped colour coefficients supplied with "
+                        "fit_mode=%r, n_segments=%s; treating as piecewise "
+                        "n_segments=2",
+                        fit_mode,
+                        n_segments,
+                    )
+                    fit_mode = "piecewise"
+                    n_segments = 2
+                elif not _pw_shape and fit_mode == "piecewise":
+                    logger.warning(
+                        "flat colour coefficients supplied with "
+                        "fit_mode='piecewise'; treating as polynomial"
+                    )
+                    fit_mode = "polynomial"
+                    n_segments = 1
+            if has_color_term and fit_mode == "piecewise" and n_segments != 2:
+                logger.warning(
+                    "piecewise fit_mode requires n_segments=2 (got %s); "
+                    "disabling the colour correction rather than the "
+                    "zeropoint",
+                    n_segments,
+                )
+                has_color_term = False
 
             clean_catalog = self._prepare_catalog(
                 catalog, threshold, use_filter, min_sources
@@ -3149,7 +3107,9 @@ class Zeropoint:
                         if np.isfinite(zp_std)
                         else np.diag([np.nan, 0.0])
                     )
-                elif fit_method_this.lower() == "odr":
+                else:
+                    # After normalisation every non-'mcmc' method is 'odr'
+                    # (the deprecated 'ransac' alias mapped here too).
                     ZP, zp_std, inlier_short = self._odr_slope1_fit(
                         inst_mag,
                         inst_mag + delta_mag,  # y = m_cal
@@ -3162,19 +3122,6 @@ class Zeropoint:
                         if np.isfinite(zp_std)
                         else np.diag([np.nan, 0.0])
                     )
-                else:
-                    # RANSAC path: median-based ZP after outlier rejection.
-                    weights = 1.0 / (yerr**2 + 1e-12)
-                    ZP, _, inlier_short, cov = self._robust_RANSAC_fit(
-                        inst_mag,
-                        delta_mag,
-                        weights,
-                        x_err=inst_mag_err,
-                        max_trials=max_trials,
-                        ransac_min_samples=ransac_min_samples,
-                        random_state=random_state,
-                    )
-                    zp_std = float(np.sqrt(np.clip(cov[0, 0], 0, np.inf)))
 
                 # A fitter can legally return an all-False inlier mask (the
                 # MCMC mixture when f_out pins at its prior cap, or any
@@ -3200,7 +3147,7 @@ class Zeropoint:
                 # residuals, mis-registration).  When the fit clears its
                 # gates it is subtracted from every calibrator delta
                 # here, so the error machinery below - scatter floors,
-                # bootstrap, block-bootstrap, gradient check - runs on
+                # bootstrap, spatial-block, gradient check - runs on
                 # the corrected locus and no longer double-counts the
                 # correlation the surface absorbed.  The reported
                 # zeropoint stays the field mean; the stored surface is
@@ -3393,7 +3340,7 @@ class Zeropoint:
                 # the effective sample size: when the zeropoint varies
                 # smoothly across the field, neighbouring calibrators
                 # carry the same deviation and are not independent
-                # measurements.  The block-bootstrap SE folds that
+                # measurements.  The spatial block SE folds that
                 # correlation in; it is noisy at small N, so it only
                 # floors the error when it clearly exceeds the iid
                 # scatter SE (1.5x gate ~ several times its own
@@ -3410,7 +3357,7 @@ class Zeropoint:
                     and np.isfinite(zp_std)
                 ):
                     _pos_idx = np.flatnonzero(vmask)[inlier_short]
-                    _se_sp, _n_eff = self._block_bootstrap_se(
+                    _se_sp, _n_eff = self._spatial_block_se(
                         np.asarray(delta_mag)[inlier_short] - ZP,
                         _calibrator_xy[0][_pos_idx],
                         _calibrator_xy[1][_pos_idx],
@@ -3440,30 +3387,29 @@ class Zeropoint:
 
                 # Colour-term coefficient uncertainty: the colour correction
                 # (delta_corr = delta_mag - slope * colour_diff) shifts the
-                # ZP by -slope * median_colour.  Uncertainty in the fitted
-                # slope/intercept therefore propagates into the ZP error.
-                # Added in quadrature (conservative; coefficient errors are
-                # typically negatively correlated, so this overstates slightly).
+                # ZP by -slope * median_colour, so only the fitted slope's
+                # uncertainty propagates; the intercept is never applied to
+                # delta_mag and must not enter.  Polynomial mode only: for
+                # piecewise fits the error structure is nested tuples (and
+                # the per-point slope-error terms are already folded into
+                # color_corr_err by _apply_color_correction).
                 if (
                     has_color_term
+                    and fit_mode == "polynomial"
                     and fixed_color_coeff_errors is not None
                     and len(fixed_color_coeff_errors) >= 2
                     and np.isfinite(_median_color)
                 ):
-                    _ct_intercept_err, _ct_slope_err = (
-                        fixed_color_coeff_errors[0],
-                        fixed_color_coeff_errors[1],
-                    )
-                    _ct_err_sq = _ct_intercept_err**2 + (
-                        _ct_slope_err * _median_color
-                    ) ** 2
-                    _ct_err = float(np.sqrt(max(_ct_err_sq, 0.0)))
+                    _ct_slope_err = fixed_color_coeff_errors[1]
+                    if np.isfinite(_ct_slope_err):
+                        _ct_err = float(abs(_ct_slope_err * _median_color))
+                    else:
+                        _ct_err = 0.0
                     if _ct_err > 0 and np.isfinite(zp_std):
                         zp_std = float(np.hypot(zp_std, _ct_err))
                         logger.debug(
                             f"[{flux_type}] ZP error raised by colour-term "
-                            f"coefficient uncertainty: "
-                            f"intercept_err={_ct_intercept_err:.4f}, "
+                            f"slope uncertainty: "
                             f"slope_err={_ct_slope_err:.4f}, "
                             f"median_color={_median_color:.3f} -> "
                             f"+{_ct_err:.4f} mag"
@@ -3540,7 +3486,7 @@ class Zeropoint:
                     fmt="o",
                     ms=get_marker_size("medium"),
                     color=colors[flux_type],
-                    ecolor="lightgrey",
+                    ecolor="#8C9B97",
                     alpha=get_alpha("dark"),
                     capsize=get_marker_size("medium") / 4,
                     elinewidth=0.5,
@@ -3556,7 +3502,7 @@ class Zeropoint:
                         fmt="x",
                         ms=get_marker_size("medium"),
                         color=get_ransac_color("outliers"),
-                        ecolor="lightgrey",
+                        ecolor="#8C9B97",
                         alpha=get_alpha("medium"),
                         capsize=get_marker_size("medium") / 4,
                         elinewidth=0.5,
@@ -3638,6 +3584,15 @@ class Zeropoint:
                         if _rc is None:
                             raise RuntimeError("Huber fit unavailable")
                         _slope_free, _intercept_free = _rc
+                        # w = 1/(xe^2 + ye^2) is the slope=1 special case
+                        # of the effective variance ye^2 + s^2*xe^2; refit
+                        # once with s from the first pass (EIV).
+                        _w = 1.0 / np.clip(
+                            _in_ye**2 + (_slope_free * _in_xe) ** 2, 1e-12, None
+                        )
+                        _rc2 = _huber_line(_in_x, _in_y, _w)
+                        if _rc2 is not None:
+                            _slope_free, _intercept_free = _rc2
                         _n_boot_sl = int(
                             zp_cfg.get("bootstrap_resamples", 512) or 0
                         )
@@ -4182,6 +4137,44 @@ class Zeropoint:
                 except Exception:
                     has_color_term, color1, color2 = False, None, None
 
+                # Same fit_mode/n_segments vs coefficient-shape
+                # normalisation as fit_zeropoint.
+                if has_color_term and fixed_color_coeffs is not None:
+                    _pw_shape = (
+                        len(fixed_color_coeffs) == 3
+                        and isinstance(
+                            fixed_color_coeffs[0], (tuple, list, np.ndarray)
+                        )
+                        and isinstance(
+                            fixed_color_coeffs[1], (tuple, list, np.ndarray)
+                        )
+                    )
+                    if _pw_shape and (fit_mode != "piecewise" or n_segments != 2):
+                        logger.warning(
+                            "piecewise-shaped colour coefficients supplied "
+                            "with fit_mode=%r, n_segments=%s; treating as "
+                            "piecewise n_segments=2",
+                            fit_mode,
+                            n_segments,
+                        )
+                        fit_mode = "piecewise"
+                        n_segments = 2
+                    elif not _pw_shape and fit_mode == "piecewise":
+                        logger.warning(
+                            "flat colour coefficients supplied with "
+                            "fit_mode='piecewise'; treating as polynomial"
+                        )
+                        fit_mode = "polynomial"
+                        n_segments = 1
+                if has_color_term and fit_mode == "piecewise" and n_segments != 2:
+                    logger.warning(
+                        "piecewise fit_mode requires n_segments=2 (got %s); "
+                        "disabling the colour correction rather than the "
+                        "zeropoint",
+                        n_segments,
+                    )
+                    has_color_term = False
+
                 clean_catalog = self._prepare_catalog(
                     catalog, threshold, use_filter, min_sources
                 )
@@ -4456,7 +4449,7 @@ class Zeropoint:
                         if np.isfinite(_se_boot) and zp_err < _se_boot:
                             zp_err = float(_se_boot)
 
-                    # Spatial block-bootstrap (same as fit_zeropoint):
+                    # Spatial block SE (same as fit_zeropoint):
                     # calibrators sharing a smooth field-dependent
                     # deviation are not independent measurements, so
                     # their correlated SE floors the error when it
@@ -4467,7 +4460,7 @@ class Zeropoint:
                         and np.isfinite(mad_zp)
                         and mad_zp > 0
                     ):
-                        _se_sp, _n_eff = self._block_bootstrap_se(
+                        _se_sp, _n_eff = self._spatial_block_se(
                             inlier_deltas - zp_final,
                             _calibrator_xy[0][vmask_sigma_idx],
                             _calibrator_xy[1][vmask_sigma_idx],
@@ -4910,7 +4903,7 @@ class Zeropoint:
                     fmt="x",
                     ms=get_marker_size("medium"),
                     color=outlier_color,
-                    ecolor="lightgrey",
+                    ecolor="#8C9B97",
                     alpha=get_alpha("medium"),
                     capsize=get_marker_size("medium") / 4,
                     elinewidth=0.5,
@@ -4924,7 +4917,7 @@ class Zeropoint:
                 fmt="o",
                 ms=get_marker_size("medium"),
                 color=inlier_color,
-                ecolor="lightgrey",
+                ecolor="#8C9B97",
                 alpha=get_alpha("dark"),
                 capsize=get_marker_size("medium") / 4,
                 elinewidth=0.5,
@@ -4939,7 +4932,7 @@ class Zeropoint:
                 fmt="o",
                 ms=get_marker_size("medium"),
                 color=inlier_color,
-                ecolor="lightgrey",
+                ecolor="#8C9B97",
                 alpha=get_alpha("dark"),
                 capsize=get_marker_size("medium") / 4,
                 elinewidth=0.5,
@@ -5095,7 +5088,7 @@ class Zeropoint:
                     fmt="x",
                     ms=get_marker_size("medium"),
                     color=outlier_color,
-                    ecolor="lightgrey",
+                    ecolor="#8C9B97",
                     alpha=get_alpha("medium"),
                     capsize=get_marker_size("medium") / 4,
                     elinewidth=0.5,
@@ -5109,7 +5102,7 @@ class Zeropoint:
                 fmt="o",
                 ms=get_marker_size("medium"),
                 color=inlier_color,
-                ecolor="lightgrey",
+                ecolor="#8C9B97",
                 alpha=get_alpha("dark"),
                 capsize=get_marker_size("medium") / 4,
                 elinewidth=0.5,
@@ -5124,7 +5117,7 @@ class Zeropoint:
                 fmt="o",
                 ms=get_marker_size("medium"),
                 color=inlier_color,
-                ecolor="lightgrey",
+                ecolor="#8C9B97",
                 alpha=get_alpha("dark"),
                 capsize=get_marker_size("medium") / 4,
                 elinewidth=0.5,
@@ -5247,30 +5240,78 @@ class Zeropoint:
 
             return slope, intercept, slope_err, intercept_err, cov
 
-        def sigma_clip_segment(
-            x_seg, y_seg, yerr_seg, sigma=outlier_sigma, max_iter=10
-        ):
-            """Iterative sigma clipping for a segment."""
-            mask = np.ones(len(x_seg), dtype=bool)
-            for _ in range(max_iter):
-                slope, intercept, _, _, _ = weighted_linear_fit(
-                    x_seg[mask], y_seg[mask], yerr_seg[mask]
+        def weighted_hinge_fit(x_v, y_v, ye_v, xe_v, bp, n_iter=3):
+            """Continuous two-segment fit at a fixed breakpoint:
+            ``y = a + s1*x + ds*max(0, x - bp)`` with ``slope2 = s1 + ds``.
+
+            For fixed *bp* the model is linear in (a, s1, ds), so a
+            weighted lstsq delivers all three parameters jointly and the
+            fit is continuous at *bp* by construction - unlike the earlier
+            independent-segment fits, which left a level gap at the
+            breakpoint that the application code then had to erase.
+
+            ``x_err`` is folded in via the effective variance
+            ``ye^2 + slope_local^2 * xe^2`` iterated from a y-only seed
+            (errors-in-variables; ignoring it biases slopes toward zero).
+
+            Returns
+            -------
+            (a, s1, s2, a_err, s1_err, s2_err, cov_beta, chi2)
+            ``cov_beta`` is the 3x3 covariance of (a, s1, ds).
+            """
+            ok = np.isfinite(x_v) & np.isfinite(y_v) & np.isfinite(ye_v) & (ye_v > 0)
+            if int(ok.sum()) < 4:
+                return (
+                    np.nan, np.nan, np.nan, np.nan, np.nan, np.nan,
+                    np.full((3, 3), np.nan), np.nan,
                 )
-                if not np.isfinite(slope):
-                    break
-                pred = slope * x_seg + intercept
-                resid = y_seg - pred
-                mad = np.median(np.abs(resid[mask] - np.median(resid[mask]))) * 1.4826
-                if mad < 1e-12:
-                    break
-                new_mask = np.abs(resid) < sigma * mad
-                if new_mask.sum() == mask.sum():
-                    break
-                mask = new_mask
-                if mask.sum() < 2:
-                    mask = np.ones(len(x_seg), dtype=bool)
-                    break
-            return mask
+            xs, ys, yes = x_v[ok], y_v[ok], ye_v[ok]
+            if xe_v is None:
+                xes = np.zeros_like(xs)
+            else:
+                # Missing colour errors are treated as zero, not dropped.
+                xes = np.where(np.isfinite(np.asarray(xe_v, float)[ok]), np.asarray(xe_v, float)[ok], 0.0)
+            hinge = np.maximum(0.0, xs - bp)
+            A = np.column_stack([np.ones_like(xs), xs, hinge])
+
+            beta = None
+            s1 = s2 = 0.0
+            for _ in range(n_iter):
+                slope_loc = np.where(xs <= bp, s1, s2)
+                var_eff = yes**2 + (slope_loc * xes) ** 2
+                w = 1.0 / np.clip(var_eff, 1e-12, None)
+                aw = A * np.sqrt(w)[:, None]
+                try:
+                    beta, *_ = np.linalg.lstsq(aw, ys * np.sqrt(w), rcond=None)
+                except np.linalg.LinAlgError:
+                    return (
+                        np.nan, np.nan, np.nan, np.nan, np.nan, np.nan,
+                        np.full((3, 3), np.nan), np.nan,
+                    )
+                a, s1, ds = beta
+                s2 = s1 + ds
+
+            resid = ys - A @ beta
+            chi2 = float(np.sum(w * resid**2))
+            dof = max(1, int(ok.sum()) - 3)
+            try:
+                cov_u = np.linalg.inv(A.T @ (A * w[:, None]))
+            except np.linalg.LinAlgError:
+                cov_u = np.full((3, 3), np.nan)
+            cov_beta = cov_u * max(1.0, chi2 / dof)
+
+            a, s1, ds = beta
+            s2 = s1 + ds
+            # s2 = s1 + ds -> var(s2) = var(s1) + var(ds) + 2*cov(s1, ds)
+            var_s2 = cov_beta[1, 1] + cov_beta[2, 2] + 2.0 * cov_beta[1, 2]
+            a_err = float(np.sqrt(max(cov_beta[0, 0], 0.0)))
+            s1_err = float(np.sqrt(max(cov_beta[1, 1], 0.0)))
+            s2_err = float(np.sqrt(max(var_s2, 0.0)))
+            return a, s1, s2, a_err, s1_err, s2_err, cov_beta, chi2
+
+        def hinge_residuals(x_v, y_v, a, s1, s2, bp):
+            """Residuals of the continuous hinge model."""
+            return y_v - (a + s1 * x_v + (s2 - s1) * np.maximum(0.0, x_v - bp))
 
         # Sort by x: the breakpoint grid search below assumes ordered data.
         sort_idx = np.argsort(x)
@@ -5279,6 +5320,17 @@ class Zeropoint:
         x_err_sorted = x_err[sort_idx]
         y_err_sorted = y_err[sort_idx]
 
+        def _linear_fallback():
+            slope, intercept, slope_err, intercept_err, cov = weighted_linear_fit(
+                x, y, y_err
+            )
+            return (
+                ((), (slope,), intercept),
+                ((), (slope_err,), intercept_err),
+                np.ones(len(x), dtype=bool),
+                "linear",
+            )
+
         if n_segments == 2:
             # Need enough points for two fitted segments.
             if len(x) < 8:
@@ -5286,15 +5338,7 @@ class Zeropoint:
                     "fit_color_term: insufficient data (%s points) for piecewise fitting, falling back to linear",
                     len(x),
                 )
-                slope, intercept, slope_err, intercept_err, cov = weighted_linear_fit(
-                    x, y, y_err
-                )
-                return (
-                    ((), (slope,), intercept),
-                    ((), (slope_err,), intercept_err),
-                    np.ones(len(x), dtype=bool),
-                    "linear",
-                )
+                return _linear_fallback()
 
             # Grid search for the optimal single breakpoint on the full data.
             x_min, x_max = x_sorted.min(), x_sorted.max()
@@ -5303,167 +5347,143 @@ class Zeropoint:
             search_max = x_max - 0.05 * x_range
 
             def objective(bp):
-                """Objective function: weighted chi-squared"""
-                mask1 = x_sorted <= bp
-                mask2 = x_sorted > bp
-
-                if np.sum(mask1) < 3 or np.sum(mask2) < 3:
+                """chi2 of the continuous hinge fit at a trial breakpoint."""
+                if np.sum(x_sorted <= bp) < 3 or np.sum(x_sorted > bp) < 3:
                     return 1e10
-
-                # Segment 1
-                x1, y1, ye1 = x_sorted[mask1], y_sorted[mask1], y_err_sorted[mask1]
-                slope1, intercept1, _, _, _ = weighted_linear_fit(x1, y1, ye1)
-                if not np.isfinite(slope1):
-                    return 1e10
-                resid1 = y1 - (slope1 * x1 + intercept1)
-                chi2_1 = np.sum((resid1 / ye1) ** 2)
-
-                # Segment 2
-                x2, y2, ye2 = x_sorted[mask2], y_sorted[mask2], y_err_sorted[mask2]
-                slope2, intercept2, _, _, _ = weighted_linear_fit(x2, y2, ye2)
-                if not np.isfinite(slope2):
-                    return 1e10
-                resid2 = y2 - (slope2 * x2 + intercept2)
-                chi2_2 = np.sum((resid2 / ye2) ** 2)
-
-                return chi2_1 + chi2_2
+                chi2 = weighted_hinge_fit(
+                    x_sorted, y_sorted, y_err_sorted, x_err_sorted, bp
+                )[-1]
+                return chi2 if np.isfinite(chi2) else 1e10
 
             try:
                 bp_candidates = np.linspace(search_min, search_max, 50)
-                best_bp = bp_candidates[0]
-                best_score = 1e10
+                scores = np.array([objective(bp) for bp in bp_candidates])
+                i_best = int(np.argmin(scores))
+                optimal_bp = bp_candidates[i_best]
+                best_score = scores[i_best]
 
-                for bp in bp_candidates:
-                    score = objective(bp)
-                    if score < best_score:
-                        best_score = score
-                        best_bp = bp
-
-                optimal_bp = best_bp
+                # Breakpoint uncertainty: width of the Delta-chi2 = 1
+                # interval around the grid minimum (half-width).  If the
+                # surface is too flat to constrain it, fall back to 5% of
+                # the colour range and say so in the log.
+                inside = np.flatnonzero(scores <= best_score + 1.0)
+                if inside.size > 1:
+                    bp_err = float(
+                        (bp_candidates[inside].max() - bp_candidates[inside].min())
+                        / 2.0
+                    )
+                else:
+                    bp_err = float(0.05 * x_range)
                 logger.info(
-                    "fit_color_term: grid search found optimal breakpoint at %.3f",
+                    "fit_color_term: grid search found optimal breakpoint "
+                    "at %.3f +/- %.3f",
                     optimal_bp,
+                    bp_err,
                 )
             except Exception as exc:
                 logger.warning(
                     "fit_color_term: breakpoint optimization failed (%s), falling back to linear",
                     exc,
                 )
-                slope, intercept, slope_err, intercept_err, cov = weighted_linear_fit(
-                    x, y, y_err
+                return _linear_fallback()
+
+            # Global sigma-clip on residuals of the continuous model
+            # (one mask for the whole sample, not per-segment).
+            mask_sorted = np.ones(len(x_sorted), dtype=bool)
+            a = s1 = s2 = np.nan
+            for _ in range(5):
+                a, s1, s2, *_ = weighted_hinge_fit(
+                    x_sorted[mask_sorted],
+                    y_sorted[mask_sorted],
+                    y_err_sorted[mask_sorted],
+                    x_err_sorted[mask_sorted],
+                    optimal_bp,
                 )
-                return (
-                    ((), (slope,), intercept),
-                    ((), (slope_err,), intercept_err),
-                    np.ones(len(x), dtype=bool),
-                    "linear",
-                )
+                if not np.isfinite(s1):
+                    break
+                resid = hinge_residuals(x_sorted, y_sorted, a, s1, s2, optimal_bp)
+                resid_in = resid[mask_sorted]
+                mad = np.median(np.abs(resid_in - np.median(resid_in))) * 1.4826
+                if mad < 1e-12:
+                    break
+                new_mask = np.abs(resid) < outlier_sigma * mad
+                if new_mask.sum() < 4:
+                    break
+                if new_mask.sum() == mask_sorted.sum():
+                    break
+                mask_sorted = new_mask
 
-            # Each segment gets its own WLS + sigma-clip pass.
-            mask1 = x_sorted <= optimal_bp
-            mask2 = x_sorted > optimal_bp
-
-            # Segment 1
-            x1, y1 = x_sorted[mask1], y_sorted[mask1]
-            ye1 = y_err_sorted[mask1]
-            inlier_mask1 = sigma_clip_segment(x1, y1, ye1)
-            slope1, intercept1, slope1_err, intercept1_err, cov1 = weighted_linear_fit(
-                x1[inlier_mask1], y1[inlier_mask1], ye1[inlier_mask1]
+            a, s1, s2, a_err, s1_err, s2_err, cov_beta, _ = weighted_hinge_fit(
+                x_sorted[mask_sorted],
+                y_sorted[mask_sorted],
+                y_err_sorted[mask_sorted],
+                x_err_sorted[mask_sorted],
+                optimal_bp,
             )
-            method1 = "WLS"
-            logger.info(
-                "fit_color_term: segment 1 WLS: %s/%s inliers",
-                np.sum(inlier_mask1),
-                len(x1),
-            )
-
-            # Segment 2
-            x2, y2 = x_sorted[mask2], y_sorted[mask2]
-            ye2 = y_err_sorted[mask2]
-            inlier_mask2 = sigma_clip_segment(x2, y2, ye2)
-            slope2, intercept2, slope2_err, intercept2_err, cov2 = weighted_linear_fit(
-                x2[inlier_mask2], y2[inlier_mask2], ye2[inlier_mask2]
-            )
-            method2 = "WLS"
-            logger.info(
-                "fit_color_term: segment 2 WLS: %s/%s inliers",
-                np.sum(inlier_mask2),
-                len(x2),
-            )
-
-            if inlier_mask1.sum() < 2 or inlier_mask2.sum() < 2:
+            if not np.isfinite(s1) or not np.isfinite(s2) or mask_sorted.sum() < 4:
                 logger.warning(
-                    "fit_color_term: insufficient inliers (seg1: %s, seg2: %s), falling back to linear",
-                    inlier_mask1.sum(),
-                    inlier_mask2.sum(),
+                    "fit_color_term: piecewise fit failed (%s inliers), "
+                    "falling back to linear",
+                    mask_sorted.sum(),
                 )
-                slope, intercept, slope_err, intercept_err, cov = weighted_linear_fit(
-                    x, y, y_err
-                )
-                return (
-                    ((), (slope,), intercept),
-                    ((), (slope_err,), intercept_err),
-                    np.ones(len(x), dtype=bool),
-                    "linear",
-                )
+                return _linear_fallback()
 
-            # Coefficients: intercept from segment 1, slopes from both
-            coefficients = ((optimal_bp,), (slope1, slope2), intercept1)
+            # Coefficients: (breakpoints, slopes, first-segment intercept)
+            coefficients = ((optimal_bp,), (s1, s2), a)
 
-            # Error estimates from weighted least squares covariance
-            bp_err = x_range * 0.05  # Rough estimate: 5% of range
-            # Store intercept_err, cov1, cov2 for proper error propagation in plots
+            # Covariance for the plotter, in its (slope1, intercept) order.
+            cov_s1i = np.array(
+                [[cov_beta[1, 1], cov_beta[0, 1]], [cov_beta[0, 1], cov_beta[0, 0]]]
+            )
             coefficient_errors = (
                 (bp_err,),
-                (slope1_err, slope2_err),
-                (intercept1_err, cov1, cov2),
+                (s1_err, s2_err),
+                (a_err, cov_s1i, None),
             )
 
-            combined_inlier_mask_sorted = np.zeros(len(x_sorted), dtype=bool)
-            combined_inlier_mask_sorted[mask1] = inlier_mask1
-            combined_inlier_mask_sorted[mask2] = inlier_mask2
-            # Unsort to match original data order
+            # Unsort the mask to match the original data order.
             inlier_mask = np.zeros(len(x), dtype=bool)
-            inlier_mask[sort_idx] = combined_inlier_mask_sorted
-
-            overall_method = "WLS"
+            inlier_mask[sort_idx] = mask_sorted
 
             logger.info(
-                f"fit_color_term: piecewise linear: breakpoint={optimal_bp:.3f}, "
-                f"slope1={slope1:.4f}+/-{slope1_err:.4f}, slope2={slope2:.4f}+/-{slope2_err:.4f}, "
-                f"intercept={intercept1:.4f}+/-{intercept1_err:.4f}"
+                f"fit_color_term: piecewise linear (continuous hinge): "
+                f"breakpoint={optimal_bp:.3f}+/-{bp_err:.3f}, "
+                f"slope1={s1:.4f}+/-{s1_err:.4f}, slope2={s2:.4f}+/-{s2_err:.4f}, "
+                f"intercept={a:.4f}+/-{a_err:.4f}, inliers={mask_sorted.sum()}/{len(x)}"
             )
 
-            return coefficients, coefficient_errors, inlier_mask, overall_method
+            return coefficients, coefficient_errors, inlier_mask, "WLS"
         else:
-            # For n > 2, fall back to linear
+            # For n > 2, fall back to linear.  Method must say "linear" so
+            # the caller re-routes through the polynomial code path - the
+            # piecewise coefficient layout would otherwise reach consumers
+            # that expect a flat (intercept, slope) pair.
             logger.warning(
-                "fit_color_term: n_segments=%s not yet implemented, falling back to linear",
+                "fit_color_term: n_segments=%s not supported, falling back to linear",
                 n_segments,
             )
-            slope, intercept, slope_err, intercept_err, cov = weighted_linear_fit(
-                x, y, y_err
-            )
-            return (
-                ((), (slope,), intercept),
-                ((), (slope_err,), intercept_err),
-                np.ones(len(x), dtype=bool),
-                "WLS",
-            )
+            return _linear_fallback()
 
     def fit_color_term(self, catalog: pd.DataFrame):
         """
-        Fit the colour term c in ZP(m_inst) = a + c*(col1 - col2) via
-        weighted least squares (WLS) with iterative sigma-clipping for outlier
-        rejection. Can also fit quadratic: a + b*x + c*x^2, or piecewise
-        linear with n segments.
+        Fit the colour term c in ZP(m_inst) = a + c*(col1 - col2): a RANSAC
+        inlier screen on the linear trend followed by an ODR
+        (errors-in-variables) refit on the survivors.  Optionally a
+        continuous two-segment piecewise-linear fit
+        (``photometry.color_term_n_segments: 2``).
+
+        Only linear polynomial color terms are supported;
+        ``color_term_poly_order`` values other than 1 are ignored with a
+        warning (the quadratic path never worked - the penalised-slope
+        estimator cannot consume a 2-column design matrix).
 
         Returns
         -------
         (coefficients, coefficient_errors) : (tuple, tuple)
             For linear: (intercept, slope), (intercept_err, slope_err)
-            For quadratic: (intercept, slope, quad_coeff), (intercept_err, slope_err, quad_coeff_err)
-            For piecewise linear (n segments): (breakpoints, slopes, intercept), (breakpoint_errs, slope_errs, intercept_err)
+            For piecewise linear (2 segments):
+                (breakpoints, slopes, intercept),
+                (breakpoint_errs, slope_errs, (intercept_err, cov, None))
             Returns (None, None) on failure.
         """
         try:
@@ -5482,6 +5502,17 @@ class Zeropoint:
             n_segments = int(phot_cfg.get("color_term_n_segments", 1))
             poly_order = int(phot_cfg.get("color_term_poly_order", 1))
 
+            # Only n_segments in {1, 2} is supported; anything else used to
+            # reach _apply_color_correction as a piecewise fit and collapse
+            # the whole zeropoint on a swallowed ValueError.
+            if n_segments not in (1, 2):
+                logger.warning(
+                    "fit_color_term: color_term_n_segments=%s is not supported "
+                    "(only 1 or 2); using 1",
+                    n_segments,
+                )
+                n_segments = 1
+
             # n_segments > 1 overrides poly_order
             if n_segments > 1:
                 logger.info(
@@ -5490,17 +5521,14 @@ class Zeropoint:
                 )
                 fit_mode = "piecewise"
             else:
-                if poly_order not in [1, 2]:
+                if poly_order != 1:
                     logger.warning(
-                        "fit_color_term: invalid poly_order %s, using 1 (linear)",
+                        "fit_color_term: color_term_poly_order=%s is not "
+                        "supported (only linear); using 1",
                         poly_order,
                     )
                     poly_order = 1
-                logger.info(
-                    "fit_color_term: using polynomial order %s (%s)",
-                    poly_order,
-                    "linear" if poly_order == 1 else "quadratic",
-                )
+                logger.info("fit_color_term: fitting a linear color term")
                 fit_mode = "polynomial"
 
             zp_cfg = self.input_yaml.get("zeropoint", {}) or {}
@@ -5715,85 +5743,57 @@ class Zeropoint:
                     "fit_color_term: stratified sampling check skipped: %s", exc
                 )
 
-            # 3. RANSAC fit with a penalty-constrained slope.
-            if poly_order == 1:
-                X_poly = x[:, None]
-            else:
-                X_poly = np.column_stack([x**2, x])
+            # 3. RANSAC inlier screen -> ODR (errors-in-variables) refit on
+            #    the survivors.  RANSAC supplies the consensus inlier set
+            #    ONLY; the delivered coefficients come from the ODR refit,
+            #    so the slope bound is enforced on the delivered value in
+            #    the acceptance gate below - not on the RANSAC model.
+            ols_slope = np.polyfit(x, y, 1)[0]
+            ols_resid = y - (ols_slope * x + np.median(y - ols_slope * x))
+            resid_mad = mad_std(ols_resid, ignore_nan=True)
 
-            inlier_mask = None
-            n_inliers = 0
+            # Adaptive residual gate: 3x MAD of the OLS residuals, floored
+            # by 3x the typical y_err and 0.05 mag.  The old flat 0.15 mag
+            # gate was ~7 sigma for a tight locus (admitting real outliers
+            # into the ODR stage) and <1 sigma for a noisy one (rejecting
+            # the colour extremes that hold the lever arm).
+            residual_threshold = max(
+                3.0 * resid_mad if np.isfinite(resid_mad) and resid_mad > 0 else 0.05,
+                3.0 * float(np.nanmedian(y_err)),
+                0.05,
+            )
+            # min_samples kept at 25% of the pool (catalog.py convention):
+            # small subsets let some trials draw an outlier-free set.  The
+            # old 50%-of-pool minimum guaranteed every trial carried the
+            # contamination and crashed for n < 10.
+            min_samples = max(2, int(0.25 * len(x)))
+            _rs_ct = zp_cfg.get("random_state", 42)
+            ransac_rs = int(_rs_ct) if _rs_ct is not None else 42
 
-            # Density-based downsampling: dense clusters would otherwise
-            # dominate the RANSAC consensus set and bias the fit.
-            try:
-                if len(x) > 100:  # only worthwhile with enough points
-                    # Local density from the nearest-neighbor distance.
-                    from scipy.spatial import KDTree
-
-                    kdtree = KDTree(x[:, None])
-                    distances, _ = kdtree.query(
-                        x[:, None], k=2
-                    )  # k=1 is the point itself
-                    local_density = 1.0 / (distances[:, 1] + 1e-10)
-
-                    density_threshold = np.percentile(local_density, 75)
-                    dense_mask = local_density > density_threshold
-
-                    if np.sum(dense_mask) > 10:
-                        # Halve the dense-region count; keep all sparse points.
-                        dense_indices = np.where(dense_mask)[0]
-                        rng = np.random.default_rng(42)  # seeded for reproducibility
-                        keep_dense = rng.choice(
-                            dense_indices, size=len(dense_indices) // 2, replace=False
-                        )
-                        sparse_indices = np.where(~dense_mask)[0]
-
-                        downsample_indices = np.concatenate(
-                            [keep_dense, sparse_indices]
-                        )
-                        x_orig, y_orig, x_err_orig, y_err_orig = (
-                            x.copy(),
-                            y.copy(),
-                            x_err.copy(),
-                            y_err.copy(),
-                        )
-                        x, y, x_err, y_err = (
-                            x_orig[downsample_indices],
-                            y_orig[downsample_indices],
-                            x_err_orig[downsample_indices],
-                            y_err_orig[downsample_indices],
-                        )
-                        X_poly = (
-                            np.column_stack([x**2, x])
-                            if poly_order == 2
-                            else x[:, None]
-                        )
-                        logger.info(
-                            "fit_color_term: downsampled %s dense points to %s to avoid cluster bias",
-                            len(dense_indices),
-                            len(keep_dense),
-                        )
-            except Exception as exc:
-                logger.debug("fit_color_term: density downsampling skipped: %s", exc)
-
-            # Single seed for speed (was 5 seeds)
             ransac = RANSACRegressor(
                 PenalisedSlopeRegressor(
                     slope_constraint=0.0,
                     slope_tolerance=0.5,
                     penalty_weight=100.0,
                 ),
-                residual_threshold=0.15,  # Increased from 0.1 to prevent overfitting
-                max_trials=500,  # Reduced from 2000 for speed
-                min_samples=max(
-                    10, int(0.5 * len(x))
-                ),  # Increased from 20% to 50% to prevent overfitting
-                random_state=42,
+                residual_threshold=residual_threshold,
+                max_trials=500,
+                min_samples=min_samples,
+                random_state=ransac_rs,
             )
-            ransac.fit(X_poly, y)
-            inlier_mask = ransac.inlier_mask_
-            n_inliers = np.sum(inlier_mask)
+            inlier_mask = None
+            n_inliers = 0
+            try:
+                ransac.fit(x[:, None], y)
+                if ransac.inlier_mask_ is not None:
+                    inlier_mask = np.asarray(ransac.inlier_mask_, dtype=bool)
+                    n_inliers = int(np.sum(inlier_mask))
+            except Exception as exc:
+                logger.warning(
+                    "fit_color_term: RANSAC inlier screen failed (%s); "
+                    "falling back to sigma-clip",
+                    exc,
+                )
 
             if inlier_mask is None or n_inliers < 5:
                 logger.warning(
@@ -5809,15 +5809,17 @@ class Zeropoint:
 
             if n_inliers < min_inliers:
                 logger.warning(
-                    "fit_color_term: inliers %s < %s (%s%), using sigma-clip fallback",
+                    "fit_color_term: inliers %s < %s (%s%%), using sigma-clip fallback",
                     n_inliers,
                     min_inliers,
                     int(100 * min_inlier_frac),
                 )
-                # Sigma-clip fallback
-                r0 = y - np.nanmedian(y)
+                # Sigma-clip around the OLS trend - clipping around the
+                # flat median instead would carve a horizontal band that
+                # preferentially removes the colour extremes (the lever
+                # arm) on sloped data.
                 clipped = sigma_clip(
-                    r0,
+                    ols_resid,
                     sigma=3.0,
                     maxiters=5,
                     cenfunc=np.nanmedian,
@@ -5836,139 +5838,89 @@ class Zeropoint:
             xe, ye = x_err[inlier_mask], y_err[inlier_mask]
             n_in = int(np.sum(inlier_mask))
 
-            # Initial fit on inliers for ODR initialization
-            if poly_order == 1:
-                initial_slope, initial_intercept = np.polyfit(xi, yi, 1)
+            # Weighted ODR (errors-in-variables) refit on the survivors.
+            initial_slope, initial_intercept = np.polyfit(xi, yi, 1)
+            odr_out = ODR(
+                RealData(xi, yi, sx=xe, sy=ye),
+                Model(lambda B, x: B[0] * x + B[1]),
+                beta0=[initial_slope, initial_intercept],
+            ).run()
+            coefficients = (
+                float(odr_out.beta[1]),
+                float(odr_out.beta[0]),
+            )  # (intercept, slope)
+            if odr_out.cov_beta is not None and np.all(
+                np.isfinite(odr_out.cov_beta)
+            ):
+                coefficient_errors = (
+                    np.sqrt(odr_out.cov_beta[1, 1]),
+                    np.sqrt(odr_out.cov_beta[0, 0]),
+                )
             else:
-                quad_coeffs = np.polyfit(xi, yi, 2)
-                initial_quad, initial_slope, initial_intercept = quad_coeffs
+                coefficient_errors = (np.nan, np.nan)
 
-            # ODR for error-in-variables refinement.
-            if poly_order == 1:
-                # Linear model: y = slope * x + intercept
-                odr_out = ODR(
-                    RealData(xi, yi, sx=xe, sy=ye),
-                    Model(lambda B, x: B[0] * x + B[1]),
-                    beta0=[initial_slope, initial_intercept],
-                ).run()
-                coefficients = (
-                    float(odr_out.beta[1]),
-                    float(odr_out.beta[0]),
-                )  # (intercept, slope)
-                if odr_out.cov_beta is not None and np.all(
-                    np.isfinite(odr_out.cov_beta)
-                ):
-                    coefficient_errors = (
-                        np.sqrt(odr_out.cov_beta[1, 1]),
-                        np.sqrt(odr_out.cov_beta[0, 0]),
-                    )
-                else:
-                    coefficient_errors = (np.nan, np.nan)
-            else:
-                # Quadratic model: y = a*x^2 + b*x + c
-                # Use polynomial fit as initial guess
-                poly_coeffs = np.polyfit(xi, yi, 2)
-                odr_out = ODR(
-                    RealData(xi, yi, sx=xe, sy=ye),
-                    Model(lambda B, x: B[0] * x**2 + B[1] * x + B[2]),
-                    beta0=poly_coeffs,
-                ).run()
-                coefficients = (
-                    float(odr_out.beta[2]),
-                    float(odr_out.beta[1]),
-                    float(odr_out.beta[0]),
-                )  # (intercept, slope, quad)
-                if odr_out.cov_beta is not None and np.all(
-                    np.isfinite(odr_out.cov_beta)
-                ):
-                    coefficient_errors = (
-                        np.sqrt(odr_out.cov_beta[2, 2]),
-                        np.sqrt(odr_out.cov_beta[1, 1]),
-                        np.sqrt(odr_out.cov_beta[0, 0]),
-                    )
-                else:
-                    coefficient_errors = (np.nan, np.nan, np.nan)
+            logger.info(
+                f"fit_color_term: fitted linear color term: slope={coefficients[1]:.4f}, intercept={coefficients[0]:.4f}, "
+                f"n_inliers={n_in}, color_range={x_range:.3f} mag"
+            )
 
-            if fit_mode == "polynomial" and poly_order == 1:
-                logger.info(
-                    f"fit_color_term: fitted linear color term: slope={coefficients[1]:.4f}, intercept={coefficients[0]:.4f}, "
-                    f"n_inliers={n_in}, color_range={x_range:.3f} mag"
-                )
-            elif fit_mode == "polynomial" and poly_order == 2:
-                logger.info(
-                    f"fit_color_term: fitted quadratic color term: quad={coefficients[2]:.4f}, slope={coefficients[1]:.4f}, intercept={coefficients[0]:.4f}, "
-                    f"n_inliers={n_in}, color_range={x_range:.3f} mag"
-                )
-
-            # Quadratic first: drop to linear when the x^2 term is
-            # negligible or not significant at 2-sigma.
-            if fit_mode == "polynomial" and poly_order == 2:
-                _quad_sig = (
-                    np.isfinite(coefficient_errors[2])
-                    and coefficient_errors[2] > 0
-                    and abs(coefficients[2]) < 2.0 * coefficient_errors[2]
-                )
-                if abs(coefficients[2]) < 0.01 or _quad_sig:
-                    logger.info(
-                        f"fit_color_term: quadratic coefficient {coefficients[2]:.4f} +/- {coefficient_errors[2]:.4f} "
-                        f"is negligible (< 0.01) or not significant (< 2-sigma); "
-                        "falling back to linear fit"
-                    )
-                    coefficients = (coefficients[0], coefficients[1])
-                    coefficient_errors = (coefficient_errors[0], coefficient_errors[1])
-                    poly_order = 1
-
-            # Apply the color term only when it is well measured.
-            # A poorly-constrained slope injects noise into the ZP rather
-            # than removing a real systematic, so require all of:
+            # Apply the color term only when it is well measured and
+            # physically sensible.  A poorly-constrained slope injects
+            # noise into the ZP rather than removing a real systematic, so
+            # require all of:
             #   (1) enough inliers for a meaningful slope (>= 10),
             #   (2) |slope| >= 3 * slope_err (marginal ~2-sigma slopes on
             #       production data frequently degraded the ZP),
             #   (3) the correction demonstrably reduces the residual
             #       scatter (corrected MAD < uncorrected MAD),
-            #   (4) |slope| >= 0.01 (negligible absolute effect).
-            if fit_mode == "polynomial" and poly_order == 1:
-                _slope = coefficients[1]
-                _slope_err = coefficient_errors[1]
-                _sig_ok = (
-                    np.isfinite(_slope_err)
-                    and _slope_err > 0
-                    and abs(_slope) >= 3.0 * _slope_err
+            #   (4) |slope| >= 0.01 (negligible absolute effect),
+            #   (5) |slope| <= color_term_max_abs_slope (default 1.0): the
+            #       RANSAC-stage +/-0.5 slope constraint does not reach the
+            #       ODR refit, so the bound is enforced here on the
+            #       delivered value.
+            _slope = coefficients[1]
+            _slope_err = coefficient_errors[1]
+            _max_slope = float(zp_cfg.get("color_term_max_abs_slope", 1.0))
+            _sig_ok = (
+                np.isfinite(_slope_err)
+                and _slope_err > 0
+                and abs(_slope) >= 3.0 * _slope_err
+            )
+            _resid_corr = yi - (coefficients[0] + _slope * xi)
+            _mad_before = mad_std(yi, ignore_nan=True)
+            _mad_after = mad_std(_resid_corr, ignore_nan=True)
+            _improves = (
+                np.isfinite(_mad_after)
+                and np.isfinite(_mad_before)
+                and _mad_after < _mad_before
+            )
+            if (
+                n_in < 10
+                or not _sig_ok
+                or not _improves
+                or abs(_slope) < 0.01
+                or abs(_slope) > _max_slope
+            ):
+                logger.info(
+                    "fit_color_term: linear slope %.4f +/- %.4f rejected "
+                    "(n_inliers=%d, |slope|/err=%.1f, MAD %.3f -> %.3f, "
+                    "max |slope|=%.2f); returning 0 to avoid adding noise",
+                    _slope,
+                    _slope_err,
+                    n_in,
+                    (
+                        abs(_slope) / _slope_err
+                        if np.isfinite(_slope_err) and _slope_err > 0
+                        else -1.0
+                    ),
+                    _mad_before,
+                    _mad_after,
+                    _max_slope,
                 )
-                _resid_corr = yi - (coefficients[0] + _slope * xi)
-                _mad_before = mad_std(yi, ignore_nan=True)
-                _mad_after = mad_std(_resid_corr, ignore_nan=True)
-                _improves = (
-                    np.isfinite(_mad_after)
-                    and np.isfinite(_mad_before)
-                    and _mad_after < _mad_before
-                )
-                if n_in < 10 or not _sig_ok or not _improves or abs(_slope) < 0.01:
-                    logger.info(
-                        "fit_color_term: linear slope %.4f +/- %.4f rejected "
-                        "(n_inliers=%d, |slope|/err=%.1f, MAD %.3f -> %.3f); "
-                        "returning 0 to avoid adding noise",
-                        _slope,
-                        _slope_err,
-                        n_in,
-                        (
-                            abs(_slope) / _slope_err
-                            if np.isfinite(_slope_err) and _slope_err > 0
-                            else -1.0
-                        ),
-                        _mad_before,
-                        _mad_after,
-                    )
-                    return (0.0, 0.0), (0.0, 0.0)
+                return (0.0, 0.0), (0.0, 0.0)
 
-            # Aliases for plotting.  After a quadratic->linear fallback the
-            # coefficients tuple is 2 elements, so guard the quadratic read
-            # on length, not just on poly_order.
             plot_intercept = coefficients[0]
             plot_slope = coefficients[1]
-            plot_quad = (
-                coefficients[2] if poly_order == 2 and len(coefficients) > 2 else 0.0
-            )
 
             # ---- Plot ------------------------------------------------------
             plt.ioff()
@@ -5995,7 +5947,7 @@ class Zeropoint:
                     fmt="x",
                     ms=get_marker_size("medium"),
                     color=outlier_color,
-                    ecolor="lightgrey",
+                    ecolor="#8C9B97",
                     alpha=get_alpha("medium"),
                     capsize=get_marker_size("medium") / 4,
                     elinewidth=0.5,
@@ -6009,7 +5961,7 @@ class Zeropoint:
                 fmt="o",
                 ms=get_marker_size("medium"),
                 color=inlier_color,
-                ecolor="lightgrey",
+                ecolor="#8C9B97",
                 alpha=get_alpha("dark"),
                 capsize=get_marker_size("medium") / 4,
                 elinewidth=0.5,
@@ -6017,14 +5969,10 @@ class Zeropoint:
             )
 
             x_plot = np.linspace(xi.min() * 0.95, xi.max() * 1.05, 200)
-            if poly_order == 1:
-                y_plot = plot_intercept + plot_slope * x_plot
-                label_text = (
-                    f"Linear: slope={plot_slope:.3f} \u00b1 {coefficient_errors[1]:.3f}"
-                )
-            else:
-                y_plot = plot_intercept + plot_slope * x_plot + plot_quad * x_plot**2
-                label_text = f"Quad: quad={plot_quad:.3f}, slope={plot_slope:.3f}"
+            y_plot = plot_intercept + plot_slope * x_plot
+            label_text = (
+                f"Linear: slope={plot_slope:.3f} \u00b1 {coefficient_errors[1]:.3f}"
+            )
 
             ax1.plot(
                 x_plot,
@@ -6051,14 +5999,8 @@ class Zeropoint:
             ransac_legend_top_outside(ax1, ncol=2)
 
             # Bottom panel: color corrected data (should be flat)
-            if poly_order == 1:
-                yi_corrected = yi - plot_slope * xi
-                ye_corrected = np.sqrt(ye**2 + (plot_slope * xe) ** 2)
-            else:
-                yi_corrected = yi - (plot_quad * xi**2 + plot_slope * xi)
-                ye_corrected = np.sqrt(
-                    ye**2 + ((2 * plot_quad * xi + plot_slope) * xe) ** 2
-                )
+            yi_corrected = yi - plot_slope * xi
+            ye_corrected = np.sqrt(ye**2 + (plot_slope * xe) ** 2)
             std_uncorrected = float(median_abs_deviation(yi, nan_policy="omit"))
             std_corrected = float(median_abs_deviation(yi_corrected, nan_policy="omit"))
 
@@ -6070,7 +6012,7 @@ class Zeropoint:
                 fmt="o",
                 ms=get_marker_size("medium"),
                 color=inlier_color,
-                ecolor="lightgrey",
+                ecolor="#8C9B97",
                 alpha=get_alpha("dark"),
                 capsize=get_marker_size("medium") / 4,
                 elinewidth=0.5,
