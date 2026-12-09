@@ -179,3 +179,56 @@ class TestFromMCMCDiagnostics:
     def test_nan_rhat_ignored(self):
         qf = from_mcmc_diagnostics(rhat=np.nan)
         assert qf == QualityFlag.OK
+
+
+class TestEpochDetectionFlags:
+    def test_low_sn_uses_detection_limit_not_aperture_threshold(self):
+        from autophot.core.quality_flags import aggregate_epoch_flags
+
+        out = {
+            "is_detection": True,
+            "snr": 3.1,
+            "threshold": 4.5,
+            "detection_limit": 3.0,
+            "flux_psf": 10.0,
+            "flux_ap": 9.0,
+            "zp_psf": 25.0,
+        }
+        assert QualityFlag.LOW_SN not in aggregate_epoch_flags(out)
+
+        out["snr"] = 2.9
+        assert QualityFlag.LOW_SN in aggregate_epoch_flags(out)
+
+    def test_detection_unvalidated_flag(self):
+        from autophot.core.quality_flags import aggregate_epoch_flags
+
+        out = {
+            "is_detection": True,
+            "snr": 3.1,
+            "detection_limit": 3.0,
+            "flux_psf": 10.0,
+            "flux_ap": 9.0,
+            "zp_psf": 25.0,
+            "detection_unvalidated": True,
+        }
+        assert QualityFlag.DETECTION_UNVALIDATED in aggregate_epoch_flags(out)
+
+
+class TestEpochBackgroundFlags:
+    def test_degraded_background_sets_bad_background(self):
+        from autophot.core.quality_flags import aggregate_epoch_flags
+
+        out = {
+            "is_detection": False,
+            "zp_ap": 25.0,
+            "background_sparse_nodes": True,
+        }
+        assert QualityFlag.BAD_BACKGROUND in aggregate_epoch_flags(out)
+
+        out["background_sparse_nodes"] = False
+        out["background_fallback"] = True
+        assert QualityFlag.BAD_BACKGROUND in aggregate_epoch_flags(out)
+
+        out["background_fallback"] = False
+        out["background_residual_ratio"] = 1.8
+        assert QualityFlag.BAD_BACKGROUND in aggregate_epoch_flags(out)
