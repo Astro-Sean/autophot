@@ -549,7 +549,7 @@ class Find_FWHM:
             zscale = ZScaleInterval()
             norm = ImageNormalize(image, interval=zscale)
             fig, ax = plt.subplots(figsize=set_size(540, aspect=1.3))
-            cmap = plt.get_cmap("gray").copy()
+            cmap = plt.get_cmap(get_plot_color("image_cmap")).copy()
             cmap = cmap.with_extremes(bad="none")
             ax.imshow(image, cmap=cmap, origin="lower", norm=norm)
             overlay_mask_hatch(ax, ~np.isfinite(np.asarray(image)))
@@ -564,7 +564,7 @@ class Find_FWHM:
                 cleaned_df["y_pix"],
                 color=get_plot_color("reference"),
                 label="Isolated Sources",
-                s=get_marker_size('medium'),
+                s=get_marker_size('medium') ** 2,
             )
             ax.scatter(
                 coms[:, 0],
@@ -572,7 +572,7 @@ class Find_FWHM:
                     color=get_plot_color("additional_target"),
                 marker="x",
                 label="Segment COMs",
-                s=get_marker_size('medium'),
+                s=get_marker_size('medium') ** 2,
             )
             ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.0),
                       frameon=False)
@@ -990,7 +990,7 @@ class Find_FWHM:
                         xerr=df_out["m_inst_err"].values if "m_inst_err" in df_out.columns else None,
                         yerr=df_out["m_peak_err"].values if "m_peak_err" in df_out.columns else None,
                         fmt="none",
-                        ecolor="lightgrey",
+                        ecolor="#8C9B97",
                         alpha=get_alpha('medium'),
                         capsize=get_marker_size('medium') / 4,
                         elinewidth=0.5,
@@ -998,7 +998,7 @@ class Find_FWHM:
                     )
                     ax.plot(
                         df_out["m_inst"], df_out["m_peak"],
-                        "x", ms=get_marker_size('medium'),
+                        "x", ms=get_marker_size('medium') ** 2,
                         color=outlier_color, alpha=get_alpha('medium'),
                         label=f"Outliers [{len(df_out)}]",
                         zorder=3,
@@ -1009,7 +1009,7 @@ class Find_FWHM:
                     xerr=xerr,
                     yerr=yerr,
                     fmt="none",
-                    ecolor="lightgrey",
+                    ecolor="#8C9B97",
                     alpha=get_alpha('dark'),
                     capsize=get_marker_size('medium') / 4,
                     elinewidth=0.5,
@@ -1029,7 +1029,7 @@ class Find_FWHM:
                 else:
                     ax.plot(
                         df_lin["m_inst"], df_lin["m_peak"],
-                        "o", ms=get_marker_size('medium'),
+                        "o", ms=get_marker_size('medium') ** 2,
                         color=inlier_color, alpha=get_alpha('dark'),
                         label=f"Inliers [{len(df_lin)}]",
                     )
