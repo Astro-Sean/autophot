@@ -365,6 +365,46 @@ class TestSparsePriorSupplement:
         )
         assert len(out) <= 1
 
+    def test_template_saturated_pixel_rejects_candidate(self):
+        from autophot.pipeline.main import _sparse_prior_supplement
+
+        sci, tpl, cat = self._field()
+        tpl[50, 150] = 20000.0
+        out = _sparse_prior_supplement(
+            cat,
+            np.array([[250.0, 50.0]]),
+            np.array([[40.0, 40.0]]),
+            np.empty((0, 2)),
+            sci,
+            tpl,
+            3.0,
+            5.0,
+            1.6,
+            sat_sci=60000.0,
+            sat_ref=10000.0,
+        )
+        assert {tuple(r) for r in out.tolist()} == {(50.0, 50.0)}
+
+    def test_template_defect_mask_rejects_candidate(self):
+        from autophot.pipeline.main import _sparse_prior_supplement
+
+        sci, tpl, cat = self._field()
+        mask = np.zeros_like(tpl, dtype=bool)
+        mask[45:56, 45:56] = True
+        out = _sparse_prior_supplement(
+            cat,
+            np.array([[250.0, 50.0]]),
+            np.array([[40.0, 40.0]]),
+            np.empty((0, 2)),
+            sci,
+            tpl,
+            3.0,
+            5.0,
+            1.6,
+            mask_ref=mask,
+        )
+        assert {tuple(r) for r in out.tolist()} == {(150.0, 50.0)}
+
 
 class TestStampRadialFwhmEmptyBins:
     """Pixelated annuli leave some radial bins empty; the crossing
