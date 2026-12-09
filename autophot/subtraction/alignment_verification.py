@@ -378,7 +378,7 @@ class AlignmentVerifier:
         output_dir.mkdir(parents=True, exist_ok=True)
         
         try:
-            from ..core.plotting_utils import apply_autophot_mplstyle, get_plot_ext
+            from ..core.plotting_utils import apply_autophot_mplstyle, get_plot_color, get_plot_ext
             apply_autophot_mplstyle()
         except Exception:
             pass
@@ -386,7 +386,7 @@ class AlignmentVerifier:
         # 1. Difference image
         diff_data = sci_data - ref_data
 
-        _cmap = plt.get_cmap('gray').copy()
+        _cmap = plt.get_cmap(get_plot_color('image_cmap')).copy()
         _cmap = _cmap.with_extremes(bad="none")
 
         # Equal-aspect image panels shrink inside cells that do not match
