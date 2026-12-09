@@ -368,7 +368,7 @@ default_input:
 
     redo_wcs: True # bool --- If True, solve/refresh WCS even if a WCS exists in the header.
     projection_type: SIP # str --- WCS projection/distortion mode: TPV (solve-field seed + SCAMP refinement) or SIP (solve-field only).
-    allow_fallback_to_existing_on_solve_fail: False # bool --- If False, require a fresh solve when redo_wcs=True (no silent fallback to original header WCS); the frame fails instead. If True, failed or rejected solves keep the input header WCS.
+    allow_fallback_to_existing_on_solve_fail: False # bool --- If False, require a fresh solve when redo_wcs=True (no unverified reuse of the original header WCS): failed or rejected solves fail the frame rather than keeping the input WCS. A keep_input_wcs_if_solved_not_better keep is still honored when the input WCS was actually measured against the fresh solve (a measured not-better keep is verification, not fallback); when the comparison could not measure the input, the fresh solve is adopted instead. If True, failed or rejected solves keep the input header WCS.
     solve_field_exe_loc: solve-field # str --- `solve-field` executable name/path (defaults to `solve-field` on PATH).
     solve_field_tweak_order: 4 # int --- solve-field SIP tweak order to use (single-value mode; ignored if solve_field_tweak_orders is set).
     solve_field_tweak_orders: [4, 2, 1, 0] # list[int] --- Fallback sequence: try order 4 SIP, then order 2, order 1, and finally order 0 (linear TAN) if too few stars are matched.
@@ -380,7 +380,7 @@ default_input:
     # old distortion is NOT preserved.
     preserve_distortion_on_redo: False # bool --- If True, attempt to preserve existing non-linear distortion keywords (PV/SIP) when redoing WCS.
     compare_input_vs_solved_wcs: True # bool --- Log input-vs-solved WCS quality/parameter deltas on solve-field matched stars.
-    keep_input_wcs_if_solved_not_better: True # bool --- Keep the original input WCS when the fresh solve is not demonstrably better: worse matched-point residuals, or a degraded solve that drops the input's distortion model (e.g. TAN-only result replacing SIP/TPV input when too few stars matched for the tweak order).
+    keep_input_wcs_if_solved_not_better: True # bool --- Keep the original input WCS when the fresh solve is not demonstrably better: worse matched-point residuals, or a degraded solve that drops the input's distortion model (e.g. TAN-only result replacing SIP/TPV input when too few stars matched for the tweak order). Under allow_fallback_to_existing_on_solve_fail=False the keep applies only when the input-vs-solved comparison could measure the input WCS; an unmeasurable input is superseded by the fresh solve (its distortion model is preserved).
     trust_input_distortion_model: False # bool --- If True, keep input distortion model (PV/SIP) and solve only linear WCS terms.
     fit_wcs_from_points_max_points: 1000 # int --- Max matched points to use in the refined SIP fit.
     fit_wcs_from_points_max_match_lines: 20000 # int --- Max solve-field .match file lines to scan for matched source pairs.
