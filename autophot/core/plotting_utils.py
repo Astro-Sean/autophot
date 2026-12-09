@@ -45,6 +45,7 @@ RPTH = {
     'steel':         '#8FA9BD',  # light steel swatch (shading / error bands)
     'deep_yellow':   '#D9A020',  # shaded accent yellow, readable on white
     'sage':          '#4E857B',  # deep shade of the cool-gray family
+    'deep_sage':     '#35655E',  # darker sage swatch (pair partner for 'sage')
     'deep_red':      '#8F1D22',  # shaded red (secondary rejection/limit roles)
     'slate':         '#4E5B7A',  # desaturated navy swatch
     'deep_gray':     '#8C9B97',  # shaded cool gray (error bars, neutrals)
@@ -133,6 +134,7 @@ PLOT_COLORS = {
     'variable_label':  '#D9A020',   # Deep yellow - variable source text labels
     'fwhm_sources':    'Oranges',   # Colormap name for FWHM-scaled circles
     'epsf_aperture':   '#D9A020',   # Deep yellow - ePSF aperture / input-position circles (distinct from blue 'reference' bounds in the same figure)
+    'aperture_marker': '#4E857B',   # Sage - photometry aperture circles (vs 'fit'-coloured annulus bounds in the same figure)
     'scamp_matched':   '#4E857B',   # Sage - SCAMP matched markers
     'matched_box':     '#00CFFF',   # Cyan - matched-source boxes in subtraction_check (high contrast on gray)
     'match_label':     '#D94F4F',   # Soft red - per-source index labels on matched-source figures
@@ -146,6 +148,8 @@ PLOT_COLORS = {
     'distortion_cmap':  'inferno',  # Smoothed residual-magnitude surface in the alignment-vectors panel
     'error_bar':        '#8C9B97',  # Deep cool gray - error bars on offset plots
     'zero_line':        '#E31B23',  # RPTH red - zero reference lines on offset plots
+    'today_line':       '#C97B74',  # Soft red - "today" marker line on lightcurves
+    'background_level': '#D9A020',  # RPTH deep yellow - background-level line on cut profiles
     'median_line':      '#D9A020',  # Deep yellow - median offset lines
     'positive':         '#E31B23',  # RPTH red - positive deviation markers
     'negative':         '#005CAB',  # RPTH medium blue - negative deviation markers
@@ -231,7 +235,7 @@ def get_rpth_color(color_name):
 
 def get_marker_size(size_name):
     """Get marker size from predefined sizes."""
-    return MARKER_SIZES.get(size_name, 3)
+    return MARKER_SIZES.get(size_name, MARKER_SIZES['medium'])
 
 
 def get_line_width(width_name):
