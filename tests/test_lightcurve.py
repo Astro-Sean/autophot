@@ -946,3 +946,60 @@ def test_canonical_bands_keep_u_and_r_separate():
     assert "r" in bands and "R" in bands
     assert len([b for b in bands if b.lower() == "u"]) == 2
     assert len([b for b in bands if b.lower() == "r"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# generate_photometry_table
+# ---------------------------------------------------------------------------
+
+def test_photometry_table_carries_mag_limit_and_detection_column(tmp_path):
+    """The .dat table must always carry Mag, Limit_* and an explicit
+    Detection column; non-detection rows keep their measured forced mag."""
+    from autophot.analysis.lightcurve import generate_photometry_table
+
+    csv_path = tmp_path / "LightCurve_Output.csv"
+    pd.DataFrame(
+        {
+            "mjd": [60100.0, 60101.0, 60102.0],
+            "filter": ["g", "g", "g"],
+            "mag_psf": [18.0, 21.5, np.nan],
+            "mag_psf_err": [0.05, 0.40, np.nan],
+            "zp_psf": [25.0, 25.0, 25.0],
+            "snr_psf": [20.0, 2.5, 0.5],
+            "limiting_mag_3s2n": [21.0, 21.0, 21.0],
+            "limiting_mag_5s2n": [22.0, 22.0, 22.0],
+            "is_detection": [True, False, False],
+        }
+    ).to_csv(csv_path, index=False)
+
+    generate_photometry_table(
+        str(csv_path), method="PSF", include_color_table=False
+    )
+
+    tab = pd.read_csv(tmp_path / "LightCurve_PSF.dat", skipinitialspace=True)
+
+    assert "Detection" in tab.columns
+    det_flag = (
+        tab["Detection"]
+        .astype(str)
+        .str.strip()
+        .str.lower()
+        .map({"true": True, "false": False})
+    )
+    assert det_flag.notna().all()
+    assert set(det_flag) == {True, False}
+
+    det = tab[det_flag]
+    nd = tab[~det_flag]
+    assert len(det) == 1 and len(nd) == 2
+
+    # Every row carries the measured magnitude (non-positive flux -> blank)
+    mag = pd.to_numeric(tab["Mag"], errors="coerce")
+    assert mag[det.index[0]] == pytest.approx(18.0)
+    assert mag[nd.index[0]] == pytest.approx(21.5)
+    assert not np.isfinite(mag[nd.index[1]])
+
+    # ...and a limiting magnitude on every row, detections included
+    lim_cols = [c for c in tab.columns if c.startswith("Limit_")]
+    assert lim_cols
+    assert tab[lim_cols].notna().all().all()
