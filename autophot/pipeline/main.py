@@ -123,8 +123,8 @@ SATURATE_FITS_FALLBACK = 1e10
 AUTOPHOT_VERSION = "unknown"
 try:
     AUTOPHOT_VERSION = _pkg_version("autophot")
-except Exception:
-    pass
+except Exception as _e:
+    logging.debug("Could not resolve installed autophot version: %s", _e)
 try:
     # When running from a source checkout (clone or editable install) the
     # adjacent pyproject.toml describes the code actually executing - the
@@ -137,8 +137,8 @@ try:
             _src_version = tomllib.load(_fh).get("project", {}).get("version")
         if _src_version:
             AUTOPHOT_VERSION = str(_src_version)
-except Exception:
-    pass
+except Exception as _e:
+    logging.debug("Could not read version from pyproject.toml: %s", _e)
 
 # Local Modules
 from ..photometry.aperture import (
@@ -295,7 +295,8 @@ def _process_memory_gb():
         # ru_maxrss is kB on Linux, bytes on macOS.
         peak_gb = peak / 1.0e9 if sys.platform == "darwin" else peak / 1.0e6
         return peak_gb, peak_gb
-    except Exception:
+    except Exception as _e:
+        logging.debug("Could not determine process memory usage: %s", _e)
         return None
 
 
@@ -677,7 +678,8 @@ def _psf_model_enclosed_fraction(model, radius_px, target_xy=None):
     if d.ndim == 3:
         try:
             gxy = np.asarray(model.grid_xypos, dtype=float)
-        except Exception:
+        except Exception as _e:
+            logging.debug("Could not read gridded ePSF positions: %s", _e)
             return float("nan")
         if gxy.ndim != 2 or gxy.shape[0] != d.shape[0]:
             return float("nan")
@@ -912,7 +914,11 @@ def _additional_target_sfft_ban_xy(
             ra = float(target["ra"])
             dec = float(target["dec"])
             x, y = image_wcs.all_world2pix(ra, dec, wcs_origin)
-        except Exception:
+        except Exception as _e:
+            logging.debug(
+                "Skipping additional-target ban position (WCS transform failed): %s",
+                _e,
+            )
             continue
         if (
             np.isfinite(x)
@@ -1124,7 +1130,12 @@ def _write_analytic_psf_stamp(
     cutout_n = int(2 * np.ceil(6.0 * fwhm_px) + 1)
     try:
         _stamp_gain = float(resolve_gain_e_per_adu(None, input_yaml))
-    except Exception:
+    except Exception as _e:
+        logging.debug(
+            "Could not resolve gain for analytic PSF stamp; assuming "
+            "1.0 e-/ADU: %s",
+            _e,
+        )
         _stamp_gain = 1.0
     if not np.isfinite(_stamp_gain) or _stamp_gain <= 0:
         _stamp_gain = 1.0
@@ -2192,14 +2203,14 @@ def run_photometry():
         from ..analysis.limits import _flux_for_mag_cached
 
         _flux_for_mag_cached.cache_clear()
-    except Exception:
-        pass
+    except Exception as _e:
+        logging.debug("Could not clear limiting-magnitude flux cache: %s", _e)
     try:
         from .background import _disk_structuring_element
 
         _disk_structuring_element.cache_clear()
-    except Exception:
-        pass
+    except Exception as _e:
+        logging.debug("Could not clear background-element cache: %s", _e)
 
     # Require at least one target identifier.
     target_name = input_yaml.get("target_name")
@@ -2217,6 +2228,12 @@ def run_photometry():
         )
 
     try:
+        # None = the template-subtraction section was never reached (early
+        # exit or an exception path that skipped it); the section itself
+        # sets True/False.  Bound here so later code can read the flag
+        # unconditionally instead of probing locals()/globals().
+        PreformSubtraction = None
+
         #  Set Up Working Directory and Output
         # Resolve all working roots to absolute up front: fits_dir,
         # science_file, and the wdir scratch root can be relative when main
@@ -2342,8 +2359,10 @@ def run_photometry():
                                 _shutil_for_clean.rmtree(_f)
                             else:
                                 os.remove(_f)
-                        except Exception:
-                            pass
+                        except Exception as _e:
+                            logging.debug(
+                                "Could not remove stale path %s: %s", _f, _e
+                            )
 
         #  Set Up Logging
         # Close and remove existing handlers to avoid duplicate log output.
@@ -2528,8 +2547,10 @@ def run_photometry():
                     from ..core.functions import invalidate_fits_cache
 
                     invalidate_fits_cache(fpath)
-                except Exception:
-                    pass
+                except Exception as _e:
+                    logging.debug(
+                        "Could not invalidate FITS cache for %s: %s", fpath, _e
+                    )
             except Exception as e:
                 logging.debug("Could not ensure template headers: %s", e)
 
@@ -3288,14 +3309,20 @@ def run_photometry():
                 time_obj.strftime("%H:%M:%S"), "%H:%M:%S"
             )
             formatted_time = time_obj.strftime("%-I%p").lower()
-        except Exception:
+        except Exception as _e:
+            logging.debug(
+                "Could not reformat observation time %r: %s", time_str, _e
+            )
             formatted_time = time_str
 
         # dd-mm-year
         try:
             date_obj = datetime.datetime.strptime(date_str, "%Y-%m-%d")
             formatted_date = date_obj.strftime("%d-%m-%Y")
-        except Exception:
+        except Exception as _e:
+            logging.debug(
+                "Could not reformat observation date %r: %s", date_str, _e
+            )
             formatted_date = date_str  # Fallback to original format if parsing fails
 
         _img_kv.append(
@@ -3955,7 +3982,11 @@ def run_photometry():
                         if imageWCS is not None
                         else get_wcs(header, silent=True)
                     )
-                except Exception:
+                except Exception as _e:
+                    logging.debug(
+                        "Could not build WCS for CR target protection: %s",
+                        _e,
+                    )
                     _cr_wcs = None
                 try:
                     _cr_tx = input_yaml.get("target_x_pix")
@@ -3973,8 +4004,11 @@ def run_photometry():
                         )
                         if np.isfinite(_cr_tx) and np.isfinite(_cr_ty):
                             _cr_protect_positions.append((float(_cr_tx), float(_cr_ty)))
-                    except Exception:
-                        pass
+                    except Exception as _e:
+                        logging.debug(
+                            "Target-position WCS projection for CR protection failed: %s",
+                            _e,
+                        )
                 if _cr_wcs is not None:
                     for _at in input_yaml.get("_additional_targets_resolved") or []:
                         try:
@@ -3983,7 +4017,11 @@ def run_photometry():
                             )
                             if np.isfinite(_ax) and np.isfinite(_ay):
                                 _cr_protect_positions.append((float(_ax), float(_ay)))
-                        except Exception:
+                        except Exception as _e:
+                            logging.debug(
+                                "Additional-target WCS projection for CR protection failed: %s",
+                                _e,
+                            )
                             continue
                 if not _cr_protect_positions:
                     logging.warning(
@@ -4303,7 +4341,10 @@ def run_photometry():
                     from .wcs import _pixel_scales_deg
 
                     pixel_scale = float(_pixel_scales_deg(imageWCS)[0]) * 3600.0
-                except Exception:
+                except Exception as _e:
+                    logging.debug(
+                        "Pixel-scale extraction from WCS failed: %s", _e
+                    )
                     pixel_scale = float("nan")
 
         # dx/dy: allowed PSF centroid wander during fitting.  Fall back when
@@ -4395,7 +4436,12 @@ def run_photometry():
                     )
                     x_pix = xy[:, 0].astype(float)
                     y_pix = xy[:, 1].astype(float)
-                except Exception:
+                except Exception as _e:
+                    logging.debug(
+                        "Bulk variable-source WCS conversion failed "
+                        "entirely; marking all positions NaN: %s",
+                        _e,
+                    )
                     x_pix = np.full(len(variable_sources), np.nan, dtype=float)
                     y_pix = np.full(len(variable_sources), np.nan, dtype=float)
                 n_failed = int(
@@ -5587,7 +5633,12 @@ def run_photometry():
         try:
             ny, nx = image.shape[0], image.shape[1]
             pixel_scale_arcsec = float(proj_plane_pixel_scales(imageWCS)[0] * 3600.0)
-        except Exception:
+        except Exception as _e:
+            logging.debug(
+                "Could not read pixel scale from WCS for crowded-field "
+                "estimate; assuming 0.3 arcsec/px: %s",
+                _e,
+            )
             pixel_scale_arcsec = 0.3
         _seeing_arcsec = (
             float(ImageFWHM) * pixel_scale_arcsec
@@ -5621,7 +5672,8 @@ def run_photometry():
         # fraction of pixels that remain as "empty" background.
         try:
             fwhm_pix = float(ImageFWHM)
-        except Exception:
+        except Exception as _e:
+            logging.debug("Could not coerce ImageFWHM to float: %s", _e)
             fwhm_pix = np.nan
         coverage_est = 0.0
         if np.isfinite(fwhm_pix) and fwhm_pix > 0 and ny > 0 and nx > 0:
@@ -5667,7 +5719,10 @@ def run_photometry():
                     pixfrac_hi = float(
                         np.mean(_cm_finite > _cm_med + 5.0 * _cm_std)
                     )
-        except Exception:
+        except Exception as _e:
+            logging.debug(
+                "Background pixel-fraction estimate failed; using 0.0: %s", _e
+            )
             pixfrac_hi = 0.0
         crowded_pixfrac_min = float(
             input_yaml["photometry"].get("crowded_pixfrac_min", 0.06)
@@ -6533,6 +6588,8 @@ def run_photometry():
                 )
         except Exception as _e:
             logging.debug("FWHM vs inst_mag plot failed: %s", _e)
+            if "_fig" in locals():
+                plt.close(_fig)
 
         # =============================================================================
         # Supplement PSF pool from catalog AND detection-table sources
@@ -7311,7 +7368,12 @@ def run_photometry():
                     _an_fwhm = max(1.0, _an_fwhm)
                     try:
                         _an_gain = float(resolve_gain_e_per_adu(None, input_yaml))
-                    except Exception:
+                    except Exception as _e:
+                        logging.debug(
+                            "Could not resolve gain for analytic-PSF noise "
+                            "model; assuming 1.0 e-/ADU: %s",
+                            _e,
+                        )
                         _an_gain = 1.0
                     if not np.isfinite(_an_gain) or _an_gain <= 0:
                         _an_gain = 1.0
@@ -7649,7 +7711,12 @@ def run_photometry():
             use_custom_throughputs = (
                 bool(curve_map_cfg) and resolved_use_catalog == "custom"
             )
-        except Exception:
+        except Exception as _e:
+            logging.debug(
+                "Could not resolve transmission-curve config; disabling "
+                "custom throughputs: %s",
+                _e,
+            )
             use_custom_throughputs = False
 
         photo_cfg = input_yaml.get("photometry", {})
@@ -7911,7 +7978,13 @@ def run_photometry():
                         xpix_list.append(xpix[0])
                         ypix_list.append(ypix[0])
                         valid_indices.append(i)
-                    except Exception:
+                    except Exception as _e:
+                        logging.debug(
+                            "Variable-source WCS transform failed for source "
+                            "%d; dropping it: %s",
+                            i,
+                            _e,
+                        )
                         continue
                 if len(valid_indices) > 0:
                     variable_sources = variable_sources.iloc[valid_indices].copy()
@@ -8477,7 +8550,12 @@ def run_photometry():
                         if "y_coord" in members.columns
                         else members["y_pix"].median()
                     )
-                except Exception:
+                except Exception as _e:
+                    logging.debug(
+                        "Could not compute group centre for merged-source "
+                        "members; skipping group: %s",
+                        _e,
+                    )
                     continue
                 # Odd box from FWHM; minimum 7 to have enough pixels for a fit.
                 box = max(int(np.ceil(ImageFWHM)) * 2 + 1, 7)
@@ -8520,8 +8598,13 @@ def run_photometry():
                         merged_sources.at[label, "y_pix"] = float(y_c[0])
                         centroid_adjusted += 1
                         continue
-                except Exception:
-                    pass
+                except Exception as _e:
+                    logging.debug(
+                        "Primary centroid pass failed for cluster %s; "
+                        "retrying with centroid_com: %s",
+                        label,
+                        _e,
+                    )
                 try:
                     x_c, y_c = centroid_sources(
                         image,
@@ -8536,8 +8619,14 @@ def run_photometry():
                         merged_sources.at[label, "y_pix"] = float(y_c[0])
                         centroid_adjusted += 1
                         continue
-                except Exception:
+                except Exception as _e:
                     # Centroiding failed: keep the aggregated coordinates.
+                    logging.debug(
+                        "Centroiding failed for cluster %s; keeping "
+                        "aggregated coordinates: %s",
+                        label,
+                        _e,
+                    )
                     continue
 
             if centroid_adjusted:
@@ -9532,7 +9621,12 @@ def run_photometry():
                                         )
                                         _keep_mask[_finite_new] = _dedup_dist > 1.0
                                     _new_sources = _new_sources[_keep_mask]
-                                except Exception:
+                                except Exception as _e:
+                                    logging.debug(
+                                        "NaN-flux source dedup failed; "
+                                        "keeping unfiltered source set: %s",
+                                        _e,
+                                    )
                                     _new_sources = _nan_flux_sources
                             if _n_center_nan > 0:
                                 logging.info(
@@ -10780,7 +10874,12 @@ def run_photometry():
                                 )
                             else:
                                 df_zogy_template = tz[["x_pix", "y_pix"]].copy()
-                        except Exception:
+                        except Exception as _e:
+                            logging.debug(
+                                "Could not extract ZOGY template source "
+                                "positions; reusing science positions: %s",
+                                _e,
+                            )
                             df_zogy_template = df_zogy_science.copy()
                     else:
                         df_zogy_science = None
@@ -10883,8 +10982,12 @@ def run_photometry():
                                 _ban_list.extend(
                                     _vxy[np.isfinite(_vxy).all(axis=1)].tolist()
                                 )
-                            except Exception:
-                                pass
+                            except Exception as _e:
+                                logging.debug(
+                                    "Variable-source ban positions could not "
+                                    "be projected; skipping them: %s",
+                                    _e,
+                                )
                         _ban_xy = (
                             np.asarray(_ban_list, dtype=float).reshape(-1, 2)
                             if _ban_list
@@ -10915,8 +11018,13 @@ def run_photometry():
                                     _tpl_bad_mask |= ~np.isfinite(_tpl_wt_supp) | (
                                         _tpl_wt_supp <= 0
                                     )
-                            except Exception:
-                                pass
+                            except Exception as _e:
+                                logging.debug(
+                                    "Could not read template weight map %s; "
+                                    "skipping weight-based masking: %s",
+                                    template_weight_path,
+                                    _e,
+                                )
                         _supp_xy = _sparse_prior_supplement(
                             CatalogPriorsPool,
                             _ms_xy,
@@ -11531,7 +11639,12 @@ def run_photometry():
                     if _defects_stamp_radius <= 0:
                         try:
                             _kh = int(_ker_hw) if "_ker_hw" in dir() and _ker_hw else 0
-                        except Exception:
+                        except Exception as _e:
+                            logging.debug(
+                                "Could not read kernel half-width for "
+                                "defects stamp radius; using 0: %s",
+                                _e,
+                            )
                             _kh = 0
                         _defects_stamp_radius = max(_kh, int(2 * ImageFWHM))
                     _defects_max_frac = float(
@@ -11858,7 +11971,12 @@ def run_photometry():
                                 _self_sub = True
                         except (OSError, AttributeError):
                             pass
-                except Exception:
+                except Exception as _e:
+                    logging.debug(
+                        "Self-subtraction guard check failed; proceeding "
+                        "without it: %s",
+                        _e,
+                    )
                     _self_sub = False
                 if _self_sub:
                     logging.warning(
@@ -11928,8 +12046,13 @@ def run_photometry():
                             ):
                                 _sfft_used = pd.read_csv(sfft_matched_sources)
                                 _n_match = int(len(_sfft_used.dropna(how="all")))
-                        except Exception:
-                            pass
+                        except Exception as _e:
+                            logging.debug(
+                                "Could not read SFFT matched-sources file %s "
+                                "for stage summary: %s",
+                                sfft_matched_sources,
+                                _e,
+                            )
                         # Report the direction actually applied: the ZOGY
                         # branch can override the configured forceconv when
                         # it would require a deconvolving kernel.
@@ -11938,8 +12061,12 @@ def run_photometry():
                             _convd_hdr = str(get_header(fpath).get("CONVD", "")).strip()
                             if _convd_hdr:
                                 _convd_rep = _convd_hdr
-                        except Exception:
-                            pass
+                        except Exception as _e:
+                            logging.debug(
+                                "Could not read CONVD header for stage "
+                                "summary: %s",
+                                _e,
+                            )
                         end_stage(
                             "%s subtraction (forceconv=%s, kernel=%s); "
                             "matched %d sources; diff med %.2f, std %.2f ADU; "
@@ -13037,6 +13164,8 @@ def run_photometry():
                                         logging.debug(
                                             "PSF convolution plot failed: %s", _pe
                                         )
+                                        if "_fig" in locals():
+                                            plt.close(_fig)
                                 else:
                                     logging.warning(
                                         "SFFT per-cell kernel realization "
@@ -13051,9 +13180,10 @@ def run_photometry():
                                 # The SFFT kernel operates in native
                                 # (un-oversampled) pixel space while the ePSF
                                 # may be oversampled.  convolve_epsf_with_kernel
-                                # resamples to the native grid via the exact
-                                # ePSF grid mapping (no zoom stretch), convolves,
-                                # and maps back to the original oversampled grid.
+                                # applies the kernel to every oversampled phase
+                                # at once (each native-pixel tap shifts by a
+                                # whole sampling period on the ePSF grid), so
+                                # the stamp is never resampled.
                                 from ..photometry.psf import convolve_epsf_with_kernel
 
                                 (
@@ -13061,22 +13191,6 @@ def run_photometry():
                                     _epsf_native,
                                     _epsf_conv_native,
                                 ) = convolve_epsf_with_kernel(epsf_model, _ker_2d)
-                                # Carry the held-out validation scatter (if
-                                # the science build measured one) onto the
-                                # convolved model so the flux-error floor
-                                # still applies on the difference image.
-                                _ho_sc = getattr(
-                                    epsf_model,
-                                    "_autophot_holdout_flux_scatter",
-                                    None,
-                                )
-                                if _ho_sc is not None:
-                                    try:
-                                        _epsf_conv_model._autophot_holdout_flux_scatter = (
-                                            _ho_sc
-                                        )
-                                    except Exception:
-                                        pass
                                 epsf_model = _epsf_conv_model
                                 # Record where the kernel was realised: on a
                                 # spatially-varying SFFT kernel the convolved
@@ -13086,8 +13200,12 @@ def run_photometry():
                                         float(bg_target_x_pix),
                                         float(bg_target_y_pix),
                                     )
-                                except Exception:
-                                    pass
+                                except Exception as _e:
+                                    logging.debug(
+                                        "Could not record SFFT kernel "
+                                        "realization position on ePSF: %s",
+                                        _e,
+                                    )
                                 logging.info(
                                     "ePSF convolved with SFFT kernel (KerHW=%d px, order=%d): "
                                     "PSF model now matches difference-image PSF (FWHM=%.2f px).",
@@ -13268,6 +13386,8 @@ def run_photometry():
                                     logging.debug(
                                         "PSF convolution plot failed: %s", _pe
                                     )
+                                    if "_fig" in locals():
+                                        plt.close(_fig)
                             else:
                                 logging.warning(
                                     "SFFT kernel realization failed (shape %s, expected %dx%d); "
@@ -13329,18 +13449,6 @@ def run_photometry():
                                     ) = convolve_epsf_with_kernel(
                                         epsf_model, _gauss_kernel.array
                                     )
-                                _ho_sc = getattr(
-                                    epsf_model,
-                                    "_autophot_holdout_flux_scatter",
-                                    None,
-                                )
-                                if _ho_sc is not None:
-                                    try:
-                                        _epsf_conv_model._autophot_holdout_flux_scatter = (
-                                            _ho_sc
-                                        )
-                                    except Exception:
-                                        pass
                                 epsf_model = _epsf_conv_model
                                 logging.info(
                                     "ePSF convolved with Gaussian kernel (sigma=%.2f px, "
@@ -13522,7 +13630,12 @@ def run_photometry():
             from photutils.psf import GriddedPSFModel as _GPM_re
 
             _epsf_is_gridded = isinstance(epsf_model, _GPM_re)
-        except Exception:
+        except Exception as _e:
+            logging.debug(
+                "GriddedPSFModel check failed; treating ePSF as "
+                "non-gridded: %s",
+                _e,
+            )
             _epsf_is_gridded = False
         if _epsf_is_gridded and _forceconv_diff == "SCI":
             logging.info(
@@ -13677,6 +13790,8 @@ def run_photometry():
                             )
                         except Exception as _pe_re:
                             logging.debug("PSF re-convolution plot failed: %s", _pe_re)
+                            if "_fig_r" in locals():
+                                plt.close(_fig_r)
                 except Exception as _e:
                     logging.debug(
                         "Re-realization of SFFT kernel at target position failed: %s "
@@ -13829,8 +13944,10 @@ def run_photometry():
                             save_path=str(save_png),
                             title=f"LPI target background infill: {base0}",
                         )
-                except Exception:
-                    pass
+                except Exception as _e:
+                    logging.debug(
+                        "LPI background-infill diagnostic plot failed: %s", _e
+                    )
 
                 # Convert per-pixel predicted background scatter (in image units)
                 # into an additional flux uncertainty term inside the transient
@@ -13866,7 +13983,12 @@ def run_photometry():
                             and _lpi_gain > 0
                         ):
                             lpi_extra_flux_err = extra_counts_err * _lpi_gain / exptime
-                except Exception:
+                except Exception as _e:
+                    logging.debug(
+                        "LPI extra flux-error term could not be computed; "
+                        "leaving as NaN: %s",
+                        _e,
+                    )
                     lpi_extra_flux_err = np.nan
 
                 logging.info(
@@ -13905,8 +14027,12 @@ def run_photometry():
                 if "background" not in input_yaml or input_yaml["background"] is None:
                     input_yaml["background"] = {}
                 input_yaml["background"]["local_nonnegative_target_offset"] = False
-            except Exception:
-                pass
+            except Exception as _e:
+                logging.debug(
+                    "Could not set local_nonnegative_target_offset on the "
+                    "background config: %s",
+                    _e,
+                )
             bg_remover = BackgroundSubtractor(input_yaml)
             # Reuse the diff-image RMS map already corrected by VSCALE and
             # the kernel-noise factor; recomputing it here runs a full-image
@@ -13931,7 +14057,12 @@ def run_photometry():
             try:
                 local_cutout_nonneg_lift = float(nn_meta.get("lift", 0.0) or 0.0)
                 local_cutout_box = nn_meta.get("box")
-            except Exception:
+            except Exception as _e:
+                logging.debug(
+                    "Could not read nonneg-lift metadata; assuming no "
+                    "lift: %s",
+                    _e,
+                )
                 local_cutout_nonneg_lift = 0.0
                 local_cutout_box = None
         # remove_local_surface signature:
@@ -13961,7 +14092,14 @@ def run_photometry():
                         _at_x, _at_y = imageWCS.all_world2pix(
                             _at_ra, _at_dec, wcs_origin
                         )
-                    except Exception:
+                    except Exception as _e:
+                        logging.debug(
+                            "WCS transform failed for additional target at "
+                            "(%.6f, %.6f): %s",
+                            _at_ra,
+                            _at_dec,
+                            _e,
+                        )
                         _at_x, _at_y = np.nan, np.nan
                     _in_img = (
                         np.isfinite(_at_x)
@@ -14045,7 +14183,12 @@ def run_photometry():
                                 stars=None,
                                 phot_cfg=phot_cfg,
                             )
-                        except Exception:
+                        except Exception as _e:
+                            logging.debug(
+                                "Analytic residual-model build failed; "
+                                "skipping residual subtraction: %s",
+                                _e,
+                            )
                             _resid_model = None
                     try:
                         _txy = imageWCS.all_world2pix(
@@ -14053,7 +14196,12 @@ def run_photometry():
                             float(input_yaml["target_dec"]),
                             wcs_origin,
                         )
-                    except Exception:
+                    except Exception as _e:
+                        logging.debug(
+                            "Target WCS transform for enclosed-fraction "
+                            "diagnostic failed: %s",
+                            _e,
+                        )
                         _txy = None
                     _frac_d = (
                         _psf_model_enclosed_fraction(
@@ -14215,7 +14363,12 @@ def run_photometry():
                     )
                 cutout_target_x = float(bg_target_x_pix) - float(x0b)
                 cutout_target_y = float(bg_target_y_pix) - float(y0b)
-            except Exception:
+            except Exception as _e:
+                logging.debug(
+                    "Target cutout extraction for background infill "
+                    "failed; skipping: %s",
+                    _e,
+                )
                 target_cutout = None
                 target_cutout_rms = None
                 target_cutout_mask = None
@@ -14601,13 +14754,23 @@ def run_photometry():
                     try:
                         if np.isfinite(float(zeropoint)):
                             _zp_h = float(zeropoint)
-                    except Exception:
-                        pass
+                    except Exception as _e:
+                        logging.debug(
+                            "Could not parse zeropoint for GALFIT host "
+                            "model; using %.1f: %s",
+                            _zp_h,
+                            _e,
+                        )
                     try:
                         _pixel_scale_h = float(pixel_scale)
                         if not np.isfinite(_pixel_scale_h) or _pixel_scale_h <= 0:
                             _pixel_scale_h = 1.0
-                    except Exception:
+                    except Exception as _e:
+                        logging.debug(
+                            "Could not parse pixel scale for GALFIT host "
+                            "model; using 1.0 arcsec/px: %s",
+                            _e,
+                        )
                         _pixel_scale_h = 1.0
                     if _gm is None:
                         # No detected host component near the target:
@@ -14910,8 +15073,13 @@ def run_photometry():
                     input_yaml["photometry"]["enforce_nonnegative_local_background"] = (
                         bool(_old_enforce_nn)
                     )
-                except Exception:
-                    pass
+                except Exception as _e:
+                    logging.debug(
+                        "Could not restore "
+                        "enforce_nonnegative_local_background; config left "
+                        "overridden: %s",
+                        _e,
+                    )
         if np.isfinite(lpi_extra_flux_err) and "flux_AP_err" in TargetPosition.columns:
             try:
                 old = float(TargetPosition["flux_AP_err"].iloc[0])
@@ -14952,8 +15120,12 @@ def run_photometry():
                                 TargetPosition.loc[
                                     TargetPosition.index[0], _lpi_inst_err_col
                                 ] = float(2.5 / np.log(10.0) / _lpi_snr)
-            except Exception:
-                pass
+            except Exception as _e:
+                logging.debug(
+                    "LPI flux-error update failed; keeping pipeline "
+                    "error: %s",
+                    _e,
+                )
         prelim_threshold = TargetPosition["threshold"].iloc[0]
         # Explicit forced-photometry mode: every target position is held at
         # the catalog coordinate.  The default adaptive mode only holds a
@@ -15107,7 +15279,12 @@ def run_photometry():
                     _src_for_null.columns
                 ):
                     _null_excl = _src_for_null[["x_pix", "y_pix"]].to_numpy(dtype=float)
-            except Exception:
+            except Exception as _e:
+                logging.debug(
+                    "Could not build exclusion positions for the null "
+                    "annulus; disabling them: %s",
+                    _e,
+                )
                 _null_excl = None
 
             # -----------------------------------------------------------------
@@ -15542,7 +15719,12 @@ def run_photometry():
                     aper_rad_pix = aper_size_fwhm * float(ImageFWHM)
                 aper_rad_pix = float(aper_rad_pix)
                 header["APER"] = aper_rad_pix
-            except Exception:
+            except Exception as _e:
+                logging.debug(
+                    "Could not resolve aperture radius for APER header; "
+                    "using 1.7 x FWHM: %s",
+                    _e,
+                )
                 aper_rad_pix = float(1.7) * float(ImageFWHM)
             makePlots = Plot(input_yaml=input_yaml)
             weight_map_sci = None
@@ -15735,7 +15917,10 @@ def run_photometry():
                 sigma=ImageFWHM / 2.335,
             )
             target_fwhm_gauss = float(gaussian_fits.get("fwhmx", np.nan))
-        except Exception:
+        except Exception as _e:
+            logging.debug(
+                "Gaussian FWHM fit at the target position failed: %s", _e
+            )
             target_fwhm_gauss = np.nan
 
         if np.isfinite(target_fwhm_gauss) and target_fwhm_gauss > 0:
@@ -15766,8 +15951,10 @@ def run_photometry():
                     target_snr_psf = float(np.abs(_f) / _fe)
             if np.isfinite(target_snr_psf) and target_snr_psf < 3.0:
                 target_fwhm = np.nan
-        except Exception:
-            pass
+        except Exception as _e:
+            logging.debug(
+                "Target S/N gate for FWHM reporting failed: %s", _e
+            )
 
         #  Position Offset Analysis
         target_coords = SkyCoord(
@@ -15837,7 +16024,10 @@ def run_photometry():
                         else 1.0
                     ),
                 )
-        except Exception:
+        except Exception as _e:
+            logging.debug(
+                "Aperture beta correction at the target failed: %s", _e
+            )
             target_beta = np.nan
 
         # Collect target diagnostics into a single key/value block so the
@@ -16870,14 +17060,26 @@ def run_photometry():
                             if raw_initial_guess is None
                             else float(raw_initial_guess)
                         )
-                    except Exception:
+                    except Exception as _e:
+                        logging.debug(
+                            "Could not parse limiting_magnitude.initial_guess "
+                            "(%r); using NaN: %s",
+                            raw_initial_guess,
+                            _e,
+                        )
                         initial_guess = np.nan
                     try:
                         beta_sigma = float(
                             flux_upper_limit(n=3.0, sigma=1.0, beta_p=float(beta_limit))
                         )
                         beta_sigma_str = f"{beta_sigma:.2f}"
-                    except Exception:
+                    except Exception as _e:
+                        logging.debug(
+                            "Could not convert beta_limit=%r to a sigma "
+                            "equivalent: %s",
+                            beta_limit,
+                            _e,
+                        )
                         beta_sigma_str = "unknown"
                     logging.info(
                         "Limiting mag config:\tbeta_limit=%g (~%s sigma), "
@@ -16973,13 +17175,24 @@ def run_photometry():
                             bool(do_aperture_ONLY),
                             _lim_inverted,
                         )
-                    except Exception:
+                    except Exception as _e:
+                        logging.debug(
+                            "_decide_detection failed for the limit-"
+                            "injection target check; falling back to the "
+                            "S/N comparison: %s",
+                            _e,
+                        )
                         try:
                             _lim_target_nondet = bool(
                                 np.isfinite(snr_val)
                                 and float(snr_val) < float(detection_snr_limit)
                             )
-                        except Exception:
+                        except Exception as _e2:
+                            logging.debug(
+                                "S/N fallback for the limit-injection "
+                                "target check also failed: %s",
+                                _e2,
+                            )
                             _lim_target_nondet = None
                     # Method-matched measured flux at the target pixel
                     # (e-/s): the residual the target-stream depth must add
@@ -17022,7 +17235,12 @@ def run_photometry():
                                     _lim_target_flux_err = float(
                                         TargetPosition.at[idx, "flux_AP_err"]
                                     )
-                        except Exception:
+                        except Exception as _e:
+                            logging.debug(
+                                "Could not read method-matched target flux "
+                                "for the limit residual: %s",
+                                _e,
+                            )
                             _lim_target_flux = np.nan
                             _lim_target_flux_err = np.nan
                     _lim_target_snr = float(snr_val) if np.isfinite(snr_val) else np.nan
@@ -17042,7 +17260,13 @@ def run_photometry():
                                     "with analytic Moffat PSF (FWHM=%.2f px).",
                                     float(input_yaml.get("fwhm", 3.0)),
                                 )
-                        except Exception:
+                        except Exception as _e:
+                            logging.debug(
+                                "Could not prepare ePSF model for "
+                                "injection; analytic PSF fallback may "
+                                "apply: %s",
+                                _e,
+                            )
                             epsf_for_injection = None
                     if epsf_for_injection is not None:
                         # Use a zeropoint consistent with the recovery/photometry method.
@@ -17160,32 +17384,32 @@ def run_photometry():
                         # no sources, so we want to inject in those regions too.
                         # PreformSubtraction is the authoritative flag: it is
                         # True only while `image`/`fpath` hold the difference
-                        # product (reset to False on the zero-image fallback).
-                        # The filename check remains as a fallback for any
-                        # path where subtraction ran without the flag in scope
-                        # (e.g. a user-supplied difference image), but a file
-                        # merely named diff_* without the flag does NOT flip
-                        # the mask policy on its own.
-                        if "PreformSubtraction" in locals() or "PreformSubtraction" in globals():
-                            is_diff_image = bool(
-                                locals().get("PreformSubtraction",
-                                             globals().get("PreformSubtraction", False))
-                            )
-                            if not is_diff_image and "diff_" in os.path.basename(str(fpath)):
-                                logging.debug(
-                                    "Limiting magnitude: filename suggests a "
-                                    "difference image but PreformSubtraction "
-                                    "is False; treating as a science frame."
-                                )
-                        else:
+                        # product (reset to False on the zero-image fallback),
+                        # and None when the subtraction section never ran.
+                        # The filename check remains as a fallback for that
+                        # None case (e.g. a user-supplied difference image),
+                        # but a file merely named diff_* while the flag is
+                        # False does NOT flip the mask policy on its own.
+                        if PreformSubtraction is None:
+                            # The subtraction section never ran (early exit
+                            # or an exception path that skipped it): fall
+                            # back to the filename convention.
                             is_diff_image = "diff_" in os.path.basename(str(fpath))
                             if is_diff_image:
                                 logging.warning(
                                     "Limiting magnitude: difference image "
                                     "inferred from filename only "
-                                    "(PreformSubtraction not in scope); "
+                                    "(PreformSubtraction was never set); "
                                     "check this is really a subtraction "
                                     "product."
+                                )
+                        else:
+                            is_diff_image = bool(PreformSubtraction)
+                            if not is_diff_image and "diff_" in os.path.basename(str(fpath)):
+                                logging.debug(
+                                    "Limiting magnitude: filename suggests a "
+                                    "difference image but PreformSubtraction "
+                                    "is False; treating as a science frame."
                                 )
                         if is_diff_image:
                             # Copy at float32 precision then mask in place - avoids creating a
@@ -17242,7 +17466,13 @@ def run_photometry():
                                     "revert_target_dc_bias_for_injection", False
                                 )
                             )
-                        except Exception:
+                        except Exception as _e:
+                            logging.debug(
+                                "Could not read "
+                                "revert_target_dc_bias_for_injection; "
+                                "using False: %s",
+                                _e,
+                            )
                             revert_lift = False
                         if revert_lift:
                             try:
@@ -17276,7 +17506,13 @@ def run_photometry():
                                             float(local_cutout_nonneg_lift),
                                             str(local_cutout_box),
                                         )
-                            except Exception:
+                            except Exception as _e:
+                                logging.debug(
+                                    "DC-bias revert for the injection box "
+                                    "failed; using the measured image "
+                                    "as-is: %s",
+                                    _e,
+                                )
                                 image_for_limits = image
 
                         # Consistent with target photometry (see recovery_method auto above):
@@ -17415,8 +17651,14 @@ def run_photometry():
                                     input_yaml["photometry"][
                                         "enforce_nonnegative_local_background"
                                     ] = bool(_old_enforce_nn_lim)
-                                except Exception:
-                                    pass
+                                except Exception as _e:
+                                    logging.debug(
+                                        "Could not restore "
+                                        "enforce_nonnegative_local_background "
+                                        "after limiting-magnitude run; "
+                                        "config left overridden: %s",
+                                        _e,
+                                    )
                         # Recompute aperture beta with the same n used in injection trials
                         # (limits._injection_worker passes beta_n=3.0 into beta_aperture). Do not
                         # use photometry.detection_limit here: that is a separate pipeline gate and
@@ -17442,8 +17684,13 @@ def run_photometry():
                                         ),
                                     )
                                 )
-                            except Exception:
-                                pass
+                            except Exception as _e:
+                                logging.debug(
+                                    "Injection-consistent beta_aperture "
+                                    "recompute failed; keeping earlier "
+                                    "value: %s",
+                                    _e,
+                                )
             except Exception as e:
                 log_exception(e)
                 InjectedLimit = np.nan
@@ -17651,9 +17898,7 @@ def run_photometry():
             "limiting_inst_mag_err": (
                 float(InjectedLimitErr) if np.isfinite(InjectedLimitErr) else np.nan
             ),
-            "PreformSubtractioned": (
-                PreformSubtraction if "PreformSubtraction" in locals() else False
-            ),
+            "PreformSubtractioned": bool(PreformSubtraction),
             "etime": time.time() - start,
             # Fraction of the target measurement region (and of the
             # background annulus) excluded by the delivered target mask or
@@ -17724,7 +17969,12 @@ def run_photometry():
                 .strip()
                 .upper()
             )
-        except Exception:
+        except Exception as _e:
+            logging.debug(
+                "Could not parse limiting_magnitude.recovery_method; "
+                "using PSF: %s",
+                _e,
+            )
             _lm_rec = "PSF"
         if _lm_rec in {"AUTO", "DEFAULT", "MATCH_TRANSIENT", "MATCH_TARGET"}:
             _lm_rec = "AP" if do_aperture_ONLY else "PSF"
@@ -17778,11 +18028,13 @@ def run_photometry():
         # expect snake_case columns.
         try:
             output["snr_ap"] = float(output.get("SNR_AP", np.nan))
-        except Exception:
+        except Exception as _e:
+            logging.debug("Could not alias SNR_AP to snr_ap: %s", _e)
             output["snr_ap"] = np.nan
         try:
             output["snr_psf"] = float(output.get("SNR_PSF", np.nan))
-        except Exception:
+        except Exception as _e:
+            logging.debug("Could not alias SNR_PSF to snr_psf: %s", _e)
             output["snr_psf"] = np.nan
 
         # Update generic snr column to use the SNR from the primary photometry
@@ -17799,8 +18051,10 @@ def run_photometry():
                 output["snr"] = snr_psf
             else:
                 output["snr"] = snr_ap
-        except Exception:
-            pass
+        except Exception as _e:
+            logging.debug(
+                "Could not select the primary S/N column: %s", _e
+            )
 
         # --- Extract flux values BEFORE detection flag computation ---
         # The detection flag below needs flux_psf, flux_ap, and reduced_chi2;
@@ -17846,8 +18100,11 @@ def run_photometry():
             ):
                 if _pcol in TargetPosition.columns:
                     output[_pcol] = float(TargetPosition.at[idx, _pcol])
-        except Exception:
-            pass
+        except Exception as _e:
+            logging.debug(
+                "Could not copy matched-filter map provenance columns: %s",
+                _e,
+            )
 
         # Empirical uncertainty-calibration diagnostics (NaN / False when the
         # injection sample was too small or the factor fell outside the clip).
@@ -18140,8 +18397,10 @@ def run_photometry():
                     output["fwhm_psf_inverted"] = float(
                         TargetPosition.at[idx, "fwhm_psf_inverted"]
                     )
-        except Exception:
-            pass
+        except Exception as _e:
+            logging.debug(
+                "Could not copy inverted-fit provenance columns: %s", _e
+            )
 
         output.update(
             {
@@ -18172,7 +18431,10 @@ def run_photometry():
                 output["flux_scale_discrep_pct"] = (
                     _fscal_disc if np.isfinite(_fscal_disc) else np.nan
                 )
-            except Exception:
+            except Exception as _e:
+                logging.debug(
+                    "Could not read FSCAL_DISC header: %s", _e
+                )
                 output["flux_scale_discrep_pct"] = np.nan
         else:
             output["flux_scale_discrep_pct"] = np.nan
@@ -18218,7 +18480,10 @@ def run_photometry():
                 output["sub_tgt_ban_ok"] = (
                     bool(_tok) if _tok is not None else np.nan
                 )
-            except Exception:
+            except Exception as _e:
+                logging.debug(
+                    "Could not read TGTBANOK header: %s", _e
+                )
                 output["sub_tgt_ban_ok"] = np.nan
         else:
             for _col, _card in _tgt_sub_cards:
@@ -18270,7 +18535,12 @@ def run_photometry():
                 output["alignment_n_matches"] = (
                     int(_alig_nm) if _alig_nm is not None else None
                 )
-            except Exception:
+            except Exception as _e:
+                logging.debug(
+                    "Could not read subtraction-alignment quality "
+                    "headers: %s",
+                    _e,
+                )
                 output["alignment_rms_px"] = np.nan
                 output["alignment_med_offset_px"] = np.nan
                 output["alignment_p90_px"] = np.nan
@@ -18358,7 +18628,10 @@ def run_photometry():
             output["color_index"] = f"{_c1}-{_c2}" if _c1 and _c2 else ""
             output["color_ref"] = float(_ct_info.get("median_color", np.nan))
             output["has_color_term"] = bool(_ct_info.get("has_color_term", False))
-        except Exception:
+        except Exception as _e:
+            logging.debug(
+                "Could not record color-term provenance columns: %s", _e
+            )
             output["color_index"] = ""
             output["color_ref"] = np.nan
             output["has_color_term"] = False
@@ -18451,7 +18724,12 @@ def run_photometry():
                     if np.isfinite(_lim_inst_err) and np.isfinite(zp_err_sel)
                     else np.nan
                 )
-        except Exception:
+        except Exception as _e:
+            logging.debug(
+                "Apparent limiting magnitude could not be derived; "
+                "leaving NaN: %s",
+                _e,
+            )
             output["limiting_mag"] = np.nan
             output["limiting_mag_err"] = np.nan
 
@@ -18521,7 +18799,10 @@ def run_photometry():
                     output["limit_consistent"] = True
             else:
                 output["limit_consistent"] = True
-        except Exception:
+        except Exception as _e:
+            logging.debug(
+                "Limiting-magnitude consistency check failed: %s", _e
+            )
             output["limit_consistent"] = np.nan
 
         # Unified per-epoch quality bitmask (core/quality_flags.py): the
@@ -18565,8 +18846,12 @@ def run_photometry():
         ):
             try:
                 _dep_vers.append(f"{_dist}={_pkg_version(_dist)}")
-            except Exception:
-                pass
+            except Exception as _e:
+                logging.debug(
+                    "Could not resolve %s version for provenance: %s",
+                    _dist,
+                    _e,
+                )
         output["versions"] = "; ".join([f"autophot={AUTOPHOT_VERSION}"] + _dep_vers)
 
         # Compound-degradation verdict: quality_flags counts the failure
@@ -18759,11 +19044,7 @@ def run_photometry():
                         if np.isfinite(InjectedLimitErr)
                         else np.nan
                     ),
-                    "PreformSubtractioned": (
-                        PreformSubtraction
-                        if "PreformSubtraction" in locals()
-                        else False
-                    ),
+                    "PreformSubtractioned": bool(PreformSubtraction),
                     "etime": time.time() - start,
                     "mag_ap": np.nan,
                     "mag_ap_err": np.nan,
@@ -19065,7 +19346,13 @@ def run_photometry():
                         )
                         _at_out["epoch_verdict"] = _at_verdict
                         _at_out["degradation_count"] = _at_deg
-                    except Exception:
+                    except Exception as _e:
+                        logging.debug(
+                            "epoch_verdict computation failed for "
+                            "additional target %s: %s",
+                            _at_name,
+                            _e,
+                        )
                         _at_out["epoch_verdict"] = "unknown"
                         _at_out["degradation_count"] = np.nan
                 else:
