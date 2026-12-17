@@ -26,7 +26,9 @@ from photutils.psf import GriddedPSFModel, ImagePSF
 import autophot.photometry.psf as psf_mod
 from autophot.photometry.psf import (
     PSF,
+    convolve_epsf_with_kernel,
     convolve_gridded_epsf_with_kernel,
+    convolve_psf_stamp,
     epsf_at_position,
 )
 
@@ -90,6 +92,7 @@ class TestEpsfAtPosition:
 class TestConvolveGridded:
     def test_delta_kernel_identity(self):
         g = _make_gridded(n=2)
+        g._autophot_holdout_flux_scatter = 0.04
         k = np.zeros((5, 5))
         k[2, 2] = 1.0
         out, nat_in, nat_out = convolve_gridded_epsf_with_kernel(
@@ -97,6 +100,11 @@ class TestConvolveGridded:
         )
         assert isinstance(out, GriddedPSFModel)
         assert out.data.shape == g.data.shape
+        # the held-out scatter follows the convolved grid and any
+        # localized model derived from it
+        assert out._autophot_holdout_flux_scatter == pytest.approx(0.04)
+        loc = epsf_at_position(out, 50.0, 50.0)
+        assert loc._autophot_holdout_flux_scatter == pytest.approx(0.04)
         # delta kernel: convolved ~= original per cell
         for i in range(4):
             assert np.allclose(
@@ -121,6 +129,53 @@ class TestConvolveGridded:
         g = _make_gridded(n=2)
         with pytest.raises(ValueError):
             convolve_gridded_epsf_with_kernel(g, [np.eye(3)] * 3)
+
+
+@pytest.mark.parametrize("ky,kx", [(1, 1), (3, 3), (4, 4), (2, 4)])
+def test_preserve_phases(ky, kx):
+    y, x = np.mgrid[-10 * ky : 10 * ky + 1, -10 * kx : 10 * kx + 1]
+    a = np.exp(
+        -((y / ky) ** 2 + (x / kx) ** 2) / (2 * (1.5 / 2.35482) ** 2)
+    )
+    a *= ky * kx / a.sum()
+    p = ImagePSF(a, oversampling=(ky, kx))
+    p._autophot_holdout_flux_scatter = 0.04
+    q, _, _ = convolve_epsf_with_kernel(p, [[1.0]])
+    np.testing.assert_allclose(q.data, a, atol=1e-12, rtol=0)
+    assert q._autophot_holdout_flux_scatter == pytest.approx(0.04)
+    kernel = np.array([[0.0, -0.1, 0.0], [0.0, 0.8, 0.3], [0.0, 0.0, 0.0]])
+    expected = (
+        0.8 * a + 0.3 * np.roll(a, kx, axis=1) - 0.1 * np.roll(a, -ky, axis=0)
+    )
+    np.testing.assert_allclose(
+        convolve_psf_stamp(a, kernel, (ky, kx)), expected, atol=1e-12, rtol=0
+    )
+
+
+def test_convolve_psf_stamp_nan_inputs_raise():
+    stamp = _gauss_stamp(size=11)
+    bad_stamp = stamp.copy()
+    bad_stamp[4, 4] = np.nan
+    with pytest.raises(ValueError):
+        convolve_psf_stamp(bad_stamp, np.eye(3), 1)
+    bad_kernel = np.eye(3)
+    bad_kernel[1, 1] = np.nan
+    with pytest.raises(ValueError):
+        convolve_psf_stamp(stamp, bad_kernel, 1)
+
+
+def test_convolve_psf_stamp_zero_kernel_raises():
+    # an all-zero kernel leaves no positive convolved flux
+    with pytest.raises(ValueError):
+        convolve_psf_stamp(_gauss_stamp(size=11), np.zeros((3, 3)), 1)
+    # an empty kernel is rejected outright
+    with pytest.raises(ValueError):
+        convolve_psf_stamp(_gauss_stamp(size=11), np.zeros((0, 0)), 1)
+
+
+def test_convolve_psf_stamp_even_kernel_raises():
+    with pytest.raises(ValueError):
+        convolve_psf_stamp(_gauss_stamp(size=11), np.ones((4, 4)), 1)
 
 
 # ---------------------------------------------------------------------------
