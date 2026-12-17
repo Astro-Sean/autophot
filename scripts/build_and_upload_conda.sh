@@ -1055,10 +1055,31 @@ remove_stale_autophot_code
 
 # -----------------------------------------------------------------------------
 # Commit and push the release changes: README citation refresh, version bump,
-# requirements sync, and the notebook's tested package version. Warn-only: a
-# git failure must not fail a build that already uploaded successfully.
+# requirements sync, the refreshed example-notebook outputs, and the
+# notebook's tested package version. Warn-only: a git failure must not fail a
+# build that already uploaded successfully.
 # -----------------------------------------------------------------------------
 if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  # Refresh the committed example-notebook outputs (plots, printed results)
+  # so the pushed notebook shows this release.  The dataset test above
+  # already executed the notebook against the installed package on a copy;
+  # this re-executes it in the repo with the release environment (the env
+  # the script runs in, which must have nbconvert and the pipeline
+  # binaries on PATH).  Warn-only: a refresh failure must not fail a build
+  # that already uploaded successfully.
+  if [[ "${SKIP_DATASET_TEST}" -ne 1 && -d "${REPO_ROOT}/examples/example_data" ]]; then
+    log "Refreshing the example notebook outputs for ${SELECTED_VERSION} (takes a few minutes)..."
+    NB_OUTPUT="$(mktemp)"
+    if (cd "${REPO_ROOT}/examples" && \
+        python -m nbconvert --to notebook --execute --inplace run_autophot.ipynb \
+        ) >"${NB_OUTPUT}" 2>&1; then
+      log "Example notebook outputs refreshed."
+    else
+      log "WARNING: example notebook refresh failed; the pushed notebook may keep stale outputs."
+      tail -5 "${NB_OUTPUT}" | sed 's/^/  /' >&2 || true
+    fi
+    rm -f "${NB_OUTPUT}"
+  fi
   # conda/recipe/ is gitignored (local build recipe), so it is not staged.
   git add \
     README.md \
