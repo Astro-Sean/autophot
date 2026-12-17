@@ -1218,3 +1218,336 @@ class TestHoldoutFieldGate:
         # A near-identity warp should not read as PSF-damaging; a wrong
         # coordinate convention here produces garbage Jacobians >>1.
         assert dev < 1.10
+
+
+# ---------------------------------------------------------------------------
+# Per-target verified gating + best_verified candidate ranking (end-to-end)
+# ---------------------------------------------------------------------------
+
+
+class _IdentitySpalipy:
+    """``spalipy.Spalipy`` stand-in honouring the paired-path contract.
+
+    The trusted-pair path writes underscored internals directly
+    (``_affine_transform``, ``_source_det_matched``, ...) and then calls
+    ``fit_spline_transform``/``transform_data``.  This stub accepts the
+    writes, reports no spline correction (``_sbs_x[0] is None``) and
+    returns the source image unchanged, so the post-fit residual at each
+    matched anchor reduces to ``sci_xy - affine_transform(tpl_xy)``.
+    """
+
+    def __init__(self, source_data, **kwargs):
+        self._source_arr = np.asarray(source_data)
+        self._affine_transform = [None]
+        self._source_det_matched = [None]
+        self._template_det_matched = [None]
+        self._sbs_x = [None]
+        self._sbs_y = [None]
+        self._spline_transform = [None]
+        self._aligned_data = None
+        self._aligned_mask = None
+        self._alignment_failed = [False]
+        self.spline_order = kwargs.get("spline_order", 0)
+
+    @property
+    def affine_transform(self):
+        return self._affine_transform[0]
+
+    @property
+    def aligned_data(self):
+        return None if self._aligned_data is None else self._aligned_data[0]
+
+    @property
+    def aligned_mask(self):
+        return None if self._aligned_mask is None else self._aligned_mask[0]
+
+    def full_transform(self, coo, entry=0):
+        return self._affine_transform[entry].apply_transform(coo)
+
+    def fit_spline_transform(self):
+        self._sbs_x = [None]
+        self._sbs_y = [None]
+        self._spline_transform = [None]
+
+    def transform_data(self):
+        self._aligned_data = [self._source_arr.astype(np.float64)]
+        self._aligned_mask = [None]
+
+
+def _gauss_field(positions, n=96, sky=100.0, sigma=1.5, peak=5000.0):
+    """Deterministic star field: one Gaussian stamp per (x, y)."""
+    yy, xx = np.mgrid[0:n, 0:n]
+    img = np.full((n, n), sky, dtype=np.float64)
+    for x, y in np.asarray(positions, float).reshape(-1, 2):
+        img += peak * np.exp(
+            -((xx - x) ** 2 + (yy - y) ** 2) / (2.0 * sigma**2)
+        )
+    return img
+
+
+def _keyed_detect(catalogs):
+    """``_detect_sextractor_sources`` stand-in keyed on frame sky level.
+
+    The harness writes science/template frames with distinct constant
+    backgrounds (sky < 150 -> "sci", else "tpl"), so a single stub serves
+    both calls while returning exact sub-pixel positions and uniform
+    flux/fwhm columns (dedup and photometric checks keep every row).
+    """
+
+    def _det(data, **kw):
+        med = float(np.nanmedian(np.asarray(data, float)))
+        xy = np.asarray(catalogs["sci" if med < 150.0 else "tpl"], float)
+        n = len(xy)
+        return xy, np.full(n, 1.0e4), np.full(n, 3.0), None, None
+
+    return _det
+
+
+def _identity_paired_affine(source_xy, template_xy, clip_px=None, **kw):
+    """``_fit_spalipy_paired_affine`` stub: identity map, keep every pair.
+
+    With an identity transform the matched-anchor residuals equal the
+    engineered ``sci_xy - tpl_xy`` displacements exactly, so each test
+    controls the per-target statistics anchor by anchor.
+    """
+    from spalipy.spalipy import calc_affine_transform
+
+    src = np.asarray(source_xy, float)
+    ident = calc_affine_transform(src, src)
+    return ident, np.ones(len(src), dtype=bool), np.zeros(len(src))
+
+
+# Anchor layout for the gating tests (science pixels, 96x96 frame).  With
+# fwhm=3.0 the verify radius is 5*FWHM = 15 px and the target-exclusion
+# radius is 2*FWHM = 6 px, so the rings sit 8-10 px off each target.
+_TARGET_GATING_ANCHORS = (
+    # indices 0-4: verified local sample near T1 = (30, 30)
+    [(20.0, 30.0), (40.0, 30.0), (30.0, 20.0), (30.0, 40.0), (23.0, 37.0)]
+    # index 5: single thin anchor near T2 = (70, 70)
+    + [(78.0, 70.0)]
+    # indices 6-20: spread anchors for the field-wide statistics
+    + [
+        (8.0, 8.0), (10.0, 40.0), (40.0, 8.0), (60.0, 8.0), (80.0, 10.0),
+        (88.0, 40.0), (8.0, 60.0), (10.0, 85.0), (40.0, 88.0), (60.0, 88.0),
+        (85.0, 88.0), (88.0, 60.0), (88.0, 85.0), (8.0, 50.0), (50.0, 8.0),
+    ]
+)
+
+
+def _run_gated_align(
+    tmp_path,
+    monkeypatch,
+    offsets=None,
+    targets=None,
+    ts_cfg=None,
+    rms_answers=(),
+    chi2=False,
+):
+    """Drive the real ``Templates.align(method="spalipy")`` on an
+    engineered pair.
+
+    ``offsets`` maps an anchor index in ``_TARGET_GATING_ANCHORS`` to the
+    (dx, dy) residual injected there: template detections sit at
+    ``sci - offset`` and the identity paired affine leaves the post-fit
+    residual equal to ``+offset``.  Unlisted anchors get a uniform
+    0.05 px residual - realistic centroid noise below every gate.
+
+    ``rms_answers`` are consumed in order by the stubbed
+    ``compute_alignment_rms`` (one call per successful backend); an
+    exhausted iterator returns None, which routes spalipy's quality to
+    the in-sample anchor residuals.
+    """
+    sci_xy = np.asarray(_TARGET_GATING_ANCHORS, float)
+    off = np.repeat(np.array([[0.05, 0.0]]), len(sci_xy), axis=0)
+    for idx, dxy in (offsets or {}).items():
+        off[idx] = dxy
+    tpl_xy = sci_xy - off
+
+    hdr = _tan_header(150.0, 20.0, nx=96)
+    sci_p = tmp_path / "sci.fits"
+    tpl_p = tmp_path / "tpl.fits"
+    _write_fits(sci_p, _gauss_field(sci_xy, sky=100.0), hdr)
+    _write_fits(tpl_p, _gauss_field(tpl_xy, sky=200.0), hdr)
+
+    det = _keyed_detect({"sci": sci_xy, "tpl": tpl_xy})
+    monkeypatch.setattr(templates, "_detect_sextractor_sources", det)
+    monkeypatch.setattr(templates, "_detect_sep_sources", det)
+    answers = iter(rms_answers)
+    monkeypatch.setattr(
+        templates,
+        "compute_alignment_rms",
+        lambda *a, **k: next(answers, None),
+    )
+    monkeypatch.setattr(
+        templates, "_fit_spalipy_paired_affine", _identity_paired_affine
+    )
+    _disable_all_backends(monkeypatch)
+    monkeypatch.setattr(templates, "_HAS_SPALIPY", True)
+    import spalipy
+
+    monkeypatch.setattr(spalipy, "Spalipy", _IdentitySpalipy)
+    if chi2:
+        _fake_imgreg(monkeypatch, xoff=2.0, yoff=1.0)
+
+    cfg = {
+        # Holdout splitting off -> every engineered anchor lands in the
+        # post-fit verification pool; insample 'pass' demotion off so the
+        # product can commit and expose the header-card semantics.
+        "spalipy_holdout_enabled": False,
+        "spalipy_holdout_required_for_pass": False,
+        "alignment_target_max_offset_px": 0.3,
+        "alignment_target_verify_radius_fwhm": 5.0,
+    }
+    cfg.update(ts_cfg or {})
+    t = Templates({"fwhm": 3.0, "template_subtraction": cfg})
+    return t.align(
+        scienceFpath=str(sci_p),
+        templateFpath=str(tpl_p),
+        method="spalipy",
+        target_locations=list(targets) if targets else None,
+    )
+
+
+@pytest.mark.skipif(not templates._HAS_SPALIPY, reason="spalipy is not installed")
+class TestTargetRegionGating:
+    """Per-target verified gating in the spalipy quality audit.
+
+    Regression target: the pre-fix code gated only
+    ``_target_stats["worst"]`` - the single worst-by-median entry - so a
+    thinly anchored worst target marked the WHOLE check unverified and a
+    bad well-anchored target escaped the gate.  The mutual RA/DEC match,
+    pair bookkeeping, residual construction, per-target statistics and
+    gating all run production-side; only source detection, the paired
+    affine fit and the Spalipy object are stubbed.
+    """
+
+    def test_bad_verified_target_fails_despite_thin_bad_sibling(
+        self, tmp_path, monkeypatch
+    ):
+        """5 anchors at 0.55 px near the primary target must fail
+        (gate 0.3 px) even though the second target carries a worse
+        1.4 px offset on a single anchor (unverified).  Pre-fix the thin
+        worst entry made the whole check 'unverified' and the product
+        committed."""
+        offsets = {i: (0.55, 0.0) for i in range(5)}
+        offsets[5] = (1.4, 0.0)
+        res = _run_gated_align(
+            tmp_path,
+            monkeypatch,
+            offsets=offsets,
+            targets=[(30.0, 30.0), (70.0, 70.0)],
+        )
+        assert res.success is False
+        assert res.quality == "fail"
+        rec = json.loads((tmp_path / "Alignment_sci.json").read_text())
+        sp_att = rec["attempts"][0]
+        assert sp_att["method"] == "spalipy"
+        assert sp_att["success"] is False
+        assert sp_att["quality"] == "fail"
+        # The per-target gate's own evidence string.
+        assert "target-region offset" in sp_att["message"]
+        assert "near Target" in sp_att["message"]
+
+    def test_thin_target_unverified_not_failed_and_header_semantics(
+        self, tmp_path, monkeypatch
+    ):
+        """A well-anchored CLEAN target (5 anchors, 0.2 px median, gate
+        0.3 px), a thin bad sibling (1 anchor, 1.5 px) and a zero-anchor
+        third target: the product must commit, the ALIGT* cards must
+        describe the worst VERIFIED target only, and both thin samples
+        must be reported as unverified."""
+        offsets = {i: (0.2, 0.0) for i in range(5)}
+        offsets[5] = (1.5, 0.0)
+        res = _run_gated_align(
+            tmp_path,
+            monkeypatch,
+            offsets=offsets,
+            targets=[(30.0, 30.0), (70.0, 70.0), (48.0, 48.0)],
+        )
+        assert res.success, res.message
+        assert res.quality == "pass"
+
+        per = res.quad_stats["target_region"]["per_target"]
+        # The zero-anchor target (48, 48) produces no per_target entry.
+        assert len(per) == 2
+        assert per[0]["target_index"] == 0
+        assert per[0]["verified"] is True
+        assert per[0]["n"] == 5
+        assert per[1]["target_index"] == 1
+        assert per[1]["verified"] is False
+        assert per[1]["n"] == 1
+        assert res.quad_stats["target_local_unverified"] is False
+        assert res.quad_stats["target_local_unverified_targets"] == [
+            "Target 2",
+            "Target 3",
+        ]
+
+        hdr = fits.getheader(res.template_path)
+        assert hdr["ALIGQUAL"] == "pass"
+        # Header cards describe the worst VERIFIED target (the clean T1
+        # sample) - the thin sibling's 1.5 px median must not poison them.
+        assert hdr["ALIGTMED"] == pytest.approx(0.2, abs=0.02)
+        assert hdr["ALIGTN"] == 5
+        assert hdr["ALIGTUN"] == 2
+
+
+@pytest.mark.skipif(not templates._HAS_SPALIPY, reason="spalipy is not installed")
+class TestBestVerifiedRanking:
+    """``alignment_strategy="best_verified"`` candidate ranking.
+
+    ``_rank`` is a closure nested inside ``Templates.align``, so it is
+    exercised end-to-end: spalipy and chi2_shift each produce a 'warn'
+    product (coverage-flagged metrics inside the gates) and the cascade
+    must commit the lower-RMS stashed candidate regardless of run order.
+    """
+
+    @staticmethod
+    def _ans(med, rms, p90, coverage):
+        return (
+            med,
+            rms,
+            p90,
+            {"coverage_ok": coverage, "n_matched": 24, "n_quadrants": 4},
+        )
+
+    @pytest.mark.parametrize(
+        "sp_rms,chi_rms,winner",
+        [(0.30, 0.50, "spalipy"), (0.50, 0.30, "chi2_shift")],
+    )
+    def test_lowest_rms_warn_candidate_wins(
+        self, tmp_path, monkeypatch, sp_rms, chi_rms, winner
+    ):
+        res = _run_gated_align(
+            tmp_path,
+            monkeypatch,
+            ts_cfg={"alignment_strategy": "best_verified"},
+            rms_answers=[
+                self._ans(0.2, sp_rms, 0.9, False),  # spalipy warn, stashed
+                self._ans(0.2, chi_rms, 0.4, False),  # chi2 warn, stashed
+            ],
+            chi2=True,
+        )
+        assert res.success, res.message
+        assert res.method_used == winner
+        assert res.quality == "warn"
+        assert res.rms_px == pytest.approx(min(sp_rms, chi_rms))
+        hdr = fits.getheader(res.template_path)
+        assert hdr["ALIGMETH"] == winner
+        assert hdr["ALIGQUAL"] == "warn"
+
+    def test_pass_commits_immediately(self, tmp_path, monkeypatch):
+        """A 'pass' product commits on the spot even under best_verified:
+        the stashed spalipy warn must be dropped, not compared."""
+        res = _run_gated_align(
+            tmp_path,
+            monkeypatch,
+            ts_cfg={"alignment_strategy": "best_verified"},
+            rms_answers=[
+                self._ans(0.2, 0.50, 0.9, False),  # spalipy warn, stashed
+                self._ans(0.2, 0.30, 0.4, True),  # chi2 pass, commits
+            ],
+            chi2=True,
+        )
+        assert res.success, res.message
+        assert res.method_used == "chi2_shift"
+        assert res.quality == "pass"
