@@ -1874,28 +1874,92 @@ def _fourier_shift2(img, dy, dx):
     )
 
 
-def _zogy_residual_shift(sci, ref, valid, max_shift=3.0):
+def _tukey2d(shape, alpha=0.15):
+    """2-D raised-cosine (Tukey) edge taper.
+
+    1.0 in the interior; a cosine rolloff over the outer ``alpha``
+    fraction of each axis.  Tapering the image edges before the
+    cross-correlation kills the discontinuity energy that otherwise
+    dominates the cross-power spectrum at the frame boundary.
+    """
+    h, w = int(shape[0]), int(shape[1])
+
+    def _tukey1d(n):
+        t = np.ones(n)
+        r = alpha * n / 2.0
+        if r < 1.0:
+            return t
+        m = int(np.ceil(r))
+        x = np.arange(m) / r
+        edge = 0.5 * (1.0 - np.cos(np.pi * x))
+        t[:m] = edge
+        t[-m:] = edge[::-1]
+        return t
+
+    return np.outer(_tukey1d(h), _tukey1d(w))
+
+
+def _zogy_residual_shift(sci, ref, valid, max_shift=3.0, estimator="unnormalized"):
     """Global residual translation of ``ref`` relative to ``sci``.
 
     ZOGY's astrometric correction (Zackay, Ofek & Gal-Yam 2016,
     section III.4): a bulk translation left by the global registration
     is applied directly to the reference so the matching kernel is not
     asked to absorb it (a shift folded into the kernel couples with the
-    flux-scale gates and the kernel-noise audit).  Phase correlation
-    with upsampled-DFT refinement measures the correcting shift; the
+    flux-scale gates and the kernel-noise audit).  The correcting shift
+    is measured by cross-correlation with upsampled-DFT refinement; the
     caller applies it with ``fourier_shift``, which leaves the
     reference PSF centred on the corrected grid.
+
+    ``estimator`` selects the cross-power weighting:
+    ``"unnormalized"`` (default) passes ``normalization=None`` to
+    skimage (ordinary cross-correlation); ``"phase"`` keeps the classic
+    phase-only normalization.
+
+    Measured failure mode of the phase-normalized estimator
+    (tests/test_injection_recovery.py): on 32 seeded synthetic pairs
+    (128x128, 5 Gaussians, sci FWHM 4.7 px, ref FWHM 5.9 px, unit
+    noise), the normalized estimator APPLIED spurious shifts of
+    0.37/0.59/0.68 px (median/p90/max) in 31/32 zero-offset trials
+    while its own post-shift re-measurement claimed a residual of
+    0.022 px - on different-seeing pairs the whitened spectrum is
+    noise-dominated, and the apply-and-remeasure check is circular (it
+    re-measures with the same estimator on the same data, so a wrong
+    shift "verifies" itself).  With ``normalization=None`` the same
+    trials measure 0.010/0.014/0.014 px; on a true (0.6,-0.4) px shift
+    the unnormalized estimator recovers it to ~0.005-0.014 px versus
+    0.39-0.87 px error for normalized.
+
+    Verification is therefore two-part and (for the primary check)
+    independent of the applied correction:
+
+    1. Split-half consistency: the valid footprint's bounding box is
+       halved along its longer axis and the SAME estimator runs on each
+       half - a real translation agrees on both halves, a
+       noise-dominated peak does not.  When a half has <10% valid
+       pixels the split check is recorded as unavailable and the
+       fallback gate alone decides.
+    2. Significance floor: a correction below ~2x the split-half
+       disagreement cannot be distinguished from estimator noise
+       (measured null scatter ~0.08 px on the injection harness) and
+       is photometrically negligible at any plausible FWHM, so it is
+       not applied; a fixed 0.1 px floor applies when the split check
+       is unavailable.
+    3. Apply-and-remeasure sanity (secondary): shift ``ref`` by the
+       estimate and re-measure; the residual must be small relative to
+       the applied magnitude.
 
     ``valid`` gates only how much real overlap the measurement has;
     the inputs are assumed already NaN-filled, so skimage's masked
     phase-correlation path (integer-pixel only) is not needed.
 
     Returns ``(dy, dx, info)``; ``info["applied"]`` False means leave
-    ``ref`` untouched.
+    ``ref`` untouched.  ``info["verified"]`` is True only when the
+    correction was actually applied.
     """
     from skimage.registration import phase_cross_correlation
 
-    info = {"applied": False}
+    info = {"applied": False, "verified": False, "estimator": str(estimator)}
     s = np.asarray(sci, dtype=np.float64)
     r = np.asarray(ref, dtype=np.float64)
     if s.shape != r.shape:
@@ -1905,15 +1969,37 @@ def _zogy_residual_shift(sci, ref, valid, max_shift=3.0):
     if v.shape != s.shape or float(v.mean()) < 0.1:
         info["reason"] = "insufficient valid overlap"
         return 0.0, 0.0, info
-    try:
-        shift, error, diffphase = phase_cross_correlation(
-            s,
-            r,
-            upsample_factor=100,
-        )
-    except Exception as exc:
-        info["reason"] = f"phase correlation failed: {exc}"
+
+    _norm = "phase" if str(estimator).strip().lower() == "phase" else None
+
+    def _measure(s_arr, r_arr, v_arr):
+        """Median-subtract on valid pixels, Tukey-taper, zero outside
+        ``v_arr``, then run the selected estimator."""
+        w = _tukey2d(s_arr.shape)
+
+        def _prep(img):
+            vv = v_arr & np.isfinite(img)
+            med = float(np.median(img[vv])) if vv.any() else 0.0
+            out = img - med
+            out = np.where(np.isfinite(out), out, 0.0)
+            out[~v_arr] = 0.0
+            return out * w
+
+        try:
+            return phase_cross_correlation(
+                _prep(s_arr),
+                _prep(r_arr),
+                upsample_factor=100,
+                normalization=_norm,
+            )
+        except Exception:
+            return None
+
+    meas = _measure(s, r, v)
+    if meas is None:
+        info["reason"] = "phase correlation failed"
         return 0.0, 0.0, info
+    shift, error, diffphase = meas
     dy, dx = float(shift[0]), float(shift[1])
     info.update(shift=(dy, dx), error=float(error), diffphase=float(diffphase))
     mag = float(np.hypot(dy, dx))
@@ -1924,23 +2010,77 @@ def _zogy_residual_shift(sci, ref, valid, max_shift=3.0):
     if mag > float(max_shift):
         info["reason"] = "shift exceeds zogy_shift_max_px"
         return 0.0, 0.0, info
-    if mag < 0.01:
+    if mag < 0.02:
         info["reason"] = "already aligned"
         return 0.0, 0.0, info
-    # Verify the measured shift actually registers the pair: degenerate
-    # cross-power spectra can return a confident-looking wrong answer,
-    # and applying it would make the alignment worse, not better.
-    r2 = np.real(np.fft.ifft2(fourier_shift(np.fft.fft2(r), (dy, dx))))
-    try:
-        res, _, _ = phase_cross_correlation(s, r2, upsample_factor=100)
-        res_mag = float(np.hypot(res[0], res[1]))
-    except Exception:
-        res_mag = np.inf
+
+    # Independent check 1 - split-half consistency.  A real bulk
+    # translation is the same on both halves of the valid footprint; a
+    # noise-dominated cross-power peak is not.  Split the valid
+    # bounding box along its longer axis and require the two
+    # measurements to agree.
+    info["split_err"] = None
+    ys, xs = np.nonzero(v)
+    if ys.size:
+        by0, by1 = int(ys.min()), int(ys.max()) + 1
+        bx0, bx1 = int(xs.min()), int(xs.max()) + 1
+        if (bx1 - bx0) >= (by1 - by0):
+            mid = bx0 + (bx1 - bx0) // 2
+            hA = (slice(by0, by1), slice(bx0, mid))
+            hB = (slice(by0, by1), slice(mid, bx1))
+        else:
+            mid = by0 + (by1 - by0) // 2
+            hA = (slice(by0, mid), slice(bx0, bx1))
+            hB = (slice(mid, by1), slice(bx0, bx1))
+        va, vb = v[hA], v[hB]
+        if float(va.mean()) >= 0.10 and float(vb.mean()) >= 0.10:
+            mA = _measure(s[hA], r[hA], va)
+            mB = _measure(s[hB], r[hB], vb)
+            if mA is not None and mB is not None:
+                split_err = float(
+                    np.hypot(mA[0][0] - mB[0][0], mA[0][1] - mB[0][1])
+                )
+                info["split_err"] = split_err
+                if not np.isfinite(split_err) or split_err > max(0.15, 0.30 * mag):
+                    info["reason"] = "split halves disagree"
+                    return 0.0, 0.0, info
+            else:
+                info["split_unavailable"] = True
+        else:
+            info["split_unavailable"] = True  # check unavailable
+
+    # Significance floor: a correction smaller than ~2x the split-half
+    # disagreement cannot be distinguished from estimator noise (measured
+    # null scatter ~0.08 px on the injection/recovery harness at unit
+    # noise) and is photometrically negligible at any plausible FWHM;
+    # applying it would only cost an unnecessary resampling.  When the
+    # split check is unavailable a fixed 0.1 px floor applies.
+    _sig_floor = (
+        max(0.05, 2.0 * info["split_err"])
+        if info.get("split_err") is not None
+        else 0.10
+    )
+    if mag < _sig_floor:
+        info["reason"] = "shift below measurement significance"
+        return 0.0, 0.0, info
+
+    # Secondary sanity - apply the measured shift and re-measure on the
+    # corrected pair: the residual must be a small fraction of the
+    # correction (this gate alone is circular against a self-consistent
+    # wrong answer, so it only runs after the split check).
+    r2 = _fourier_shift2(r, dy, dx)
+    meas2 = _measure(s, r2, v)
+    res_mag = (
+        float(np.hypot(meas2[0][0], meas2[0][1]))
+        if meas2 is not None
+        else np.inf
+    )
     info["residual"] = res_mag
-    if not np.isfinite(res_mag) or res_mag > max(0.05, 0.25 * mag):
+    if not np.isfinite(res_mag) or res_mag > max(0.10, 0.25 * mag):
         info["reason"] = "correction did not verify"
         return 0.0, 0.0, info
     info["applied"] = True
+    info["verified"] = True
     return dy, dx, info
 
 
@@ -8796,6 +8936,22 @@ class Templates:
             )
             _gate_max_wrms = float(_ts_cfg.get("alignment_max_wrms_norm", 5.0) or 5.0)
 
+            # alignment_strategy: "first_success" (default - commit the
+            # first product the gate accepts) or "best_verified" (opt-in:
+            # stash every accepted-but-imperfect product, keep cascading,
+            # then commit the best one - a 'pass' still commits on the
+            # spot so the fast path is unchanged).
+            _align_strategy = str(
+                _ts_cfg.get("alignment_strategy", "first_success")
+                or "first_success"
+            ).strip().lower()
+            if _align_strategy not in ("first_success", "best_verified"):
+                logger.warning(
+                    "Unknown alignment_strategy=%r; using 'first_success'.",
+                    _align_strategy,
+                )
+                _align_strategy = "first_success"
+
             def _fail(method_name, msg="", quad_stats=None):
                 return AlignmentResult(
                     None,
@@ -8930,6 +9086,150 @@ class Templates:
                             exc_info=True,
                         )
                 return result
+
+            # --------------------------------------------------------------
+            # best_verified candidate stash (alignment_strategy=
+            # best_verified).  Each successful-but-imperfect product is
+            # copied aside under ``<path>.candidate_<method>.fits`` names so
+            # the cascade can try for a better one; the winner's files are
+            # copied back to their committed paths at the end.  With
+            # first_success none of this machinery runs.
+            # --------------------------------------------------------------
+            _stashed: List[Dict[str, Any]] = []  # {"result", "copies"}
+
+            def _weight_siblings(fpath: str) -> List[str]:
+                """Existing ``<base>.weight*`` siblings of a FITS path
+                (same convention as refresh_sibling_weight_map)."""
+                p = Path(str(fpath))
+                cands = [
+                    p.with_name(p.name + ".weight" + p.suffix),
+                    p.with_suffix(".weight.fits"),
+                ]
+                return [
+                    str(c) for c in dict.fromkeys(cands) if c.is_file()
+                ]
+
+            def _stash_candidate(res: AlignmentResult) -> bool:
+                """Copy the accepted product (template + weight sibling,
+                plus the resampled science product when one exists) under
+                candidate names and record it.  Returns False when the
+                copy failed - the caller then commits the product rather
+                than lose it."""
+                try:
+                    copies: List[Tuple[str, str]] = []
+                    mtag = str(res.method_used or "unknown")
+                    for src in [str(res.template_path)] + _weight_siblings(
+                        res.template_path
+                    ):
+                        dst = src + ".candidate_" + mtag + ".fits"
+                        shutil.copyfile(src, dst)
+                        copies.append((dst, src))
+                    # swarp resamples BOTH images; its science product is
+                    # part of the committed pair and must be stashed too
+                    # when it differs from the input path.
+                    _sp = res.science_path
+                    if (
+                        _sp
+                        and str(_sp) != str(scienceFpath)
+                        and Path(str(_sp)).is_file()
+                    ):
+                        for src in [str(_sp)] + _weight_siblings(_sp):
+                            dst = src + ".candidate_" + mtag + ".fits"
+                            shutil.copyfile(src, dst)
+                            copies.append((dst, src))
+                    _stashed.append({"result": res, "copies": copies})
+                    logger.info(
+                        "alignment_strategy=best_verified: stashed %s "
+                        "candidate (quality=%s); continuing cascade.",
+                        res.method_used,
+                        res.quality,
+                    )
+                    return True
+                except Exception:
+                    logger.warning(
+                        "alignment_strategy=best_verified: could not stash "
+                        "the %s candidate; committing it instead.",
+                        res.method_used,
+                    )
+                    return False
+
+            def _drop_stashed_files() -> None:
+                """Delete all candidate copies (a decisive result makes
+                the stash moot)."""
+                for entry in _stashed:
+                    for cand, _orig in entry["copies"]:
+                        try:
+                            os.remove(cand)
+                        except OSError:
+                            pass
+                _stashed.clear()
+
+            def _try_commit(res: AlignmentResult) -> Optional[AlignmentResult]:
+                """Route a successful attempt through the strategy: a
+                'pass' commits immediately in either mode; under
+                best_verified a non-pass product is stashed and the
+                cascade continues (returns None)."""
+                if _align_strategy == "best_verified" and res.quality != "pass":
+                    if _stash_candidate(res):
+                        return None
+                if _align_strategy == "best_verified":
+                    _drop_stashed_files()
+                return res
+
+            _QUALITY_RANK = {"fail": 0, "unverified": 1, "warn": 2, "pass": 3}
+
+            def _finish_cascade(fail_res: AlignmentResult) -> AlignmentResult:
+                """Cascade exhausted: commit the best stashed candidate
+                when any exist (best_verified), else the plain failure."""
+                if not _stashed:
+                    return _finish(fail_res)
+
+                def _rank(entry):
+                    r = entry["result"]
+                    try:
+                        _rms = (
+                            float(r.rms_px)
+                            if r.rms_px is not None and np.isfinite(float(r.rms_px))
+                            else float("inf")
+                        )
+                    except (TypeError, ValueError):
+                        _rms = float("inf")
+                    try:
+                        _med = (
+                            float(r.median_offset_px)
+                            if r.median_offset_px is not None
+                            and np.isfinite(float(r.median_offset_px))
+                            else float("inf")
+                        )
+                    except (TypeError, ValueError):
+                        _med = float("inf")
+                    return (-_QUALITY_RANK.get(r.quality, 0), _rms, _med)
+
+                best = min(_stashed, key=_rank)
+                # Restore the winner's stashed files at their committed
+                # paths, then clean up every candidate copy.
+                for cand, orig in best["copies"]:
+                    try:
+                        shutil.copyfile(cand, orig)
+                        invalidate_fits_cache(orig)
+                    except Exception:
+                        logger.warning(
+                            "alignment_strategy=best_verified: failed to "
+                            "restore %s -> %s.",
+                            cand,
+                            orig,
+                        )
+                _drop_stashed_files()
+                win = best["result"]
+                logger.info(
+                    "alignment_strategy=best_verified: committed %s "
+                    "candidate (quality=%s, rms=%s px, median=%s px).",
+                    win.method_used,
+                    win.quality,
+                    win.rms_px,
+                    win.median_offset_px,
+                )
+                return _finish(win)
 
             # The science image is untouched by the template-only resampling
             # methods (reproject/spalipy/chi2_shift/tweakwcs), so its source
@@ -11687,7 +11987,6 @@ class Templates:
                         _target_min_anchors = int(
                             _ts_cfg.get("alignment_target_min_anchors", 4) or 4
                         )
-                        _tw = _target_stats["worst"]
                         _t_max_off = float(
                             _ts_cfg.get("alignment_target_max_offset_px") or _gates[0]
                         )
@@ -11697,26 +11996,65 @@ class Templates:
                         _t_max_p90 = float(
                             _ts_cfg.get("alignment_target_max_p90_px") or _gates[2]
                         )
-                        if _tw["n"] >= _target_min_anchors:
+                        # Per-target evaluation: every target with enough
+                        # anchors is gated independently - a bad
+                        # well-anchored secondary target must also
+                        # fail/warn, and a thin local sample marks only
+                        # its own target unverified, not the whole check.
+                        _unverified_targets: List[str] = []
+                        _verified_any = False
+                        _worst_verified = None
+                        _present_idx = {
+                            _te["target_index"]
+                            for _te in _target_stats["per_target"]
+                        }
+                        for _te in _target_stats["per_target"]:
                             _t_name = (
-                                _target_names[_tw["target_index"]]
-                                if _tw["target_index"] < len(_target_names)
+                                _target_names[_te["target_index"]]
+                                if _te["target_index"] < len(_target_names)
                                 else "target"
                             )
-                            if _tw["median"] > _t_max_off:
+                            if _te["n"] < _target_min_anchors:
+                                _te["verified"] = False
+                                _unverified_targets.append(_t_name)
+                                continue
+                            _te["verified"] = True
+                            _verified_any = True
+                            if _worst_verified is None or (
+                                _te["median"],
+                                _te["rms"],
+                                _te["p90"],
+                                _te["n"],
+                            ) > (
+                                _worst_verified["median"],
+                                _worst_verified["rms"],
+                                _worst_verified["p90"],
+                                _worst_verified["n"],
+                            ):
+                                _worst_verified = _te
+                            logger.info(
+                                "Target-region alignment near %s: n=%d "
+                                "median=%.3f px rms=%.3f px p90=%.3f px.",
+                                _t_name,
+                                _te["n"],
+                                _te["median"],
+                                _te["rms"],
+                                _te["p90"],
+                            )
+                            if _te["median"] > _t_max_off:
                                 _sp_quality = "fail"
                                 _sp_reasons.append(
                                     "target-region offset=%.3f px (> %.2f px) "
                                     "near %s (n=%d, r=%.1f px)"
                                     % (
-                                        _tw["median"],
+                                        _te["median"],
                                         _t_max_off,
                                         _t_name,
-                                        _tw["n"],
+                                        _te["n"],
                                         _target_stats["radius_px"],
                                     )
                                 )
-                            elif _tw["rms"] > _t_max_rms or _tw["p90"] > _t_max_p90:
+                            elif _te["rms"] > _t_max_rms or _te["p90"] > _t_max_p90:
                                 if _sp_quality == "pass":
                                     _sp_quality = "warn"
                                 _sp_reasons.append(
@@ -11724,26 +12062,31 @@ class Templates:
                                     "px p90=%.3f px (n=%d)"
                                     % (
                                         _t_name,
-                                        _tw["rms"],
-                                        _tw["p90"],
-                                        _tw["n"],
+                                        _te["rms"],
+                                        _te["p90"],
+                                        _te["n"],
                                     )
                                 )
+                        # Targets with zero anchors never reach per_target
+                        # at all - they are unverifiable too.
+                        for _t_idx in range(len(_target_points)):
+                            if _t_idx not in _present_idx:
+                                _unverified_targets.append(
+                                    _target_names[_t_idx]
+                                    if _t_idx < len(_target_names)
+                                    else "target"
+                                )
+                        _quad_rms["target_local_unverified"] = not _verified_any
+                        _quad_rms["target_local_unverified_targets"] = (
+                            _unverified_targets
+                        )
+                        if not _verified_any:
                             logger.info(
-                                "Target-region alignment near %s: n=%d "
-                                "median=%.3f px rms=%.3f px p90=%.3f px.",
-                                _t_name,
-                                _tw["n"],
-                                _tw["median"],
-                                _tw["rms"],
-                                _tw["p90"],
-                            )
-                        else:
-                            _quad_rms["target_local_unverified"] = True
-                            logger.info(
-                                "Target-region alignment unverified: only %d "
-                                "anchor(s) within %.1f px of the nearest target.",
-                                _tw["n"],
+                                "Target-region alignment unverified: %d "
+                                "target(s) each have < %d anchors within "
+                                "%.1f px.",
+                                len(_target_points),
+                                _target_min_anchors,
                                 _target_stats["radius_px"],
                             )
 
@@ -11823,8 +12166,11 @@ class Templates:
                                 float(_p90_off),
                                 "Alignment P90 offset (px)",
                             )
-                        if _target_stats and _target_stats.get("worst"):
-                            _tw_hdr = _target_stats["worst"]
+                        # Header cards reflect the worst VERIFIED target
+                        # (enough anchors to be meaningful); thinly
+                        # anchored targets are reported separately.
+                        if _target_stats and _worst_verified is not None:
+                            _tw_hdr = _worst_verified
                             hdr["ALIGTMED"] = (
                                 float(_tw_hdr["median"]),
                                 "Worst target-region median offset (px)",
@@ -11844,6 +12190,17 @@ class Templates:
                             hdr["ALIGTRAD"] = (
                                 float(_target_stats["radius_px"]),
                                 "Target-region verification radius (px)",
+                            )
+                        if _target_stats:
+                            hdr["ALIGTUN"] = (
+                                len(
+                                    _quad_rms.get(
+                                        "target_local_unverified_targets", []
+                                    )
+                                    if _quad_rms
+                                    else []
+                                ),
+                                "Targets below min verification anchors",
                             )
                             hdr["ALIGTXY"] = (
                                 ";".join(
@@ -12689,42 +13046,60 @@ class Templates:
             if method == "swarp":
                 out = _attempt(_swarp)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_reproject)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_astroalign)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_chi2_shift)
                 if out[0] and out[1]:
-                    return _finish(out)
-                logger.error(
-                    "All alignment methods failed (swarp->reproject->astroalign->chi2_shift). "
-                    "Skipping template subtraction: aligned inputs are required "
-                    "for a meaningful difference image."
-                )
-                return _finish(_fail(str(method), "all methods failed"))
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
+                if not _stashed:
+                    logger.error(
+                        "All alignment methods failed (swarp->reproject->astroalign->chi2_shift). "
+                        "Skipping template subtraction: aligned inputs are required "
+                        "for a meaningful difference image."
+                    )
+                return _finish_cascade(_fail(str(method), "all methods failed"))
 
             if method == "astroalign":
                 out = _attempt(_astroalign)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_reproject)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_swarp)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_chi2_shift)
                 if out[0] and out[1]:
-                    return _finish(out)
-                logger.error(
-                    "All alignment methods failed (astroalign->reproject->swarp->chi2_shift). "
-                    "Skipping template subtraction: aligned inputs are required "
-                    "for a meaningful difference image."
-                )
-                return _finish(_fail(str(method), "all methods failed"))
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
+                if not _stashed:
+                    logger.error(
+                        "All alignment methods failed (astroalign->reproject->swarp->chi2_shift). "
+                        "Skipping template subtraction: aligned inputs are required "
+                        "for a meaningful difference image."
+                    )
+                return _finish_cascade(_fail(str(method), "all methods failed"))
 
             if method == "reproject":
                 logger.warning(
@@ -12733,91 +13108,131 @@ class Templates:
                 )
                 out = _attempt(_reproject)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_swarp)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_astroalign)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_chi2_shift)
                 if out[0] and out[1]:
-                    return _finish(out)
-                logger.error(
-                    "All alignment methods failed (reproject->swarp->astroalign->chi2_shift). "
-                    "Skipping template subtraction: aligned inputs are required "
-                    "for a meaningful difference image."
-                )
-                return _finish(_fail(str(method), "all methods failed"))
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
+                if not _stashed:
+                    logger.error(
+                        "All alignment methods failed (reproject->swarp->astroalign->chi2_shift). "
+                        "Skipping template subtraction: aligned inputs are required "
+                        "for a meaningful difference image."
+                    )
+                return _finish_cascade(_fail(str(method), "all methods failed"))
 
             if method == "spalipy":
                 # spalipy: spline-warp registration for non-homogeneous distortion.
                 out = _attempt(_spalipy)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_swarp)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_reproject)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_astroalign)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_chi2_shift)
                 if out[0] and out[1]:
-                    return _finish(out)
-                logger.error(
-                    "All alignment methods failed (spalipy->swarp->reproject->astroalign->chi2_shift). "
-                    "Skipping template subtraction: aligned inputs are required "
-                    "for a meaningful difference image."
-                )
-                return _finish(_fail(str(method), "all methods failed"))
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
+                if not _stashed:
+                    logger.error(
+                        "All alignment methods failed (spalipy->swarp->reproject->astroalign->chi2_shift). "
+                        "Skipping template subtraction: aligned inputs are required "
+                        "for a meaningful difference image."
+                    )
+                return _finish_cascade(_fail(str(method), "all methods failed"))
 
             if method == "tweakwcs":
                 # tweakwcs: STScI WCS tweaking + reproject (HST/JWST approach).
                 out = _attempt(_tweakwcs)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_swarp)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_reproject)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_astroalign)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_chi2_shift)
                 if out[0] and out[1]:
-                    return _finish(out)
-                logger.error(
-                    "All alignment methods failed (tweakwcs->swarp->reproject->astroalign->chi2_shift). "
-                    "Skipping template subtraction: aligned inputs are required "
-                    "for a meaningful difference image."
-                )
-                return _finish(_fail(str(method), "all methods failed"))
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
+                if not _stashed:
+                    logger.error(
+                        "All alignment methods failed (tweakwcs->swarp->reproject->astroalign->chi2_shift). "
+                        "Skipping template subtraction: aligned inputs are required "
+                        "for a meaningful difference image."
+                    )
+                return _finish_cascade(_fail(str(method), "all methods failed"))
 
             if method == "chi2_shift":
                 # chi2_shift: cross-correlation for extended-source-dominated fields.
                 out = _attempt(_chi2_shift)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_swarp)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_reproject)
                 if out[0] and out[1]:
-                    return _finish(out)
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
                 out = _attempt(_astroalign)
                 if out[0] and out[1]:
-                    return _finish(out)
-                logger.error(
-                    "All alignment methods failed (chi2_shift->swarp->reproject->astroalign). "
-                    "Skipping template subtraction: aligned inputs are required "
-                    "for a meaningful difference image."
-                )
-                return _finish(_fail(str(method), "all methods failed"))
+                    _c = _try_commit(out)
+                    if _c is not None:
+                        return _finish(_c)
+                if not _stashed:
+                    logger.error(
+                        "All alignment methods failed (chi2_shift->swarp->reproject->astroalign). "
+                        "Skipping template subtraction: aligned inputs are required "
+                        "for a meaningful difference image."
+                    )
+                return _finish_cascade(_fail(str(method), "all methods failed"))
 
             # Unknown method: default to spalipy (RA/DEC pre-matching +
             # spline-warp handles non-homogeneous distortion).
@@ -12828,25 +13243,36 @@ class Templates:
             )
             out = _attempt(_spalipy)
             if out[0] and out[1]:
-                return _finish(out)
+                _c = _try_commit(out)
+                if _c is not None:
+                    return _finish(_c)
             out = _attempt(_swarp)
             if out[0] and out[1]:
-                return _finish(out)
+                _c = _try_commit(out)
+                if _c is not None:
+                    return _finish(_c)
             out = _attempt(_reproject)
             if out[0] and out[1]:
-                return _finish(out)
+                _c = _try_commit(out)
+                if _c is not None:
+                    return _finish(_c)
             out = _attempt(_astroalign)
             if out[0] and out[1]:
-                return _finish(out)
+                _c = _try_commit(out)
+                if _c is not None:
+                    return _finish(_c)
             out = _attempt(_chi2_shift)
             if out[0] and out[1]:
-                return _finish(out)
-            logger.error(
-                "All alignment methods failed. "
-                "Skipping template subtraction: aligned inputs are required "
-                "for a meaningful difference image."
-            )
-            return _finish(_fail(str(method), "all methods failed"))
+                _c = _try_commit(out)
+                if _c is not None:
+                    return _finish(_c)
+            if not _stashed:
+                logger.error(
+                    "All alignment methods failed. "
+                    "Skipping template subtraction: aligned inputs are required "
+                    "for a meaningful difference image."
+                )
+            return _finish_cascade(_fail(str(method), "all methods failed"))
 
         except Exception:
             logger.exception("Error during alignment")
@@ -19132,6 +19558,10 @@ class Templates:
             # -----------------------------------------------------------------
             _nan_mask = np.isfinite(science_data) & np.isfinite(reference_data)
             _nan_regions = ~_nan_mask
+            # Per-side invalid footprints, needed to propagate the masks
+            # through a residual astrometric shift (the shift moves the
+            # reference's invalid footprint with its content).
+            _ref_invalid = ~np.isfinite(reference_data)
             # Masked-but-finite pixels (saturated cores, defects) must not
             # reach the FFT either: their non-linear flux prints as kernel
             # sidelobes across the frame.  They are filled like NaNs and
@@ -19204,25 +19634,87 @@ class Templates:
                     _shift_max = float(ts_cfg.get("zogy_shift_max_px", 3.0) or 3.0)
                 except (TypeError, ValueError):
                     _shift_max = 3.0
+                _shift_est = str(
+                    ts_cfg.get("zogy_shift_estimator", "unnormalized")
+                    or "unnormalized"
+                ).strip().lower()
+                if _shift_est not in ("unnormalized", "phase"):
+                    logger.warning(
+                        "Unknown zogy_shift_estimator=%r; using 'unnormalized'.",
+                        _shift_est,
+                    )
+                    _shift_est = "unnormalized"
                 _sdy, _sdx, _sh_info = _zogy_residual_shift(
                     _sci_clean,
                     _ref_clean,
                     ~_fill_regions,
                     max_shift=_shift_max,
+                    estimator=_shift_est,
                 )
                 if _sh_info.get("applied"):
+                    _pre_shift_mask = int(_fill_regions.sum())
                     _ref_clean = _fourier_shift2(_ref_clean, _sdy, _sdx)
-                    # The Fourier wrap smears frame-edge content into the
-                    # filled footprint; re-fill so the mask footprint is
-                    # unchanged for the kernel stamps and the diff.
+                    # The shift moves the reference's invalid footprint
+                    # with its content: re-evaluate where the shifted
+                    # invalid regions now land and mask them in the
+                    # shared footprint (conservative over-masking is the
+                    # safe direction - a wrongly-unmasked stale pixel
+                    # reaches the kernel solve, an extra masked pixel
+                    # only shrinks the usable area).
+                    _ref_invalid_s = (
+                        _fourier_shift2(_ref_invalid.astype(float), _sdy, _sdx)
+                        > 0.5
+                    )
+                    _fill_regions = _fill_regions | _ref_invalid_s
+                    if _um is not None:
+                        # _um marks unusable pixels on BOTH images.
+                        # Shifting it relocates template-side defects to
+                        # their true displaced positions and additionally
+                        # masks science-side defects at shifted positions
+                        # they never occupy - bounded over-masking by
+                        # |shift| <= zogy_shift_max_px, the safe direction.
+                        _um_shifted = (
+                            _fourier_shift2(_um.astype(float), _sdy, _sdx) > 0.5
+                        )
+                        _fill_regions = _fill_regions | _um_shifted
+                    # Re-fill over the UPDATED footprint so wrapped
+                    # frame-edge content and newly-invalid pixels never
+                    # reach the kernel stamps or the diff.
                     if _fill_regions.any():
                         _ref_clean = np.where(_fill_regions, _ref_fill_val, _ref_clean)
+                    # The per-pixel noise map describes the reference's
+                    # noise at each pixel - it must be shifted alongside
+                    # the reference so the variances still describe the
+                    # same pixels, and pixels the shifted invalid mask
+                    # now covers carry no measured noise.
+                    if _sr_map is not None:
+                        _sr_map = _fourier_shift2(_sr_map, _sdy, _sdx)
+                        _sr_map[_ref_invalid_s] = np.nan
+                        logger.info(
+                            "ZOGY: shifted per-pixel reference noise map "
+                            "by dx=%+.3f dy=%+.3f px.",
+                            _sdx,
+                            _sdy,
+                        )
+                    _new_masked = int(_fill_regions.sum()) - _pre_shift_mask
+                    logger.debug(
+                        "ZOGY: shift masked %d additional pixels "
+                        "(ref-invalid footprint moved by the correction).",
+                        _new_masked,
+                    )
                     _zogy_shift_dy, _zogy_shift_dx = _sdy, _sdx
                     logger.info(
                         "ZOGY: applied residual astrometric shift "
-                        "dx=%+.3f dy=%+.3f px (post-corr residual %.3f px).",
+                        "dx=%+.3f dy=%+.3f px (estimator=%s, split_err=%s, "
+                        "post-corr residual %.3f px).",
                         _sdx,
                         _sdy,
+                        _sh_info.get("estimator", "?"),
+                        (
+                            "%.3f" % _sh_info["split_err"]
+                            if _sh_info.get("split_err") is not None
+                            else "n/a"
+                        ),
                         _sh_info.get("residual", np.nan),
                     )
                 else:
@@ -19485,22 +19977,38 @@ class Templates:
                     # so solving at the full Wiener window hands the fit
                     # hundreds of unconstrained pixels that grow into
                     # far-field sidelobes (TDP8_2 r: neg 0.52 at hw=12 vs
-                    # 0.40 at hw=8 on identical stamps).  Solve the
-                    # PSF-scaled compact support first and only escalate
-                    # to the configured cap when the compact kernel
-                    # cannot reach the mapping (residual cap).
-                    _hw_f = max(
-                        _fwhm_val(_fwhm_s_psf) or 0.0,
-                        _fwhm_val(_fwhm_t_psf) or 0.0,
-                    )
-                    _hw_ad = (
-                        min(
-                            max(int(round(0.8 * _hw_f + 3.0)), 6),
+                    # 0.40 at hw=8 on identical stamps).  The stencil must
+                    # be sized to the *kernel* width
+                    # sigma_k = sqrt(FWHM_t^2 - FWHM_s^2)/2.35482, not the
+                    # PSF width: surplus near-flat taps beyond ~4 sigma_k
+                    # degenerate against the fitted b0 background term and
+                    # wander the kernel sum, and the within-tolerance
+                    # unit-renormalization then applies that wander as a
+                    # coherent flux offset on every source (measured on
+                    # injection trials: ~+1% at hw=8 for sigma_k=1.5 px,
+                    # tests/test_injection_recovery.py).  Solve the
+                    # kernel-scaled compact support first and only
+                    # escalate to the configured cap when the compact
+                    # kernel cannot reach the mapping (residual cap).
+                    _hw_src_f = _fwhm_val(
+                        _fwhm_t_psf if _d == "REF" else _fwhm_s_psf
+                    ) or 0.0
+                    _hw_tgt_f = _fwhm_val(
+                        _fwhm_s_psf if _d == "REF" else _fwhm_t_psf
+                    ) or 0.0
+                    if _hw_src_f > 0 and _hw_tgt_f > 0:
+                        _sig_k = (
+                            max(_hw_tgt_f ** 2 - _hw_src_f ** 2, 0.0) ** 0.5
+                        ) / 2.3548200450309493
+                        # 4 sigma_k of kernel extent + 1 px of residual
+                        # misregistration margin, floor 5 so a near-delta
+                        # kernel still has shift room.
+                        _hw_ad = min(
+                            max(int(4.0 * _sig_k + 1.0), 5),
                             _lsq_hwcap,
                         )
-                        if _hw_f > 0
-                        else _lsq_hwcap
-                    )
+                    else:
+                        _hw_ad = _lsq_hwcap
                     _hw_ladder = (
                         [_hw_ad] if _hw_ad >= _lsq_hwcap else [_hw_ad, _lsq_hwcap]
                     )
