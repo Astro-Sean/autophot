@@ -7219,7 +7219,7 @@ class Limits:
                 detected_recovered,
                 yerr=detected_recovered_err,
                 fmt='o',
-                ms=get_marker_size('medium') ** 2,
+                ms=get_marker_size('medium'),
                 color=get_okabe_color('blue'),
                 ecolor='lightgrey',
                 alpha=get_alpha('dark'),
