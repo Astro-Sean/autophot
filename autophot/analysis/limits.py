@@ -1836,6 +1836,7 @@ class Limits:
         target_is_nondetection: bool | None = None,
         primed_trials: dict | None = None,
         primed_target: dict | None = None,
+        preset_uncal: dict | None = None,
         target_flux: float | None = None,
         target_flux_err: float | None = None,
         target_snr: float | None = None,
@@ -1895,6 +1896,18 @@ class Limits:
                           fall back to scaling the full error.
         primed_target   : same as ``primed_trials`` but for the
                           target-position trial stream.
+        preset_uncal    : optional {"result": UncertaintyCalibrationResult,
+                          "method": str} from a previous call on the same
+                          image/PSF/config (the primary S/N run in the
+                          multi-S/N driver).  The empirical uncertainty
+                          factor is a property of the image error model,
+                          not of the S/N threshold, but primed runs reuse
+                          the primary's trials and can no longer measure it
+                          themselves.  When given (and passing the same
+                          clip/shrink gates), this call applies that factor
+                          to its detection gate so every threshold limit
+                          shares one error convention; None re-measures
+                          from this call's own trials.
         target_flux     : optional measured flux already sitting at the
                           target pixel (e-/s on the photometric scale --
                           the pipeline's own flux_PSF or flux_AP).  When
@@ -4427,33 +4440,40 @@ class Limits:
                 # hundreds of extra trials whose saturated-regime z-scores
                 # then dominated the gate-calibration sample.)
                 m_bright = float(initialGuess) if np.isfinite(initialGuess) else -5.0
-                c_bright, _, f_bright, _ = run_trials_at_mag(m_bright, pool=pool)
+                c_bright, _, f_bright, ferr_bright = run_trials_at_mag(m_bright, pool=pool)
                 going_faint = c_bright >= completeness_target
                 m_faint, c_faint = m_bright, c_bright
-                f_faint = f_bright
-                bracket_steps.append((m_bright, c_bright, f_bright, np.nan))
+                f_faint, ferr_faint = f_bright, ferr_bright
+                bracket_steps.append((m_bright, c_bright, f_bright, ferr_bright))
 
                 for _ in range(max_steps):
                     m_test = m_faint + step if going_faint else m_bright - step
-                    c_test, _, f_test, _ = run_trials_at_mag(m_test, pool=pool)
-                    bracket_steps.append((m_test, c_test, f_test, np.nan))
+                    c_test, _, f_test, ferr_test = run_trials_at_mag(m_test, pool=pool)
+                    bracket_steps.append((m_test, c_test, f_test, ferr_test))
 
                     if going_faint:
                         # Track the last detected point so bisection starts from
                         # the final detected endpoint, not the initial guess.
-                        prev_m, prev_c, prev_f = m_faint, c_faint, f_faint
-                        m_faint, c_faint = m_test, c_test
-                        f_faint = f_test
+                        prev_m, prev_c, prev_f, prev_fe = (
+                            m_faint, c_faint, f_faint, ferr_faint,
+                        )
+                        m_faint, c_faint, f_faint, ferr_faint = (
+                            m_test, c_test, f_test, ferr_test,
+                        )
                         if c_faint < completeness_target:
                             # The detected endpoint is the previous step.
-                            m_bright, c_bright, f_bright = prev_m, prev_c, prev_f
+                            m_bright, c_bright, f_bright, ferr_bright = (
+                                prev_m, prev_c, prev_f, prev_fe,
+                            )
                             break
                     else:
                         # Stepping brighter: advance the bright frontier on
                         # every trial, otherwise m_test (anchored on m_bright)
                         # retries the same magnitude each iteration.  m_faint
                         # stays the undetected (fainter) end.
-                        m_bright, c_bright, f_bright = m_test, c_test, f_test
+                        m_bright, c_bright, f_bright, ferr_bright = (
+                            m_test, c_test, f_test, ferr_test,
+                        )
                         if c_test >= completeness_target:
                             break
 
@@ -4471,27 +4491,34 @@ class Limits:
                         float(initialGuess) + 2.0,
                     ):
                         m_bright = float(guess)
-                        c_bright, _, f_bright, _ = run_trials_at_mag(m_bright, pool=pool)
+                        c_bright, _, f_bright, ferr_bright = run_trials_at_mag(m_bright, pool=pool)
                         going_faint = c_bright >= completeness_target
                         m_faint, c_faint = m_bright, c_bright
-                        f_faint = f_bright
-                        bracket_steps.append((m_bright, c_bright, f_bright, np.nan))
+                        f_faint, ferr_faint = f_bright, ferr_bright
+                        bracket_steps.append((m_bright, c_bright, f_bright, ferr_bright))
                         for _ in range(35):
                             m_test = m_faint + step if going_faint else m_bright - step
-                            c_test, _, f_test, _ = run_trials_at_mag(m_test, pool=pool)
-                            bracket_steps.append((m_test, c_test, f_test, np.nan))
+                            c_test, _, f_test, ferr_test = run_trials_at_mag(m_test, pool=pool)
+                            bracket_steps.append((m_test, c_test, f_test, ferr_test))
                             if going_faint:
-                                prev_m, prev_c, prev_f = m_faint, c_faint, f_faint
-                                m_faint, c_faint = m_test, c_test
-                                f_faint = f_test
+                                prev_m, prev_c, prev_f, prev_fe = (
+                                    m_faint, c_faint, f_faint, ferr_faint,
+                                )
+                                m_faint, c_faint, f_faint, ferr_faint = (
+                                    m_test, c_test, f_test, ferr_test,
+                                )
                                 if c_faint < completeness_target:
-                                    m_bright, c_bright, f_bright = prev_m, prev_c, prev_f
+                                    m_bright, c_bright, f_bright, ferr_bright = (
+                                        prev_m, prev_c, prev_f, prev_fe,
+                                    )
                                     break
                             else:
                                 # Stepping brighter: advance the bright
                                 # frontier every trial (see above); m_faint
                                 # stays the undetected end.
-                                m_bright, c_bright, f_bright = m_test, c_test, f_test
+                                m_bright, c_bright, f_bright, ferr_bright = (
+                                    m_test, c_test, f_test, ferr_test,
+                                )
                                 if c_test >= completeness_target:
                                     break
                         bracketed = (c_bright >= completeness_target) and (
@@ -4535,7 +4562,27 @@ class Limits:
                         hi_f = float(f_faint) if "f_faint" in locals() else np.nan
                     except Exception:
                         hi_f = np.nan
-                    bisect_steps = [(lo_m, lo_c, lo_f, np.nan), (hi_m, hi_c, hi_f, np.nan)]
+
+                    def _endpoint_ferr(mv):
+                        # Flux-error slot for the seeded endpoints: the trial
+                        # cache holds the per-mag median error already
+                        # (run_trials_at_mag's 4th element), so the
+                        # injection-recovery plot gets real error bars on
+                        # these points instead of NaN.
+                        _row = _trial_cache.get(f"{float(mv):.12f}")
+                        if _row is not None and len(_row) > 3:
+                            try:
+                                _fe = float(_row[3])
+                            except (TypeError, ValueError):
+                                _fe = np.nan
+                            if np.isfinite(_fe):
+                                return _fe
+                        return np.nan
+
+                    bisect_steps = [
+                        (lo_m, lo_c, lo_f, _endpoint_ferr(lo_m)),
+                        (hi_m, hi_c, hi_f, _endpoint_ferr(hi_m)),
+                    ]
 
                     for _ in range(30):
                         mid_m = 0.5 * (lo_m + hi_m)
@@ -4614,39 +4661,66 @@ class Limits:
                     # calibrated gate.
                     _snr_gate_factor = 1.0
                     try:
+                        # A preset (multi-S/N driver) supplies the factor
+                        # measured by the primary threshold run: the
+                        # calibration is an error-model property, not a
+                        # threshold property, and primed runs reuse the
+                        # primary's trials so cannot re-measure it.  The
+                        # preset still passes the same clip/shrink gates.
+                        _preset_res = None
+                        if preset_uncal is not None and isinstance(
+                            preset_uncal, dict
+                        ):
+                            _preset_res = preset_uncal.get("result")
                         if (
                             np.isfinite(inject_lmag)
-                            and _uncal_collect
                             and bool(lim_cfg.get("recovery_calibrate_snr", True))
                             and bool(lim_cfg.get("uncal_apply", True))
-                            and len(_uncal_rows) > 0
+                            and (
+                                (_uncal_collect and len(_uncal_rows) > 0)
+                                or _preset_res is not None
+                            )
                         ):
-                            from .uncertainty_calibration import (
-                                calibrate_uncertainties,
-                            )
-
-                            _cal_arr = np.asarray(_uncal_rows, dtype=float)
-                            _cal_res = calibrate_uncertainties(
-                                _cal_arr[:, 0], _cal_arr[:, 1], _cal_arr[:, 2],
-                                min_sources=int(
-                                    lim_cfg.get("uncal_min_sources", 30)
-                                ),
-                                n_trials=_uncal_n_total,
-                                group_min_sources=int(
-                                    lim_cfg.get("uncal_group_min_sources", 15)
-                                ),
-                                max_group_factor_ratio=float(
-                                    lim_cfg.get("uncal_group_max_ratio", 1.5)
-                                ),
-                                max_invalid_fraction=float(
-                                    lim_cfg.get(
-                                        "uncal_max_invalid_fraction", 0.3
+                            if _preset_res is not None:
+                                _cal_res = _preset_res
+                                _kc = float(
+                                    getattr(
+                                        _cal_res, "calibration_factor", np.nan
                                     )
-                                ),
-                            )
-                            _kc = float(
-                                getattr(_cal_res, "calibration_factor", np.nan)
-                            )
+                                )
+                                logger.info(
+                                    "[LIMMAG] Reusing primary-run uncertainty "
+                                    "calibration factor %.3f for the "
+                                    "detection gate (preset).",
+                                    _kc,
+                                )
+                            else:
+                                from .uncertainty_calibration import (
+                                    calibrate_uncertainties,
+                                )
+
+                                _cal_arr = np.asarray(_uncal_rows, dtype=float)
+                                _cal_res = calibrate_uncertainties(
+                                    _cal_arr[:, 0], _cal_arr[:, 1], _cal_arr[:, 2],
+                                    min_sources=int(
+                                        lim_cfg.get("uncal_min_sources", 30)
+                                    ),
+                                    n_trials=_uncal_n_total,
+                                    group_min_sources=int(
+                                        lim_cfg.get("uncal_group_min_sources", 15)
+                                    ),
+                                    max_group_factor_ratio=float(
+                                        lim_cfg.get("uncal_group_max_ratio", 1.5)
+                                    ),
+                                    max_invalid_fraction=float(
+                                        lim_cfg.get(
+                                            "uncal_max_invalid_fraction", 0.3
+                                        )
+                                    ),
+                                )
+                                _kc = float(
+                                    getattr(_cal_res, "calibration_factor", np.nan)
+                                )
                             _cal_factor_measured = _kc
                             _clip = lim_cfg.get("uncal_factor_clip", [0.5, 2.0])
                             _c_lo, _c_hi = float(_clip[0]), float(_clip[1])
@@ -6567,9 +6641,10 @@ class Limits:
         """
         logger = logging.getLogger(__name__.rsplit(".", 1)[-1])
 
+        recovery_method_upper = str(recovery_method).strip().upper()
+
         # The apparent-mag axis uses the zeropoint for the recovery method.
         if image_zeropoint is not None:
-            recovery_method_upper = str(recovery_method).strip().upper()
             if recovery_method_upper in ("PSF", "EMCEE"):
                 selected_zeropoint = image_zeropoint.get("PSF", {}).get("zeropoint", zeropoint)
             else:  # AP method
@@ -6801,10 +6876,20 @@ class Limits:
         ax.set_ylabel("Recovery fraction [%]", fontsize=9)
 
         # Apparent-magnitude secondary axis, if a zeropoint is available.
+        # The injected instrumental scale is the recovery method's own: for
+        # AP recovery through a rescaled diff aperture the reported apparent
+        # limit carries the aperture residual (main.py: lim_mag + ZP + resid),
+        # so the axis must too -- otherwise the top axis disagrees with the
+        # reported value by the residual.
         secax = None
         if _drew_data and selected_zeropoint is not None and np.isfinite(
             float(selected_zeropoint)
         ):
+            _ap_rs = (
+                _ap_diff_resid(self.input_yaml)
+                if recovery_method_upper == "AP"
+                else 0.0
+            )
             # A non-finite zeropoint (fit failed on this field) would
             # poison the transform and crash the draw with
             # "Axis limits cannot be NaN or Inf".
@@ -6812,8 +6897,8 @@ class Limits:
             secax = ax.secondary_xaxis(
                 "top",
                 functions=(
-                    lambda m, zp=_zp: m + zp,
-                    lambda m, zp=_zp: m - zp,
+                    lambda m, zp=_zp, rs=_ap_rs: m + zp + rs,
+                    lambda m, zp=_zp, rs=_ap_rs: m - zp - rs,
                 ),
             )
             secax.set_xlabel("Apparent Magnitude [mag]")
@@ -6974,7 +7059,25 @@ class Limits:
         if not np.isfinite(zp_eff):
             zp_eff = 0.0
             logger.info("No zeropoint available; injection-recovery plot uses instrumental magnitudes.")
-        injected_apparent = inst_mags + zp_eff
+        recovery_method_upper = (
+            str(recovery_method).strip().upper()
+            if recovery_method is not None
+            else "AP"
+        )
+        # AP recovery measures through the rescaled diff aperture; the
+        # residual puts the recovered inst scale back on the ZP_AP scale.
+        # Both axes must carry it: the injected magnitudes are on the
+        # rescaled scale (that is what the trials inject), so the
+        # injected->apparent conversion needs the same residual the
+        # recovered side and the reported limit carry
+        # (main.py: lim_mag + ZP + resid).  Without it the 1:1 locus is
+        # offset by the residual for AP on a rescaled diff aperture.
+        _rec_resid = (
+            _ap_diff_resid(self.input_yaml)
+            if recovery_method_upper == "AP"
+            else 0.0
+        )
+        injected_apparent = inst_mags + zp_eff + _rec_resid
         # TODO: Add zeropoint error propagation when zeropoint error is available
 
         # Convert recovered flux to instrumental magnitude, then to apparent
@@ -6983,7 +7086,6 @@ class Limits:
         # - PSF/EMCEE methods: flux_hat is the PSF flux parameter (dimensionless scaling factor)
         #   To convert to physical flux rate: flux_e_per_s = flux_hat * counts_ref / exposure_time
         
-        recovery_method_upper = str(recovery_method).strip().upper() if recovery_method is not None else "AP"
         if recovery_method_upper == "AP":
             # flux_AP is already e-/s; non-positive flux -> NaN, matching
             # functions.mag.
@@ -7030,11 +7132,6 @@ class Limits:
                     recovered_inst_err = np.full_like(recovered_inst, np.nan)
         
         logger.info("Debug: recovered_inst sample: %s", recovered_inst[:3])
-        # AP recovery measures through the rescaled diff aperture; the
-        # residual puts the recovered inst scale back on the ZP_AP scale.
-        _rec_resid = (
-            _ap_diff_resid(self.input_yaml) if recovery_method_upper == "AP" else 0.0
-        )
         recovered_apparent = recovered_inst + zp_eff + _rec_resid
         # Apparent error omits the (unknown) zeropoint error term for now.
         if recovered_inst_err is not None:
@@ -7179,7 +7276,7 @@ class Limits:
             )
 
         if np.isfinite(inject_lmag):
-            limit_apparent = inject_lmag + zp_eff
+            limit_apparent = inject_lmag + zp_eff + _rec_resid
             ax.axvline(
                 x=limit_apparent,
                 color=get_okabe_color('red'),
@@ -7426,6 +7523,16 @@ class Limits:
         # different Monte-Carlo draw, and repeated photometry is skipped.
         primed_field = None
         primed_target = None
+        # The uncertainty calibration factor is a property of the image
+        # error model, not of the S/N threshold.  Only the first (primary)
+        # run draws fresh trials and can measure it; later primed runs
+        # reuse those trials and cannot.  Capture the primary run's
+        # calibration, pass it as a preset to every later threshold so all
+        # limits share one error convention, and restore it on
+        # ``self.last_uncal`` at the end (the last primed run resets it to
+        # None, which would otherwise leave main.py without a factor to
+        # scale the delivered error columns with).
+        _first_uncal = None
 
         # One limiting magnitude per S/N threshold; individual plots are
         # suppressed because a single combined plot is drawn at the end.
@@ -7452,6 +7559,7 @@ class Limits:
                     target_is_nondetection=target_is_nondetection,
                     primed_trials=primed_field,
                     primed_target=primed_target,
+                    preset_uncal=_first_uncal,
                     target_flux=target_flux,
                     target_flux_err=target_flux_err,
                     target_snr=target_snr,
@@ -7463,6 +7571,20 @@ class Limits:
                 if primed_field is None:
                     primed_field = detail.get("trial_products") or None
                     primed_target = detail.get("target_trial_products") or None
+                if _first_uncal is None:
+                    _first_uncal = getattr(self, "last_uncal", None)
+                    if _first_uncal is not None:
+                        logger.info(
+                            "Preserving primary-run uncertainty calibration "
+                            "(factor %.3f) for all S/N thresholds.",
+                            float(
+                                getattr(
+                                    _first_uncal.get("result"),
+                                    "calibration_factor",
+                                    np.nan,
+                                )
+                            ),
+                        )
                 limit = detail["inject_lmag"]
                 all_details.append(detail)
                 # Normalize the key to float so [3, 5] and [3.0, 5.0] produce
@@ -7523,5 +7645,12 @@ class Limits:
                 self._plot_completeness_combined(all_details)
             except Exception as exc:
                 logger.warning("Combined completeness plot failed: %s", exc)
-        
+
+        # Restore the primary run's calibration: the last (primed) run
+        # resets ``self.last_uncal`` to None or overwrites it with its own
+        # sparser sample, and downstream consumers (main.py's output-error
+        # scaling) expect the calibration that gates the adopted limit.
+        if _first_uncal is not None:
+            self.last_uncal = _first_uncal
+
         return results
