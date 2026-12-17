@@ -18,8 +18,10 @@ import pathlib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent / "autophot"
 
-# Measured baseline (AST scan, this test's own logic) at introduction.
-SILENT_BROAD_EXCEPT_BASELINE = 379
+# Measured baseline (AST scan, this test's own logic); 379 at
+# introduction, lowered to 345 after pipeline/main.py handlers gained
+# logging.
+SILENT_BROAD_EXCEPT_BASELINE = 345
 
 _LOG_FUNCS = {
     "info", "warning", "warn", "error", "debug", "exception", "critical",
