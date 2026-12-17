@@ -998,7 +998,7 @@ class Find_FWHM:
                     )
                     ax.plot(
                         df_out["m_inst"], df_out["m_peak"],
-                        "x", ms=get_marker_size('medium') ** 2,
+                        "x", ms=get_marker_size('medium'),
                         color=outlier_color, alpha=get_alpha('medium'),
                         label=f"Outliers [{len(df_out)}]",
                         zorder=3,
@@ -1029,7 +1029,7 @@ class Find_FWHM:
                 else:
                     ax.plot(
                         df_lin["m_inst"], df_lin["m_peak"],
-                        "o", ms=get_marker_size('medium') ** 2,
+                        "o", ms=get_marker_size('medium'),
                         color=inlier_color, alpha=get_alpha('dark'),
                         label=f"Inliers [{len(df_lin)}]",
                     )
