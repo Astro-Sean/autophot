@@ -1613,3 +1613,115 @@ class TestConfigDetectionLimit:
             _return_details=True,
         )
         assert det["snr_limit"] == pytest.approx(5.0)
+
+
+class TestMultiSnrCalibrationPreservation:
+    """The multi-S/N driver must keep ONE error convention across all
+    thresholds.  Only the primary (first) run draws fresh trials and can
+    measure the empirical uncertainty factor; later primed runs reuse
+    those trials.  Regression pin for a real-frame defect (SN2024pba
+    2025-02-09): the last primed run reset ``self.last_uncal`` to None,
+    so main.py never scaled the delivered error columns, and the
+    secondary threshold was gated on raw (uncalibrated) S/N, producing
+    ``limiting_mag_3s2n == limiting_mag_5s2n`` on frames with a strong
+    calibration factor."""
+
+    @staticmethod
+    def _fake_result(k):
+        return SimpleNamespace(
+            calibration_factor=k,
+            n_sources=9999,
+            z_mad_std=k,
+            bias_frac=0.0,
+            fraction_within_1sigma=0.68,
+            fraction_within_2sigma=0.95,
+            shrink_safe=True,
+            to_dict=lambda: {"calibration_factor": k},
+        )
+
+    def _run_multi(self, monkeypatch, k_fake=1.3):
+        import autophot.analysis.uncertainty_calibration as uc
+
+        monkeypatch.setattr(
+            uc,
+            "calibrate_uncertainties",
+            lambda *a, **k: self._fake_result(k_fake),
+        )
+        yaml = _lim_cfg(
+            limiting_magnitude={
+                "snr_thresholds": [3.0, 5.0],
+                "report_all_limits": True,
+                "uncal_min_sources": 10,
+                "uncal_factor_clip": [0.5, 2.0],
+            }
+        )
+        lim = Limits(yaml)
+        img = _noise_image()
+        res = lim.get_injected_limits_multi_snr(
+            full_image=img,
+            position=(80.0, 80.0),
+            initialGuess=-3.5,
+            snr_thresholds=[3.0, 5.0],
+            plot=False,
+            background_rms=np.full_like(img, 20.0),
+            n_jobs=1,
+        )
+        return lim, res
+
+    def test_primary_calibration_survives_primed_runs(self, monkeypatch):
+        k_fake = 1.3
+        lim, res = self._run_multi(monkeypatch, k_fake)
+        # The primary run's calibration must survive the later primed run:
+        # previously the last run reset last_uncal to None and main.py
+        # could no longer scale the delivered error columns.
+        assert lim.last_uncal is not None
+        assert float(lim.last_uncal["result"].calibration_factor) == pytest.approx(
+            k_fake
+        )
+        # Both thresholds share the primary's gate factor: the secondary
+        # (primed) run must inherit the calibration instead of re-gating
+        # the same trials on raw S/N.
+        assert res["snr_3.0"]["snr_gate_factor"] == pytest.approx(k_fake)
+        assert res["snr_5.0"]["snr_gate_factor"] == pytest.approx(k_fake)
+        # One error convention: a stricter S/N threshold cannot give a
+        # deeper (fainter) limit than a looser one.
+        assert res["snr_3.0"]["valid"] and res["snr_5.0"]["valid"]
+        assert res["snr_5.0"]["limiting_mag"] <= res["snr_3.0"]["limiting_mag"]
+
+    def test_no_calibration_keeps_raw_gates(self, monkeypatch):
+        # When the primary measures no usable factor, all thresholds stay
+        # on the raw gate and the driver must not fabricate a calibration.
+        import autophot.analysis.uncertainty_calibration as uc
+
+        monkeypatch.setattr(
+            uc,
+            "calibrate_uncertainties",
+            lambda *a, **k: self._fake_result(3.5),  # outside the [0.5, 2.0] clip
+        )
+        yaml = _lim_cfg(
+            limiting_magnitude={
+                "snr_thresholds": [3.0, 5.0],
+                "report_all_limits": True,
+                "uncal_min_sources": 10,
+                "uncal_factor_clip": [0.5, 2.0],
+            }
+        )
+        lim = Limits(yaml)
+        img = _noise_image()
+        res = lim.get_injected_limits_multi_snr(
+            full_image=img,
+            position=(80.0, 80.0),
+            initialGuess=-3.5,
+            snr_thresholds=[3.0, 5.0],
+            plot=False,
+            background_rms=np.full_like(img, 20.0),
+            n_jobs=1,
+        )
+        # The out-of-clip factor was refused for the gate, and the driver
+        # must not restore a factor that was never applied.
+        assert res["snr_3.0"]["snr_gate_factor"] == pytest.approx(1.0)
+        assert res["snr_5.0"]["snr_gate_factor"] == pytest.approx(1.0)
+        assert lim.last_uncal is not None  # measured but refused
+        assert float(lim.last_uncal["result"].calibration_factor) == pytest.approx(
+            3.5
+        )
