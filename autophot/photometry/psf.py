@@ -61,12 +61,12 @@ from mpl_toolkits.axes_grid1 import make_axes_locatable
 from mpl_toolkits.mplot3d import Axes3D  # noqa: F401  (needed for 3D projection)
 from scipy.ndimage import (
     gaussian_filter,
-    map_coordinates,
     maximum_filter,
 )
 from scipy.spatial import cKDTree
 from scipy.fft import fft2, fftshift
 from scipy.optimize import least_squares
+from scipy.signal import fftconvolve
 from scipy.special import gammaincc
 from types import SimpleNamespace
 from typing import Optional, Any
@@ -1170,8 +1170,6 @@ def pixel_integrate_oversampled(data: np.ndarray, oversampling: int) -> np.ndarr
         taps = np.ones(k)
     taps = taps / taps.sum()
     box = np.outer(taps, taps)
-
-    from scipy.signal import fftconvolve
 
     conv = fftconvolve(arr, box, mode="same")
     total = float(np.nansum(conv))
@@ -2574,6 +2572,29 @@ def clean_epsf_stamp(
     return out
 
 
+def _psf_sampling_pair(oversampling):
+    """Validate an ePSF oversampling factor as a ``(ky, kx)`` int pair."""
+    values = np.atleast_1d(np.asarray(oversampling, dtype=float))
+    if (
+        values.shape not in ((1,), (2,))
+        or not np.all(np.isfinite(values))
+        or np.any(values < 1)
+        or np.any(values != np.floor(values))
+    ):
+        raise ValueError(
+            "Expected one or two positive integer oversampling factors"
+        )
+    return int(values[0]), int(values[-1])
+
+
+def _carry_holdout_scatter(source, model):
+    """Copy the held-out validation scatter onto a derived PSF model."""
+    scatter = getattr(source, "_autophot_holdout_flux_scatter", None)
+    if scatter is not None:
+        model._autophot_holdout_flux_scatter = scatter
+    return model
+
+
 def convolve_psf_stamp(
     psf_data: np.ndarray,
     kernel_2d: np.ndarray,
@@ -2584,96 +2605,61 @@ def convolve_psf_stamp(
 
     The ePSF array samples the continuous PSF on a grid ``oversampling``
     times finer than the detector pixels.  A native-pixel kernel (e.g. the
-    SFFT matching kernel or a Gaussian difference kernel) must therefore be
-    applied in native pixel space: the ePSF is resampled onto the native
-    grid, convolved, then resampled back onto the original oversampled grid.
-
-    Resampling uses `scipy.ndimage.map_coordinates` with the exact grid
-    mapping ``over = c_over + k * (native - c_native)`` rather than
-    `scipy.ndimage.zoom`, whose ``(n_in - 1)/(n_out - 1)`` index mapping
-    introduces a fractional stretch (e.g. ~1.7% for a 101 px stamp at 4x)
-    and a half-pixel class of centre offsets for even oversampling factors.
-    At integer sample coordinates (odd cutouts under the photutils ePSF
-    convention) the cubic interpolant returns the exact grid values, so the
-    downsampling is a lossless strided extraction in the common case.
+    SFFT matching kernel or a Gaussian difference kernel) is applied to
+    every phase of that grid at once: each detector-pixel offset in the
+    kernel corresponds to a shift of ``oversampling`` samples on the ePSF
+    grid, so the kernel is laid out on a zero-padded support whose taps
+    are separated by ``oversampling`` samples and convolved directly.
+    The PSF itself is never resampled, which preserves the sub-pixel
+    phase structure that a downsample-convolve-upsample round trip
+    corrupts at half-pixel phase offsets.
 
     Parameters
     ----------
     psf_data : np.ndarray
         PSF image on the (possibly oversampled) ePSF grid.
     kernel_2d : np.ndarray
-        Convolution kernel defined in *native* detector pixels.
-    oversampling : int
-        ePSF oversampling factor k (1 = already native resolution).
+        Convolution kernel defined in *native* detector pixels; must have
+        odd dimensions so it has a well-defined centre tap.
+    oversampling : int or (int, int)
+        ePSF oversampling factor(s) ``(ky, kx)`` (1 = already native
+        resolution).
     return_stages : bool
-        If True, also return the intermediate native-resolution arrays
-        (pre- and post-convolution) for diagnostics/plotting.
+        If True, also return the native-resolution arrays (pre- and
+        post-convolution) extracted at the phase containing the stamp
+        centre, for diagnostics/plotting.
 
     Returns
     -------
     conv : np.ndarray
-        Convolved PSF on the original grid, renormalized to unit sum in
-        native space (when the convolved flux is positive and finite).
+        Convolved PSF on the original grid, renormalized so its sum is
+        ``ky * kx`` (the photutils unit-flux convention on the oversampled
+        grid).
     (native_in, native_out) : tuple of np.ndarray, only if return_stages
     """
-    from scipy.signal import fftconvolve
-
     data = np.asarray(psf_data, dtype=float)
     kernel = np.asarray(kernel_2d, dtype=float)
-    try:
-        k = int(np.atleast_1d(oversampling)[0])
-    except (TypeError, ValueError, IndexError):
-        k = 1
-    k = max(1, k)
-
+    ky, kx = _psf_sampling_pair(oversampling)
+    for name, arr in (("PSF", data), ("kernel", kernel)):
+        if arr.ndim != 2 or not arr.size or not np.isfinite(arr).all():
+            raise ValueError(f"{name} must be a finite, nonempty 2-D array")
+    if any(n % 2 == 0 for n in kernel.shape):
+        raise ValueError("A centered kernel needs odd dimensions")
+    # Each detector-pixel shift moves by a whole sampling period on the
+    # ePSF grid.
+    h, w = kernel.shape
+    taps = np.zeros(((h - 1) * ky + 1, (w - 1) * kx + 1))
+    taps[::ky, ::kx] = kernel
+    conv = fftconvolve(data, taps, mode="same")
+    total = float(conv.sum())
+    if not np.isfinite(total) or total <= 0:
+        raise ValueError("Convolved PSF must have finite positive flux")
+    conv *= (ky * kx) / total
+    if not return_stages:
+        return conv
     sy, sx = data.shape
-    cy_over, cx_over = (sy - 1) / 2.0, (sx - 1) / 2.0
-
-    # Native grid size.  photutils ePSF grids satisfy S = k*n + 1 (even k)
-    # or S = k*n (odd k); n = round((S - 1)/k) recovers n in both cases.
-    ny = max(1, int(round((sy - 1) / k)))
-    nx = max(1, int(round((sx - 1) / k)))
-    cy_nat, cx_nat = (ny - 1) / 2.0, (nx - 1) / 2.0
-
-    if k > 1:
-        # Native pixel j samples the oversampled grid at
-        # c_over + k * (j - c_nat).
-        jy = cy_over + k * (np.arange(ny) - cy_nat)
-        jx = cx_over + k * (np.arange(nx) - cx_nat)
-        gy, gx = np.meshgrid(jy, jx, indexing="ij")
-        native = map_coordinates(
-            data, [gy, gx], order=3, mode="constant", cval=0.0
-        )
-    else:
-        native = data
-
-    conv_native = fftconvolve(native, kernel, mode="same")
-    total = float(np.nansum(conv_native))
-    if np.isfinite(total) and total > 0:
-        conv_native = conv_native / total
-
-    if k > 1:
-        # Oversampled index p maps back to native coordinate
-        # c_nat + (p - c_over)/k.
-        py = cy_nat + (np.arange(sy) - cy_over) / k
-        px = cx_nat + (np.arange(sx) - cx_over) / k
-        gy2, gx2 = np.meshgrid(py, px, indexing="ij")
-        conv = map_coordinates(
-            conv_native, [gy2, gx2], order=3, mode="constant", cval=0.0
-        )
-        # A cubic interpolant of a unit-sum native stamp only approximates
-        # sum == k^2 on the oversampled grid (the photutils unit-flux
-        # convention).  Renormalize so every fitted flux inherits the exact
-        # scale.
-        _conv_sum = float(np.nansum(conv))
-        if np.isfinite(_conv_sum) and _conv_sum > 0:
-            conv = conv * (float(k * k) / _conv_sum)
-    else:
-        conv = conv_native
-
-    if return_stages:
-        return conv, native, conv_native
-    return conv
+    y0, x0 = (sy // 2) % ky, (sx // 2) % kx
+    return conv, data[y0::ky, x0::kx], conv[y0::ky, x0::kx]
 
 
 def convolve_epsf_with_kernel(epsf_model, kernel_2d):
@@ -2688,15 +2674,10 @@ def convolve_epsf_with_kernel(epsf_model, kernel_2d):
         convolution (for diagnostics).
     """
     data = np.asarray(epsf_model.data, dtype=float)
-    oversamp = getattr(epsf_model, "oversampling", 1)
-    try:
-        k = int(np.atleast_1d(oversamp)[0])
-    except (TypeError, ValueError, IndexError):
-        k = 1
-    k = max(1, k)
+    ky, kx = _psf_sampling_pair(getattr(epsf_model, "oversampling", 1))
 
     conv, native, conv_native = convolve_psf_stamp(
-        data, kernel_2d, k, return_stages=True
+        data, kernel_2d, (ky, kx), return_stages=True
     )
 
     flux = getattr(epsf_model, "flux", 1.0)
@@ -2708,9 +2689,9 @@ def convolve_epsf_with_kernel(epsf_model, kernel_2d):
         x_0=float(getattr(x_0, "value", x_0)),
         y_0=float(getattr(y_0, "value", y_0)),
         origin=getattr(epsf_model, "origin", None),
-        oversampling=k,
+        oversampling=(ky, kx),
     )
-    return model, native, conv_native
+    return _carry_holdout_scatter(epsf_model, model), native, conv_native
 
 
 def convolve_gridded_epsf_with_kernel(epsf_model, kernels):
@@ -2742,21 +2723,16 @@ def convolve_gridded_epsf_with_kernel(epsf_model, kernels):
         raise ValueError(
             f"{len(kernels)} kernels for {len(xypos)} grid cells"
         )
-    try:
-        k = int(np.atleast_1d(epsf_model.oversampling)[0])
-    except (TypeError, ValueError, IndexError):
-        k = 1
-    k = max(1, k)
-    osamp_pair = tuple(int(v) for v in np.atleast_1d(epsf_model.oversampling))
-    if len(osamp_pair) == 1:
-        osamp_pair = (osamp_pair[0], osamp_pair[0])
+    ky, kx = _psf_sampling_pair(epsf_model.oversampling)
 
     conv_cells = []
     native_in = []
     native_out = []
     for i in range(len(xypos)):
         conv, native, conv_native = convolve_psf_stamp(
-            data_cube[i], np.asarray(kernels[i], dtype=float), k,
+            data_cube[i],
+            np.asarray(kernels[i], dtype=float),
+            (ky, kx),
             return_stages=True,
         )
         conv_cells.append(conv)
@@ -2768,7 +2744,7 @@ def convolve_gridded_epsf_with_kernel(epsf_model, kernels):
     # re-sorts internally, so any consistent ordering works.
     meta = {
         "grid_xypos": [tuple(p) for p in xypos],
-        "oversampling": osamp_pair,
+        "oversampling": (ky, kx),
         "fill_value": getattr(epsf_model, "fill_value", 0.0),
     }
     model = GriddedPSFModel(
@@ -2776,7 +2752,11 @@ def convolve_gridded_epsf_with_kernel(epsf_model, kernels):
         fill_value=meta["fill_value"],
     )
     _warm_gridded_spline_cache(model)
-    return model, np.stack(native_in, axis=0), np.stack(native_out, axis=0)
+    return (
+        _carry_holdout_scatter(epsf_model, model),
+        np.stack(native_in, axis=0),
+        np.stack(native_out, axis=0),
+    )
 
 
 def _warm_gridded_spline_cache(model):
@@ -2835,7 +2815,7 @@ def epsf_at_position(epsf_model, x, y):
         ),
         dtype=float,
     )
-    return ImagePSF(
+    model = ImagePSF(
         data=stamp,
         flux=1.0,
         x_0=ox,
@@ -2843,6 +2823,7 @@ def epsf_at_position(epsf_model, x, y):
         origin=(ox, oy),
         oversampling=(k_y, k_x),
     )
+    return _carry_holdout_scatter(epsf_model, model)
 
 
 def matched_filter_detection_prob(
