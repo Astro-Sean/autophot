@@ -12,10 +12,11 @@ evaluated at every pixel -- the Neyman-Pearson-optimal scan statistic
 for a PSF-shaped source of known shape under approximately white noise
 (the Mattox+ 1996 TS evaluated as a map).  For a decorrelated
 difference image this is the same quantity ZOGY's S_corr measures; the
-optional astrometric-noise term ``sigma_ast^2 * |grad I|^2`` added to
-the per-pixel variance before filtering reproduces S_corr's
-bright-source de-weighting (ZOGY 2016 Sec. III.3; the LAST pipeline
-uses the same discriminator in production, Konno+ 2026).
+optional astrometric-noise term - a coherent misregistration dipole
+``(sigma_ast * sum w_i p_i grad_i)^2`` added to the filtered numerator
+variance - reproduces S_corr's bright-source de-weighting (ZOGY 2016
+Sec. III.3; the LAST pipeline uses the same discriminator in
+production, Konno+ 2026).
 
 The map is used two ways: written as a per-frame QA product
 (``mfsig_<image>.fits``) and sampled by the target fit for the
@@ -41,6 +42,8 @@ from scipy.ndimage import map_coordinates, maximum_filter
 from scipy.signal import fftconvolve
 from scipy.stats import beta
 
+from ..subtraction.significance import _finite_gradient_xy
+
 logger = logging.getLogger(__name__.rsplit(".", 1)[-1])
 
 
@@ -51,6 +54,7 @@ def matched_filter_snr_map(
     mask=None,
     sigma_ast_xy=None,
     gradient_image=None,
+    astrometric_out=None,
 ):
     """Matched-filter significance map of a (difference) image.
 
@@ -74,14 +78,30 @@ def matched_filter_snr_map(
         True = excluded pixel (defects, NaN, saturation).
     sigma_ast_xy : (float, float), optional
         Per-axis residual registration error in pixels.  When given
-        together with ``gradient_image`` the variance is inflated by
-        sigma_ast_x^2 * gx^2 + sigma_ast_y^2 * gy^2 - the S_corr
+        together with ``gradient_image`` the numerator statistic picks
+        up the coherent dipole term (sigma_ast_x * sum w_i p_i gx_i)^2
+        + (sigma_ast_y * sum w_i p_i gy_i)^2 - the S_corr
         astrometric-noise term that de-weights residuals at source
-        gradients where misregistration dipoles live.
+        gradients where misregistration dipoles live.  This is added
+        to the *filtered* variance (the denominator of the S/N), not
+        inflated into the per-pixel weights: the weight field, the
+        amplitude map and the filter support stay unchanged, matching
+        the direct-diff significance convention.
     gradient_image : (ny, nx) array, optional
-        Image whose intensity gradient scales the registration
-        residuals (the science image in the difference's pixel grid
-        and flux units).
+        Matched-reference image whose intensity gradient scales the
+        registration residuals (the template as it entered the
+        difference, in the difference's pixel grid and flux units -
+        handed off by ``Templates.subtract``; never the raw science
+        image).  Non-finite pixels are NaN-masked: the gradient is
+        computed on the masked image and non-finite derivative
+        components are zeroed per-derivative, so an isolated NaN hole
+        manufactures no artificial edge gradients.
+    astrometric_out : dict or None, optional
+        When given, populated with ``factor``: the per-pixel
+        multiplicative de-weight the coherent term applies,
+        sqrt(den2 / noise2) on the valid support and 0 elsewhere.
+        Injection trials multiply the template stamp by this factor so
+        they sample the same statistic the map measures.
 
     Returns
     -------
@@ -105,27 +125,26 @@ def matched_filter_snr_map(
         )
     var = s * s
 
+    bad = ~np.isfinite(d) | ~np.isfinite(var) | (var <= 0)
+    if mask is not None:
+        bad |= np.asarray(mask, dtype=bool)
+
+    gx = gy = None
     if (
         sigma_ast_xy is not None
         and gradient_image is not None
         and np.shape(gradient_image) == d.shape
     ):
-        gy, gx = np.gradient(np.asarray(gradient_image, dtype=np.float64))
-        # An isolated NaN in gradient_image propagates through the
-        # central difference into its neighbours; zero the non-finite
-        # gradient pixels so they lose the variance inflation instead
-        # of being masked outright.
-        gx = np.where(np.isfinite(gx), gx, 0.0)
-        gy = np.where(np.isfinite(gy), gy, 0.0)
-        var = (
-            var
-            + float(sigma_ast_xy[0]) ** 2 * gx * gx
-            + float(sigma_ast_xy[1]) ** 2 * gy * gy
+        # Gradients of the bad-masked reference: masked pixels are NaN'd
+        # before differencing so a masked-but-finite spike cannot leak a
+        # spurious gradient into its neighbours.  Derivative components
+        # that go non-finite at mask edges are zeroed (the image itself
+        # is never zero-filled, which would manufacture edge gradients).
+        gx, gy = _finite_gradient_xy(
+            np.where(
+                bad, np.nan, np.asarray(gradient_image, dtype=np.float64)
+            )
         )
-
-    bad = ~np.isfinite(d) | ~np.isfinite(var) | (var <= 0)
-    if mask is not None:
-        bad |= np.asarray(mask, dtype=bool)
     w = np.where(bad, 0.0, 1.0 / np.where(bad, 1.0, var))
     # NaN data must be zeroed explicitly: NaN * 0 is still NaN and an FFT
     # convolution would carry it into every output pixel.  Zeroed pixels
@@ -154,10 +173,36 @@ def matched_filter_snr_map(
         if (np.isfinite(den2_max) and den2_max > 0)
         else 0.0
     )
+    # Coherent astrometric-noise variance: a residual registration
+    # error delta displaces the matched reference by delta*grad R - a
+    # coherent dipole - so it adds (sigma_ast * sum_i w_i p_i g_i)^2 to
+    # the numerator statistic's variance.  This is applied at the
+    # convolution stage, NOT inflated into the per-pixel weights: the
+    # weight field, amplitude map and filter support are unchanged.
+    noise2 = den2.copy()
+    if gx is not None:
+        try:
+            _sigmas = (float(sigma_ast_xy[0]), float(sigma_ast_xy[1]))
+        except (TypeError, IndexError, ValueError):
+            _sigmas = (0.0, 0.0)
+        for sig, g in zip(_sigmas, (gx, gy)):
+            if np.isfinite(sig) and sig > 0:
+                noise2 = noise2 + (
+                    sig * fftconvolve(w * g, p_rev, mode="same")
+                ) ** 2
     valid_den = np.isfinite(den2) & (den2 > den2_floor)
     with np.errstate(divide="ignore", invalid="ignore"):
-        snr_map = np.where(valid_den, num / np.sqrt(den2), 0.0)
+        snr_map = np.where(valid_den, num / np.sqrt(noise2), 0.0)
         amp_map = np.where(valid_den, num / den2, np.nan)
+    if astrometric_out is not None:
+        # sqrt(den2/noise2) is the multiplicative de-weight each pixel's
+        # statistic picks up from the coherent term (1 on quiet sky, <1
+        # beside source gradients).  Injection trials multiply the
+        # injected stamp by it so trials sample the same statistic.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            astrometric_out["factor"] = np.where(
+                valid_den, np.sqrt(den2 / noise2), 0.0
+            )
     return snr_map, amp_map, kernel_half
 
 
@@ -198,6 +243,114 @@ def kernel_resel_area(psf_kernel):
     if not np.isfinite(p2) or p2 <= 0.0:
         return np.nan
     return 1.0 / p2
+
+
+def mf_amplitude_at(data, sigma, psf_kernel, x, y, mask=None, sky_pad=6,
+                    min_pix=None):
+    """Fixed-position matched-filter amplitude with a jointly fitted sky.
+
+    The map-level statistic assumes a background-flattened image; a local
+    offset under the target (host residual, subtraction floor) inflates
+    the amplitude by ~offset/sum(p^2), which grows with kernel width.
+    An annulus-median subtraction fixes that but biases low on broad
+    kernels (the source's own wings land in the annulus).  Instead, solve
+    the two-parameter weighted least squares ``d = A*p + sky`` on a local
+    stamp - the same free-sky convention the PSF fit uses - so the
+    returned amplitude is a photometry-consistent flux cross-check, not a
+    detection statistic.
+
+    With ``w = 1/sigma^2`` the normal equations give
+
+        A     = (N0*S1d - N1*S0d) / (N0*N2 - N1^2)
+        var_A = N0 / (N0*N2 - N1^2)
+
+    where ``N0 = sum w``, ``N1 = sum w*p``, ``N2 = sum w*p^2`` and
+    ``S1d = sum w*p*d``, ``S0d = sum w*d`` over valid stamp pixels.
+
+    Parameters
+    ----------
+    data, sigma : (ny, nx) arrays
+        Working image and its per-pixel 1-sigma (same units; the
+        propagated V_D map's sqrt is the preferred photometric weight).
+    psf_kernel : (ky, kx) array
+        Detection template, normalised to unit sum - the same kernel the
+        map was built with.
+    x, y : float
+        Position; evaluated at the nearest pixel centre (sub-pixel kernel
+        shifts are not modelled, matching the map's per-pixel convention).
+    mask : (ny, nx) bool array, optional
+        True = excluded pixel (defects, NaN, invalid footprints).
+    sky_pad : int
+        Stamp half-width beyond the kernel half-size; the margin pixels
+        constrain the fitted sky.
+    min_pix : int, optional
+        Minimum valid stamp pixels; defaults to the kernel pixel count.
+
+    Returns
+    -------
+    (amp, sigma_amp) : float, float
+        Matched-filter amplitude and its formal WLS error (diagonal noise
+        model; does not include the coherent astrometric term the map's
+        z carries).  Both NaN when the position has insufficient support.
+    """
+    d = np.asarray(data, dtype=np.float64)
+    s = np.asarray(sigma, dtype=np.float64)
+    if s.ndim == 0:
+        s = np.full_like(d, float(s))
+    p = np.asarray(psf_kernel, dtype=np.float64)
+    psum = float(np.nansum(p))
+    if p.size == 0 or not np.isfinite(psum) or psum == 0:
+        return np.nan, np.nan
+    # Same unit-sum convention as matched_filter_snr_map: the returned
+    # amplitude is total flux in data units whatever the model's own
+    # normalisation (e.g. photutils oversampled ePSF grids).
+    p = np.where(np.isfinite(p), p, 0.0) / psum
+    kh = max(p.shape) // 2
+    half = kh + int(sky_pad)
+    cx, cy = int(round(x)), int(round(y))
+    side = 2 * half + 1
+    d_st = np.full((side, side), np.nan)
+    s_st = np.full((side, side), np.nan)
+    m_st = np.ones((side, side), dtype=bool)
+    y0, y1 = max(0, cy - half), min(d.shape[0], cy + half + 1)
+    x0, x1 = max(0, cx - half), min(d.shape[1], cx + half + 1)
+    oy, ox = half - (cy - y0), half - (cx - x0)
+    d_st[oy:oy + (y1 - y0), ox:ox + (x1 - x0)] = d[y0:y1, x0:x1]
+    s_st[oy:oy + (y1 - y0), ox:ox + (x1 - x0)] = s[y0:y1, x0:x1]
+    if mask is not None:
+        mk = np.asarray(mask, dtype=bool)
+        if mk.shape == d.shape:
+            m_st[oy:oy + (y1 - y0), ox:ox + (x1 - x0)] = mk[y0:y1, x0:x1]
+        else:
+            m_st[oy:oy + (y1 - y0), ox:ox + (x1 - x0)] = False
+    else:
+        m_st[oy:oy + (y1 - y0), ox:ox + (x1 - x0)] = False
+    m_st |= ~np.isfinite(d_st) | ~np.isfinite(s_st) | (s_st <= 0)
+    # Align the kernel with the stamp centre (nearest-pixel convention).
+    p_st = np.zeros((side, side))
+    ky, kx = p.shape
+    py0, px0 = half - ky // 2, half - kx // 2
+    p_st[py0:py0 + ky, px0:px0 + kx] = p
+    ok = ~m_st
+    n_ok = int(np.count_nonzero(ok))
+    if min_pix is None:
+        min_pix = p.size
+    if n_ok < max(int(min_pix), 4):
+        return np.nan, np.nan
+    w = np.where(ok, 1.0 / np.where(s_st > 0, s_st, np.inf) ** 2, 0.0)
+    n0 = float(w.sum())
+    n1 = float((w * p_st).sum())
+    n2 = float((w * p_st * p_st).sum())
+    s0d = float((w * d_st).sum())
+    s1d = float((w * p_st * d_st).sum())
+    det = n0 * n2 - n1 * n1
+    if not (np.isfinite(det) and det > 0 and n2 > 0):
+        return np.nan, np.nan
+    amp = (n0 * s1d - n1 * s0d) / det
+    sig_a = float(np.sqrt(n0 / det))
+    if not (np.isfinite(amp) and np.isfinite(sig_a)):
+        return np.nan, np.nan
+    return amp, sig_a
 
 
 def map_value_at(m, x, y):
