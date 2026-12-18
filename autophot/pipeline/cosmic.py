@@ -294,6 +294,7 @@ class RemoveCosmicRays:
         base = os.path.splitext(os.path.basename(fpath))[0]
         write_dir = os.path.dirname(fpath)
 
+        from ..core.functions import fit_to_pagewidth
         from ..core.plotting_utils import (
             apply_autophot_mplstyle,
             get_plot_color,
@@ -318,6 +319,7 @@ class RemoveCosmicRays:
         bottom_in, top_in = 0.55, 0.80
         fig_w = left_in + 2.0 * cell_w + gap_in + right_in
         fig_h = bottom_in + ax_h + top_in
+        fig_w, fig_h = fit_to_pagewidth(fig_w, fig_h)
         fig, axes = plt.subplots(1, 2, figsize=(fig_w, fig_h))
         fig.subplots_adjust(
             left=left_in / fig_w,
