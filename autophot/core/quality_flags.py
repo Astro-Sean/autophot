@@ -344,6 +344,8 @@ def aggregate_epoch_flags(
         "target_convd_defect_within_kernel",
         "target_exposed_in_kernel_solve",
         "subtraction_prior_ban_incomplete",
+        "scorr_resid_failed",
+        "scorr_variance_failed",
     }:
         qf |= QualityFlag.SUBTRACTION_TARGET_RISK
     return qf
