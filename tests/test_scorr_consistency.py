@@ -34,6 +34,7 @@ from autophot.subtraction.significance import (
     _finite_gradient_xy,
     _load_sfft_matching_kernel,
     photometric_bkg_error,
+    residual_reweighted_error,
 )
 from autophot.subtraction.templates import Templates
 from autophot.photometry.mf_map import mf_amplitude_at, matched_filter_snr_map
@@ -909,3 +910,121 @@ class TestPhotometricWeightsAndMFFlux:
         m[:] = True
         a, e = mf_amplitude_at(d, sig, pk, 48.0, 48.0, mask=m)
         assert np.isnan(a) and np.isnan(e)
+
+    def test_residual_reweighted_error_clean_returns_none(self):
+        # A model-consistent stamp deweights nothing.
+        psf = _gauss_psf(1.5, 21)
+        h = psf.shape[0] // 2
+        shape = (64, 64)
+        v = np.full(shape, 25.0)
+        rng = np.random.default_rng(11)
+        d = rng.normal(0.0, 1.0, shape)  # noise << sqrt(V): z stays ~0
+        model = np.zeros(shape)
+        model[32 - h : 32 + h + 1, 32 - h : 32 + h + 1] = 300.0 * psf
+        d = d + model
+        bkg, n_dew, zmax = residual_reweighted_error(
+            v, d, model, (32.0, 32.0), 9.0, gain=1e9
+        )
+        assert bkg is None and n_dew == 0
+        assert zmax < 3.0
+
+    def test_residual_reweighted_error_deweights_corruption(self):
+        # A dipole artifact inside the fit region is flagged and
+        # deweighted; the modeled source and far field are untouched.
+        psf = _gauss_psf(1.5, 21)
+        h = psf.shape[0] // 2
+        shape = (64, 64)
+        v = np.full(shape, 25.0)
+        rng = np.random.default_rng(11)
+        d = rng.normal(0.0, 1.0, shape)
+        d[32 - h : 32 + h + 1, 32 - h : 32 + h + 1] += 300.0 * psf
+        d[33, 38] += 60.0   # positive lobe (~12 sigma)
+        d[34, 38] -= 60.0   # negative lobe
+        model = np.zeros(shape)
+        model[32 - h : 32 + h + 1, 32 - h : 32 + h + 1] = 300.0 * psf
+        bkg, n_dew, zmax = residual_reweighted_error(
+            v, d, model, (32.0, 32.0), 9.0, gain=1e9
+        )
+        assert bkg is not None
+        assert n_dew >= 2
+        assert zmax > 9.0
+        # Delivered sigma_eff^2 = bkg^2 + clip(d,0)/gain = V * inflation.
+        eff = bkg**2 + np.clip(d, 0.0, None) / 1e9
+        assert eff[33, 38] > 4 * v[33, 38]
+        assert eff[34, 38] > 4 * v[34, 38]
+        # Outside the radius the map is unchanged.
+        assert eff[10, 10] == pytest.approx(v[10, 10], rel=1e-6)
+
+    def test_residual_reweighting_recovers_wls_flux(self):
+        # A dipole inside the fit window biases a naive weighted-LS
+        # amplitude; after residual reweighting the recovered flux is
+        # closer to the truth.
+        psf = _gauss_psf(1.5, 21)
+        h = psf.shape[0] // 2
+        shape = (64, 64)
+        v = np.full(shape, 25.0)
+        pk = np.zeros(shape)
+        pk[32 - h : 32 + h + 1, 32 - h : 32 + h + 1] = psf
+        d = 300.0 * pk
+        d[34, 35] += 150.0  # artifact inside the PSF footprint
+        d[34, 36] -= 150.0
+
+        def wls_amp(sig2):
+            w = 1.0 / sig2
+            return float((w * pk * d).sum() / (w * pk * pk).sum())
+
+        a1 = wls_amp(v)
+        bkg, n_dew, _ = residual_reweighted_error(
+            v, d, a1 * pk, (32.0, 32.0), 9.0, gain=1e9
+        )
+        assert bkg is not None
+        eff = bkg**2 + np.clip(d, 0.0, None) / 1e9
+        a2 = wls_amp(eff)
+        assert abs(a2 - 300.0) < abs(a1 - 300.0)
+        assert abs(a2 - 300.0) < 15.0
+
+
+class TestPhotometricErrorEdges:
+    """photometric_bkg_error / residual_reweighted_error must leave
+    invalid variance invalid: nonpositive V stays NaN, masked invalid
+    pixels never reach sqrt, and a mismatched mask is an error."""
+
+    def test_photometric_bkg_error_nonpositive_variance(self):
+        v = np.full((8, 8), 10.0)
+        v[2, 2] = 0.0
+        v[3, 3] = -5.0
+        bkg = photometric_bkg_error(v, np.zeros((8, 8)), 5.0)
+        assert np.isnan(bkg[2, 2])
+        assert np.isnan(bkg[3, 3])
+        assert np.isfinite(bkg[0, 0]) and bkg[0, 0] > 0
+
+    def test_residual_reweight_mask_shape_mismatch(self):
+        v = np.full((41, 41), 9.0)
+        d = np.zeros((41, 41))
+        with pytest.raises(ValueError):
+            residual_reweighted_error(
+                v, d, None, (20, 20), 8.0,
+                mask=np.zeros((10, 10), dtype=bool),
+            )
+
+    def test_residual_reweight_invalid_masked_variance(self):
+        import warnings
+
+        rng = np.random.default_rng(5)
+        d = rng.normal(0.0, 1.0, (61, 61))
+        v = np.full((61, 61), 4.0)
+        v[28:34, 28:34] = -3.0  # invalid central block
+        v[40, 40] = np.nan
+        v[50, 50] = -2.0  # invalid and unmasked: excluded via v > 0
+        mask = np.zeros((61, 61), dtype=bool)
+        mask[28:34, 28:34] = True
+        mask[40, 40] = True
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            bkg, n_dew, zmax = residual_reweighted_error(
+                v, d, np.zeros_like(d), (30.0, 30.0), 10.0,
+                mask=mask, gain=2.0,
+            )
+        assert np.isfinite(zmax)
+        # Noise-scale residuals must not be deweighted.
+        assert n_dew == 0 and bkg is None
