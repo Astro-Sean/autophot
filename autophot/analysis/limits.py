@@ -278,6 +278,7 @@ from photutils.aperture import (
 # ---------------------------------------------------------------------------
 from ..core.functions import (
     set_size,
+    fit_to_pagewidth,
     mag,
     points_in_circum,
     beta_aperture,
@@ -1734,11 +1735,27 @@ class Limits:
         # ({"result": UncertaintyCalibrationResult, "method": str} or None).
         self.last_uncal = None
 
+        # Set by the pipeline when the target fit was weighted by the
+        # propagated difference variance (Scorr denominator); uncertainty
+        # factors below 1 are untested for that case and refused.
+        self.target_uses_scorr_variance = False
+
         # Optional RNG seed for reproducible limiting-magnitude experiments.
         seed = self.input_yaml.get("rng_seed", None)
         self._rng = (
             np.random.default_rng(seed) if seed is not None else np.random.default_rng()
         )
+
+    @property
+    def uncertainty_factor_clip(self):
+        """Share the accepted factor range between trial gates and output errors."""
+        cfg = self.input_yaml.get('limiting_magnitude') or {}
+        low, high = map(float, cfg.get('uncal_factor_clip', [0.5, 2.0]))
+        # Background-RMS trials do not validate shrinking a target's
+        # propagated difference variance or residual-dependent weights.
+        if self.target_uses_scorr_variance:
+            low = max(1.0, low)
+        return low, high
 
     # -----------------------------------------------------------------------
     # Cutout helper
@@ -4266,6 +4283,11 @@ class Limits:
             _cal_factor_measured = np.nan
             bracket_steps: list[tuple] = []
             bisect_steps: list[tuple] = []
+            # Index into bisect_steps where the calibrated-gate re-solve's
+            # mids begin (None when the correction never ran or was
+            # reverted); the completeness plot breaks the arrow chain
+            # there instead of drawing a phase-jump connector.
+            _corr_bisect_start = None
             # Per-magnitude probe history for the INFO-level injection
             # table; the per-trial lines themselves stay at DEBUG.
             _inject_probe_rows: list[tuple] = []
@@ -4821,8 +4843,7 @@ class Limits:
                                     getattr(_cal_res, "calibration_factor", np.nan)
                                 )
                             _cal_factor_measured = _kc
-                            _clip = lim_cfg.get("uncal_factor_clip", [0.5, 2.0])
-                            _c_lo, _c_hi = float(_clip[0]), float(_clip[1])
+                            _c_lo, _c_hi = self.uncertainty_factor_clip
                             # Same heavy-tail guard as the output-column
                             # scaling: shrinking the gate errors is unsafe
                             # when the z-scores are a compressed-core /
@@ -5029,6 +5050,7 @@ class Limits:
                                 float(inject_lmag),
                             )
                         else:
+                            _corr_bisect_start = _bisect_len_raw
                             logger.info(
                                 "    Calibrated S/N gate: error scale=%.3f "
                                 "(effective S/N >= %.2f) -> m50 %.4f -> %.4f",
@@ -5675,6 +5697,13 @@ class Limits:
                         adopted_stream=(
                             "target" if np.isfinite(inject_lmag_field) else None
                         ),
+                        bisect_seed_count=(
+                            2 if locals().get("bracketed") else 0
+                        ),
+                        bisect_corr_start=_corr_bisect_start,
+                        inject_lmag_field=inject_lmag_field,
+                        inject_lmag_err_field=inject_lmag_err_field,
+                        inject_lmag_target_bounded=inject_lmag_target_bounded,
                     )
                 except Exception as exc:
                     logger.warning(
@@ -5934,6 +5963,14 @@ class Limits:
                     "target_trial_products": dict(_target_fe_cache),
                     "bracket_steps": bracket_steps,
                     "bisect_steps": bisect_steps,
+                    # bisect_steps layout for the completeness plot:
+                    # [0:bisect_seed_count) are the seeded bracket
+                    # endpoints (bookkeeping; the bracket markers already
+                    # draw those magnitudes), [bisect_seed_count:
+                    # bisect_corr_start) raw-gate mids, and
+                    # [bisect_corr_start:) calibrated-gate re-solve mids.
+                    "bisect_seed_count": 2 if locals().get("bracketed") else 0,
+                    "bisect_corr_start": _corr_bisect_start,
                     "completeness_target": completeness_target,
                     "detection_cutoff": detection_cutoff,
                     "zeropoint": zeropoint,
@@ -6138,7 +6175,7 @@ class Limits:
         labels = [str(p) for p in labels]
 
         apply_autophot_mplstyle()
-        fig, axes = plt.subplots(2, len(labels), figsize=(3.2 * len(labels), 4.6), constrained_layout=True)
+        fig, axes = plt.subplots(2, len(labels), figsize=fit_to_pagewidth(3.2 * len(labels), 4.6), constrained_layout=True)
         if len(labels) == 1:
             axes = np.array([[axes[0]], [axes[1]]])
 
@@ -6726,6 +6763,11 @@ class Limits:
         multi_snr_details=None,
         inject_lmag_err=None,
         adopted_stream=None,
+        bisect_seed_count=None,
+        bisect_corr_start=None,
+        inject_lmag_field=None,
+        inject_lmag_err_field=None,
+        inject_lmag_target_bounded=None,
     ) -> None:
         """
         Plot the completeness curve.
@@ -6734,7 +6776,11 @@ class Limits:
         adopted m50.  When the target-position stream adopted a different
         depth than the annulus crossing, ``inject_lmag`` is the value
         actually reported and ``adopted_stream`` says which stream it came
-        from ("target"/"field").  If ``multi_snr_details`` is provided,
+        from ("target"/"field").  ``inject_lmag_field`` is the
+        field-annulus crossing - the m50 of the drawn trajectories - and
+        ``inject_lmag_target_bounded`` is "faint"/"bright" when the
+        adopted value is a grid-edge bound rather than an interpolated
+        crossing.  If ``multi_snr_details`` is provided,
         draws all S/N thresholds' trajectories with distinct colors on the
         same plot.
         """
@@ -6800,6 +6846,10 @@ class Limits:
             # search role (filled = bracket, open = bisection).  Relying on
             # light/dark shades of one hue alone was illegible at small
             # marker sizes.
+            # Adopted depths that are not their own trajectory's crossing
+            # (target-position bound adoptions) are collected here and
+            # drawn once per unique value after the loop.
+            _foreign_adopted = []
             for idx, detail in enumerate(multi_snr_details):
                 d_snr = detail.get("snr_limit")
                 d_bracket = detail.get("bracket_steps", [])
@@ -6828,33 +6878,81 @@ class Limits:
                                                     lw=0.7, alpha=0.75))
 
                 if d_bisect:
-                    bm, bc, _ = zip(*[(s[0], s[1], s[2]) for s in d_bisect])
-                    bc_pct = np.asarray(bc, float) * 100.0
-                    bm = np.asarray(bm, float)
-                    ax.scatter(bm, bc_pct, s=26, facecolors="none",
-                               edgecolors=c_bis, linewidths=0.9, marker=mk,
-                               zorder=5)
-                    for i in range(len(bm) - 1):
-                        ax.annotate("", xy=(bm[i+1], bc_pct[i+1]),
-                                    xytext=(bm[i], bc_pct[i]),
-                                    arrowprops=dict(arrowstyle="->", color=c_bis,
-                                                    lw=0.7, alpha=0.75))
+                    # Layout: [seeded bracket endpoints][raw-gate mids]
+                    # [calibrated-gate re-solve mids].  The seeds duplicate
+                    # the bracket markers already drawn filled, and the two
+                    # joins are bookkeeping, not search steps - markers and
+                    # arrows only span the real mid sequences.
+                    _n_seed = min(
+                        int(detail.get("bisect_seed_count") or 0),
+                        len(d_bisect),
+                    )
+                    _corr0 = detail.get("bisect_corr_start")
+                    if _corr0 is None:
+                        _segs = [d_bisect[_n_seed:]]
+                    else:
+                        _corr0 = min(
+                            max(int(_corr0), _n_seed), len(d_bisect)
+                        )
+                        _segs = [
+                            d_bisect[_n_seed:_corr0],
+                            d_bisect[_corr0:],
+                        ]
+                    for _seg in _segs:
+                        if not _seg:
+                            continue
+                        bm, bc, _ = zip(*[(s[0], s[1], s[2]) for s in _seg])
+                        bc_pct = np.asarray(bc, float) * 100.0
+                        bm = np.asarray(bm, float)
+                        ax.scatter(bm, bc_pct, s=26, facecolors="none",
+                                   edgecolors=c_bis, linewidths=0.9, marker=mk,
+                                   zorder=5)
+                        for i in range(len(bm) - 1):
+                            ax.annotate("", xy=(bm[i+1], bc_pct[i+1]),
+                                        xytext=(bm[i], bc_pct[i]),
+                                        arrowprops=dict(arrowstyle="->", color=c_bis,
+                                                        lw=0.7, alpha=0.75))
 
                 d_adopted = float(d_lmag) if np.isfinite(d_lmag) else np.nan
-                if np.isfinite(d_adopted):
-                    ax.axvline(d_adopted, color=c_brk, lw=0.8, ls="--",
+                # The drawn trajectories are the field-annulus stream, so
+                # their completeness_target crossing is inject_lmag_field;
+                # inject_lmag is the reported depth, which the
+                # target-position stream can set to a bound the drawn
+                # curves never cross.  The line/diamond/label mark the
+                # crossing - a marker at the adopted value would claim a
+                # crossing the data did not show.  A foreign adopted depth
+                # gets a separate bound-styled line drawn after the loop.
+                try:
+                    d_field = float(detail.get("inject_lmag_field"))
+                except (TypeError, ValueError):
+                    d_field = np.nan
+                if not np.isfinite(d_field):
+                    d_field = d_adopted
+                try:
+                    d_field_err = float(detail.get("inject_lmag_err_field"))
+                except (TypeError, ValueError):
+                    d_field_err = np.nan
+                if not np.isfinite(d_field_err):
+                    d_field_err = d_lmag_err
+                d_foreign = (
+                    np.isfinite(d_adopted)
+                    and np.isfinite(d_field)
+                    and abs(d_adopted - d_field) > 1e-6
+                )
+                if np.isfinite(d_field):
+                    ax.axvline(d_field, color=c_brk, lw=0.8, ls="--",
                                zorder=6, alpha=0.9)
-                    ax.scatter([d_adopted], [float(d_ctarget) * 100.0],
+                    ax.scatter([d_field], [float(d_ctarget) * 100.0],
                                s=32, marker="D", c=c_brk,
                                edgecolors="white", linewidth=0.4, zorder=7)
                     # On-line m50 label instead of 6 legend rows: stagger the
                     # height so labels on close lines do not collide.
                     _ly = 0.97 - 0.07 * (idx % 3)
-                    _lm_txt = f"{d_adopted:.2f}"
-                    if np.isfinite(d_lmag_err):
-                        _lm_txt += f"$\\pm${float(d_lmag_err):.2f}"
+                    _lm_txt = f"{d_field:.2f}"
+                    if np.isfinite(d_field_err):
+                        _lm_txt += f"$\\pm${float(d_field_err):.2f}"
                     ax.text(
-                        d_adopted, _ly, _lm_txt,
+                        d_field, _ly, _lm_txt,
                         transform=ax.get_xaxis_transform(),
                         rotation=90, va="top", ha="right", fontsize=7,
                         color=c_brk,
@@ -6862,6 +6960,52 @@ class Limits:
                                   alpha=0.75, edgecolor="none"),
                         zorder=8,
                     )
+                if d_foreign:
+                    _foreign_adopted.append(
+                        (
+                            d_adopted,
+                            d_lmag_err,
+                            detail.get("inject_lmag_target_bounded")
+                            if detail.get("inject_lmag_bounded")
+                            else None,
+                            idx,
+                        )
+                    )
+
+            # The target-pixel bound is gate-independent, so thresholds
+            # commonly adopt the identical value - coincident lines are
+            # drawn once in a neutral colour so they do not hide each
+            # other; a value unique to one threshold keeps its colour.
+            # Dotted linestyle stays distinct from the dashed m50 lines.
+            _adopted_groups = []
+            for _av, _ae, _bdir, _idx in _foreign_adopted:
+                for _g in _adopted_groups:
+                    if np.isclose(_av, _g[0], rtol=0.0, atol=1e-4):
+                        _g[3].append(_idx)
+                        break
+                else:
+                    _adopted_groups.append([_av, _ae, _bdir, [_idx]])
+            for _ai, (_av, _ae, _bdir, _owners) in enumerate(_adopted_groups):
+                _acol = (
+                    _palette[_owners[0] % len(_palette)][0]
+                    if len(_owners) == 1
+                    else "0.3"
+                )
+                ax.axvline(_av, color=_acol, lw=1.0, ls=":",
+                           zorder=6, alpha=0.9)
+                _atxt = f"adopted {_av:.2f}"
+                if np.isfinite(_ae):
+                    _atxt += f"$\\pm${_ae:.2f}"
+                _atxt += " bound" if _bdir else " [target]"
+                ax.text(
+                    _av, 0.97 - 0.07 * (_ai % 3), _atxt,
+                    transform=ax.get_xaxis_transform(),
+                    rotation=90, va="top", ha="right", fontsize=7,
+                    color=_acol,
+                    bbox=dict(boxstyle="round,pad=0.2", facecolor="white",
+                              alpha=0.75, edgecolor="none"),
+                    zorder=8,
+                )
         else:
             # --- Single-SNR: original behaviour ---
             snr_label = ""
@@ -6887,17 +7031,41 @@ class Limits:
                                                 lw=0.7, alpha=0.75))
 
             if bisect_steps:
-                bm, bc, _ = zip(*[(s[0], s[1], s[2]) for s in bisect_steps])
-                bc_percent = np.asarray(bc, float) * 100.0
-                bm = np.asarray(bm, float)
-                ax.scatter(bm, bc_percent, s=26, facecolors="none",
-                           edgecolors=PLOT_COLORS.get('psf', '#4E857B'), linewidths=0.9,
-                           label=f"Bisection{snr_label}", zorder=5)
-                for i in range(len(bm) - 1):
-                    ax.annotate("", xy=(bm[i+1], bc_percent[i+1]),
-                                xytext=(bm[i], bc_percent[i]),
-                                arrowprops=dict(arrowstyle="->", color=PLOT_COLORS.get('psf', '#4E857B'),
-                                                lw=0.7, alpha=0.75))
+                # Same layout as the multi-S/N branch: skip the seeded
+                # bracket endpoints (already drawn filled) and break the
+                # arrow chain where the calibrated-gate re-solve appended
+                # its own mid sequence.
+                _n_seed = min(
+                    int(bisect_seed_count or 0), len(bisect_steps)
+                )
+                _corr0 = bisect_corr_start
+                if _corr0 is None:
+                    _segs = [bisect_steps[_n_seed:]]
+                else:
+                    _corr0 = min(
+                        max(int(_corr0), _n_seed), len(bisect_steps)
+                    )
+                    _segs = [
+                        bisect_steps[_n_seed:_corr0],
+                        bisect_steps[_corr0:],
+                    ]
+                _labeled = False
+                for _seg in _segs:
+                    if not _seg:
+                        continue
+                    bm, bc, _ = zip(*[(s[0], s[1], s[2]) for s in _seg])
+                    bc_percent = np.asarray(bc, float) * 100.0
+                    bm = np.asarray(bm, float)
+                    ax.scatter(bm, bc_percent, s=26, facecolors="none",
+                               edgecolors=PLOT_COLORS.get('psf', '#4E857B'), linewidths=0.9,
+                               label=None if _labeled else f"Bisection{snr_label}",
+                               zorder=5)
+                    _labeled = True
+                    for i in range(len(bm) - 1):
+                        ax.annotate("", xy=(bm[i+1], bc_percent[i+1]),
+                                    xytext=(bm[i], bc_percent[i]),
+                                    arrowprops=dict(arrowstyle="->", color=PLOT_COLORS.get('psf', '#4E857B'),
+                                                    lw=0.7, alpha=0.75))
 
             _adopted_err = (
                 float(inject_lmag_err)
@@ -6908,26 +7076,79 @@ class Limits:
                 "target": " [target px]",
                 "field": " [annulus]",
             }.get(adopted_stream or "", "")
+            # The drawn trajectories are the field-annulus stream; their
+            # crossing is inject_lmag_field while adopted_mag is the
+            # reported depth.  A target-stream bound adoption leaves the
+            # two different - the diamond marks the drawn curve's own
+            # crossing and the adopted value gets a bound-styled line so
+            # the figure never claims a crossing the data did not show.
+            try:
+                _cross_mag = float(inject_lmag_field)
+            except (TypeError, ValueError):
+                _cross_mag = np.nan
+            if not np.isfinite(_cross_mag):
+                _cross_mag = adopted_mag
+            try:
+                _cross_err = float(inject_lmag_err_field)
+            except (TypeError, ValueError):
+                _cross_err = np.nan
+            if not np.isfinite(_cross_err):
+                _cross_err = _adopted_err
+            _foreign = (
+                np.isfinite(adopted_mag)
+                and np.isfinite(_cross_mag)
+                and abs(adopted_mag - _cross_mag) > 1e-6
+            )
             if np.isfinite(adopted_mag):
-                if np.isfinite(_adopted_err) and _adopted_err > 0:
-                    ax.axvspan(
-                        adopted_mag - _adopted_err,
-                        adopted_mag + _adopted_err,
-                        color="0.7", alpha=0.25, zorder=0, lw=0,
+                if _foreign:
+                    _bound_txt = (
+                        " bound" if inject_lmag_target_bounded else ""
                     )
-                    _m50_lab = (
-                        f"Adopted limit m50 = {adopted_mag:.2f} "
-                        f"$\\pm$ {_adopted_err:.2f}{snr_label}{_stream_tag}"
+                    _aerr_txt = (
+                        f" $\\pm$ {_adopted_err:.2f}"
+                        if np.isfinite(_adopted_err) and _adopted_err > 0
+                        else ""
                     )
+                    ax.axvline(
+                        adopted_mag, color="k", lw=0.9, ls=":",
+                        label=(
+                            f"Adopted limit = {adopted_mag:.2f}"
+                            f"{_aerr_txt}{_bound_txt}{snr_label}{_stream_tag}"
+                        ),
+                        zorder=6,
+                    )
+                    _cross_lab = (
+                        f"m50 = {_cross_mag:.2f}"
+                        + (
+                            f" $\\pm$ {_cross_err:.2f}"
+                            if np.isfinite(_cross_err)
+                            else ""
+                        )
+                        + snr_label
+                    )
+                    ax.axvline(_cross_mag, color="k", lw=0.6, ls="--",
+                               label=_cross_lab, zorder=6)
                 else:
-                    _m50_lab = (
-                        f"Adopted limit m50 = {adopted_mag:.2f}"
-                        f"{snr_label}{_stream_tag}"
-                    )
-                ax.axvline(adopted_mag, color="k", lw=0.6, ls="--",
-                           label=_m50_lab, zorder=6)
+                    if np.isfinite(_adopted_err) and _adopted_err > 0:
+                        ax.axvspan(
+                            adopted_mag - _adopted_err,
+                            adopted_mag + _adopted_err,
+                            color="0.7", alpha=0.25, zorder=0, lw=0,
+                        )
+                        _m50_lab = (
+                            f"Adopted limit m50 = {adopted_mag:.2f} "
+                            f"$\\pm$ {_adopted_err:.2f}{snr_label}{_stream_tag}"
+                        )
+                    else:
+                        _m50_lab = (
+                            f"Adopted limit m50 = {adopted_mag:.2f}"
+                            f"{snr_label}{_stream_tag}"
+                        )
+                    ax.axvline(adopted_mag, color="k", lw=0.6, ls="--",
+                               label=_m50_lab, zorder=6)
+            if np.isfinite(_cross_mag):
                 try:
-                    ax.scatter([adopted_mag], [float(completeness_target) * 100.0],
+                    ax.scatter([_cross_mag], [float(completeness_target) * 100.0],
                                s=28, marker="D", c="k", edgecolors="white",
                                linewidth=0.4, zorder=7)
                 except Exception:
@@ -7004,6 +7225,12 @@ class Limits:
             # where the default 4 pt labelpad leaves it kissing the axis
             # title; extra pad keeps the two readable.
             secax.set_xlabel("Apparent Magnitude [mag]", labelpad=10)
+            # The mplstyle mirrors the main axis's major and minor ticks
+            # onto the top spine; with a secondary axis present those
+            # unlabeled instrumental ticks interleave with the apparent
+            # ones as a second, mismatched major set.  The secondary
+            # axis owns the top spine now.
+            ax.tick_params(axis="x", which="both", top=False)
             # The monotonic transform already sets the direction;
             # secax.invert_xaxis() would double-invert it.
 
@@ -7038,8 +7265,13 @@ class Limits:
                        markerfacecolor="none", markeredgecolor="0.35",
                        markeredgewidth=0.9, markersize=6, label="Bisection"),
                 Line2D([0], [0], color="0.35", lw=0.8, ls="--",
-                       label="Adopted m50"),
+                       label="m50"),
             ]
+            if _foreign_adopted:
+                _role_handles.append(
+                    Line2D([0], [0], color="0.35", lw=0.9, ls=":",
+                           label="Adopted bound")
+                )
             # Two stacked legends: a threshold row whose width tracks the
             # number of S/N cuts, and a fixed 3-column role row below.
             # The old single-legend interleave produced ragged columns for
@@ -7058,7 +7290,7 @@ class Limits:
                 loc="upper center",
                 bbox_to_anchor=(0.5, -0.28),
                 fontsize=8, frameon=False,
-                ncol=3,
+                ncol=min(4, max(3, len(_role_handles))),
                 handlelength=1.5, columnspacing=1.0,
             )
         else:
@@ -7508,6 +7740,11 @@ class Limits:
                 != primary.get("inject_lmag")
                 else None
             ),
+            bisect_seed_count=primary.get("bisect_seed_count"),
+            bisect_corr_start=primary.get("bisect_corr_start"),
+            inject_lmag_field=primary.get("inject_lmag_field"),
+            inject_lmag_err_field=primary.get("inject_lmag_err_field"),
+            inject_lmag_target_bounded=primary.get("inject_lmag_target_bounded"),
         )
         logger.debug("Combined completeness plot saved for %d threshold(s).", len(all_details))
 
