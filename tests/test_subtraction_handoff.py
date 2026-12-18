@@ -379,3 +379,71 @@ class TestHotpantsAdapter:
             assert np.hypot(x - 1.0 - 32.0, y - 1.0 - 32.0) > excl_r
         # The caller's file must not be rewritten in place.
         assert len(caller.read_text().splitlines()) == 16
+
+
+class TestFailedSubtractionProvenance:
+    """A subtraction attempted and discarded must record the attempted
+    backend and 'fail' in the epoch row, not read as never having run."""
+
+    def test_subtract_rejection_records_attempt(self, tmp_path):
+        rng = np.random.default_rng(0)
+        sci = _write_fits(
+            tmp_path / "sci.fits", rng.normal(0, 1, (64, 64)), _wcs_header()
+        )
+        ref = _write_fits(
+            tmp_path / "ref.fits", rng.normal(0, 1, (32, 32)), _wcs_header()
+        )
+        t = Templates(input_yaml={})
+        out = t.subtract(sci, ref, method="hotpants")
+        assert out == (None, None, None, None)
+        assert t.subtraction_attempt is not None
+        assert t.subtraction_attempt["subalgo"] == "hotpants"
+        assert t.subtraction_attempt["diffqual"] == "fail"
+
+    def test_record_failed_subtraction_maps_attempt(self):
+        from autophot.pipeline.main import _record_failed_subtraction
+
+        out = {}
+        _record_failed_subtraction(
+            out,
+            {"subalgo": "sfft", "diffqual": "fail", "fscalsrc": "", "aligvsrc": ""},
+        )
+        assert out["_sub_backend"] == "sfft"
+        assert out["_sub_diffqual"] == "fail"
+
+    def test_no_attempt_leaves_columns_empty(self):
+        from autophot.pipeline.main import _record_failed_subtraction
+
+        out = {}
+        _record_failed_subtraction(out, None)
+        _record_failed_subtraction(out, {})
+        assert out == {}
+
+    def test_discarded_pass_product_reads_fail(self):
+        from autophot.pipeline.main import _record_failed_subtraction
+
+        out = {}
+        _record_failed_subtraction(
+            out,
+            {
+                "subalgo": "hotpants",
+                "diffqual": "pass",
+                "fscalsrc": "global",
+                "aligvsrc": "spalipy",
+            },
+        )
+        assert out["_sub_diffqual"] == "fail"
+        assert out["_sub_fscalsrc"] == "global"
+        assert out["_sub_aligvsrc"] == "spalipy"
+
+    def test_fail_verdict_raises_alignment_flag(self):
+        from autophot.core.quality_flags import (
+            QualityFlag,
+            aggregate_epoch_flags,
+        )
+
+        flags = aggregate_epoch_flags(
+            {"diff_quality": "fail", "sub_backend": "sfft"},
+            photometry_flags=(),
+        )
+        assert flags & int(QualityFlag.ALIGNMENT_POOR)
