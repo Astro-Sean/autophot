@@ -70,6 +70,7 @@ from ..core.functions import (
     log_warning_from_exception,
     mag,
     set_size,
+    fit_to_pagewidth,
     resolve_verbose_level,
 )
 
@@ -904,6 +905,291 @@ def _empirical_noise_factor(
     return float(max(measured, 1.0)), n_used
 
 
+def _aperture_noise_curve(
+    image_e,
+    radii_px,
+    fwhm,
+    annulus_gap_fwhm=0.75,
+    annulus_width_fwhm=2.0,
+    defects_mask=None,
+    source_xy=None,
+    n_trials=200,
+    min_valid=40,
+    seed=0,
+):
+    """Empirical measurement noise of an aperture flux vs radius (e-).
+
+    Places empty apertures at random sky positions (away from detected
+    sources and defect pixels) and measures the robust scatter of the
+    annulus-median-corrected aperture sum at each radius in ``radii_px``.
+    The correction replicates the ``measure()`` convention: the same
+    gap/width annulus radii, "exact" aperture weights, drop of non-finite
+    and exact-zero (SWarp padding) annulus pixels, the >=50% valid-annulus
+    floor, and the mild 4-sigma clip before the median.  The returned
+    scatter therefore includes pixel noise, annulus-median noise,
+    resampling correlation and residual sky structure - everything the
+    delivered aperture flux is subject to except the source Poisson term.
+
+    Returns
+    -------
+    sigma : (len(radii_px),) array
+        Robust (sigma-clipped MAD) scatter of blank-aperture residuals,
+        in the same units as ``image_e``.  NaN where the valid-position
+        count fell below ``min_valid``.
+    n_ok : (len(radii_px),) int array
+        Number of valid blank apertures used at each radius.
+    """
+    radii_px = np.asarray(radii_px, dtype=float)
+    sigma = np.full(radii_px.size, np.nan)
+    n_ok = np.zeros(radii_px.size, dtype=int)
+    ny, nx = image_e.shape
+
+    # Per-radius annulus radii, matching Aperture.measure().
+    ann_in = np.ceil(radii_px + annulus_gap_fwhm * fwhm)
+    ann_out = np.ceil(ann_in + annulus_width_fwhm * fwhm)
+    ann_out_max = float(np.nanmax(ann_out))
+    margin = int(np.ceil(ann_out_max)) + 2
+    if nx <= 2 * margin or ny <= 2 * margin:
+        return sigma, n_ok
+
+    rng = np.random.default_rng(seed)
+    xs = rng.uniform(margin, nx - margin, 4 * int(n_trials))
+    ys = rng.uniform(margin, ny - margin, 4 * int(n_trials))
+    if source_xy is not None and len(source_xy):
+        from scipy.spatial import cKDTree
+
+        tree = cKDTree(np.asarray(source_xy, dtype=float))
+        d, _ = tree.query(np.c_[xs, ys])
+        keep = d > ann_out_max
+        xs, ys = xs[keep], ys[keep]
+    positions = np.c_[xs, ys]
+    # Cap the working set: flag/annulus rejection removes some positions,
+    # and extra trials beyond ~1.5x the target add runtime, not accuracy.
+    positions = positions[: int(1.5 * n_trials)]
+    if len(positions) < min_valid:
+        return sigma, n_ok
+
+    bad = ~np.isfinite(image_e)
+    if defects_mask is not None:
+        bad = bad | np.asarray(defects_mask, dtype=bool)
+    masked_image = np.where(bad, np.nan, image_e)
+
+    fx = positions[:, 0] - np.floor(positions[:, 0])
+    fy = positions[:, 1] - np.floor(positions[:, 1])
+    xi0 = np.floor(positions[:, 0]).astype(np.intp)
+    yi0 = np.floor(positions[:, 1]).astype(np.intp)
+
+    for ir in range(radii_px.size):
+        r = float(radii_px[ir])
+        if not np.isfinite(r) or r <= 0:
+            continue
+        apertures = CircularAperture(positions, r=r)
+        phot = AperturePhotometry(
+            image_e, apertures, mask=bad, method="exact"
+        ).to_table()
+        flags = np.asarray(phot["flags"], dtype=int)
+        sums = np.asarray(phot["flux"], dtype=float)
+        # Same bit test as _empirical_noise_factor: reject apertures
+        # overlapping masked or non-finite pixels.
+        ap_ok = (flags & 24) == 0
+
+        r_in, r_out = float(ann_in[ir]), float(ann_out[ir])
+        rel = np.arange(-int(np.ceil(r_out)), int(np.ceil(r_out)) + 1)
+        dx = rel[None, :] - fx[:, None]
+        dy = rel[None, :] - fy[:, None]
+        dist2 = dx[:, :, None] ** 2 + dy[:, None, :] ** 2
+        in_ann = (dist2 >= r_in**2) & (dist2 < r_out**2)
+        xi = xi0[:, None] + rel[None, :]
+        yi = yi0[:, None] + rel[None, :]
+        ann_vals = np.where(
+            in_ann, masked_image[yi[:, None, :], xi[:, :, None]], np.nan
+        ).reshape(len(positions), -1)
+        n_ann = np.count_nonzero(in_ann, axis=(1, 2))
+
+        area = np.pi * r * r
+        resid = np.full(len(positions), np.nan)
+        for i in range(len(positions)):
+            if not ap_ok[i]:
+                continue
+            vals = ann_vals[i]
+            vals = vals[np.isfinite(vals) & (vals != 0.0)]
+            if vals.size < max(10.0, 0.5 * n_ann[i]):
+                continue
+            clipped_bkg = sigma_clip(
+                vals, sigma=4.0, maxiters=3, masked=False
+            )
+            if clipped_bkg.size >= 10:
+                vals = clipped_bkg
+            resid[i] = sums[i] - float(np.median(vals)) * area
+
+        ok = np.isfinite(resid)
+        n_ok[ir] = int(np.count_nonzero(ok))
+        if n_ok[ir] < min_valid:
+            continue
+        z = resid[ok]
+        # Undetected faint sources inflate some residuals; clip so the
+        # scatter tracks noise, not confusion outliers.
+        clipped = sigma_clip(z, sigma=4.0, maxiters=3, masked=False)
+        if clipped.size >= 20:
+            z = clipped
+        s = 1.4826 * np.median(np.abs(z - np.median(z)))
+        if np.isfinite(s) and s > 0:
+            sigma[ir] = s
+
+    return sigma, n_ok
+
+
+def _snr_optimal_radius_pix(
+    image_e,
+    gain,
+    fine_r,
+    fine_profile,
+    radii,
+    fwhm,
+    defects_mask,
+    source_xy,
+    background_rms,
+    annulus_gap_fwhm,
+    annulus_width_fwhm,
+    min_ee_frac,
+    min_radius_fwhm,
+    n_trials,
+    min_valid,
+    reference_flux_e,
+    ee_frac_ref,
+    seed,
+    logger,
+):
+    """S/N-optimal aperture radius in pixels (np.nan when unavailable).
+
+    Maximises the expected S/N of a sky-limited point source,
+    E(r)/sigma(r), on the smoothed median curve of growth.  sigma(r) is
+    the empirical blank-aperture noise curve from
+    ``_aperture_noise_curve`` (captures resampling correlation and
+    residual sky structure); when it cannot be measured an analytic
+    annulus-noise model built on the median ``background_rms`` is used
+    instead.  ``reference_flux_e`` (electrons) optionally adds the source
+    Poisson term E(r)*F to the variance for brighter-target optimisation.
+
+    The argmax is floored at the radius enclosing ``min_ee_frac`` of the
+    flux and at ``min_radius_fwhm * fwhm`` so the delivered radius stays
+    consistent with the undersampled floor applied in ``measure()``.
+    """
+    try:
+        fine_r = np.asarray(fine_r, dtype=float)
+        fine_profile = np.asarray(fine_profile, dtype=float)
+        ok = (
+            np.isfinite(fine_r)
+            & np.isfinite(fine_profile)
+            & (fine_r > 0)
+        )
+        if np.count_nonzero(ok) < 5:
+            return np.nan
+        fr = fine_r[ok]
+        fp = np.clip(fine_profile[ok], 0.0, 1.0)
+
+        # ---- Noise model: empirical blank apertures, analytic fallback ----
+        sigma_fine = None
+        noise_src = None
+        n_blank_lo = n_blank_hi = 0
+        try:
+            sig_r, n_blank = _aperture_noise_curve(
+                image_e,
+                radii,
+                fwhm,
+                annulus_gap_fwhm=annulus_gap_fwhm,
+                annulus_width_fwhm=annulus_width_fwhm,
+                defects_mask=defects_mask,
+                source_xy=source_xy,
+                n_trials=n_trials,
+                min_valid=min_valid,
+                seed=seed,
+            )
+            okb = np.isfinite(sig_r) & (sig_r > 0) & (n_blank >= min_valid)
+            if np.count_nonzero(okb) >= max(5, int(0.5 * len(sig_r))):
+                sigma_fine = np.interp(fr, np.asarray(radii)[okb], sig_r[okb])
+                noise_src = "blank-aperture"
+                n_blank_lo = int(np.min(n_blank[okb]))
+                n_blank_hi = int(np.max(n_blank[okb]))
+            else:
+                logger.warning(
+                    "Blank-aperture noise curve under-populated (%d/%d "
+                    "radii with >=%d valid apertures); trying analytic "
+                    "noise model.",
+                    int(np.count_nonzero(okb)),
+                    len(sig_r),
+                    int(min_valid),
+                )
+        except Exception as exc:
+            log_warning_from_exception(
+                logger, "Blank-aperture noise curve failed", exc
+            )
+
+        if sigma_fine is None and background_rms is not None:
+            sky_e = float(np.nanmedian(np.asarray(background_rms, dtype=float)))
+            sky_e *= float(gain)
+            if np.isfinite(sky_e) and sky_e > 0:
+                area = np.pi * fr**2
+                ann_in = np.ceil(fr + annulus_gap_fwhm * fwhm)
+                ann_out = np.ceil(ann_in + annulus_width_fwhm * fwhm)
+                n_ann = np.maximum(np.pi * (ann_out**2 - ann_in**2), 10.0)
+                # Same annulus-estimator convention as measure(): median
+                # SE = 1.2533*sigma/sqrt(N), scaled to the aperture area.
+                var = area * sky_e**2 + (1.2533 * sky_e * area / np.sqrt(n_ann)) ** 2
+                sigma_fine = np.sqrt(np.maximum(var, 1e-30))
+                noise_src = "analytic"
+
+        if sigma_fine is None:
+            return np.nan
+
+        var_tot = sigma_fine**2
+        if reference_flux_e is not None:
+            var_tot = var_tot + fp * float(reference_flux_e)
+        snr = fp / np.sqrt(np.maximum(var_tot, 1e-30))
+        i_opt = int(np.nanargmax(snr))
+        r_opt = float(fr[i_opt])
+        snr_peak = float(snr[i_opt])
+
+        # Floors: minimum delivered EE and the undersampled radius floor.
+        r_final = r_opt
+        notes = []
+        if float(np.nanmax(fp)) >= min_ee_frac:
+            r_ee_floor = float(np.interp(min_ee_frac, fp, fr))
+            if r_final < r_ee_floor:
+                r_final = r_ee_floor
+                notes.append(f"EE>={min_ee_frac:.0%} floor")
+        r_min_px = float(min_radius_fwhm) * fwhm
+        if r_final < r_min_px:
+            r_final = r_min_px
+            notes.append(f">={min_radius_fwhm:.2f} FWHM floor")
+        r_final = min(r_final, float(fr[-1]))
+
+        ee_at = float(np.interp(r_final, fr, fp))
+        r_ee_ref = float(np.interp(ee_frac_ref, fp, fr))
+        snr_at_ee = float(np.interp(r_ee_ref, fr, snr))
+        if noise_src == "blank-aperture":
+            noise_desc = f"blank-aperture sigma(r), {n_blank_lo}-{n_blank_hi} apertures"
+        else:
+            noise_desc = "analytic annulus-noise model"
+        logger.info(
+            "S/N-optimal aperture: r=%.2f FWHM (EE %.0f%%, %s%s) vs "
+            "EE-%.0f%% r=%.2f FWHM (keeps %.0f%% of peak S/N).",
+            r_final / fwhm,
+            100.0 * ee_at,
+            noise_desc,
+            "; " + ", ".join(notes) if notes else "",
+            100.0 * ee_frac_ref,
+            r_ee_ref / fwhm,
+            100.0 * snr_at_ee / max(snr_peak, 1e-30),
+        )
+        return r_final
+    except Exception as exc:
+        log_warning_from_exception(
+            logger, "S/N-optimal radius selection failed", exc
+        )
+        return np.nan
+
+
 def _cog_cutout(image, error, mask, x_pix, y_pix, outer_r):
     """Return per-source cutouts of image/error/mask around (x_pix, y_pix).
 
@@ -949,7 +1235,10 @@ def _cog_profile_worker(args):
         )
         cog.normalize()
         return {"idx": idx, "radii": cog.radii, "profile": cog.profile}
-    except Exception:
+    except Exception as _cog_exc:
+        logging.getLogger(__name__).debug(
+            "CoG profile worker failed for source %s: %s", idx, _cog_exc
+        )
         return None
 
 
@@ -1917,6 +2206,7 @@ class Aperture:
             + gap_in * (n_targets - 1)
             + top_in
         )
+        fig_w, fig_h = fit_to_pagewidth(fig_w, fig_h)
 
         fig = plt.figure(figsize=(fig_w, fig_h))
         gs = GridSpec(
@@ -2248,6 +2538,7 @@ class Aperture:
         bottom_in, top_in = 0.85, 0.55
         fig_w = left_in + cell_w + right_in
         fig_h = bottom_in + cell_h + top_in
+        fig_w, fig_h = fit_to_pagewidth(fig_w, fig_h)
         fig = plt.figure(figsize=(fig_w, fig_h))
         ax_main = fig.add_axes(
             [
@@ -2565,9 +2856,15 @@ class Aperture:
         mask: np.ndarray = None,
     ):
         """
-        Data-driven selection of the aperture radius by encircled energy.
+        Data-driven selection of the aperture radius.
 
-        This is an EE convention, not an S/N optimum: the delivered radius
+        Two conventions are available via ``photometry.aperture_radius_method``:
+        ``'ee'`` (default) delivers the radius at a fixed encircled-energy
+        fraction of the median curve of growth; ``'snr'`` delivers the radius
+        maximising the expected sky-limited S/N with the noise measured on
+        blank apertures (see step 7).
+
+        The default is an EE convention, not an S/N optimum: the delivered radius
         is where the median normalized curve of growth reaches
         ``aperture_norm_factor`` (default 0.95) of the flux inside
         ``max_radius`` (3.5 FWHM).  For a sky-limited point source the
@@ -2594,7 +2891,12 @@ class Aperture:
         6. Tail check w.r.t. final optimum (min_tail_flux / max_tail_excess).
         7. EE refinement: delivered radius = radius at *aperture_norm_factor*
            of the median profile (empirical PCHIP, or analytic Moffat
-           inversion when ``optimum_radius_use_moffat_cog``).
+           inversion when ``optimum_radius_use_moffat_cog``).  When
+           ``aperture_radius_method='snr'`` the delivered radius instead
+           maximises E(r)/sigma(r) on the median profile with sigma(r)
+           from blank apertures (``_aperture_noise_curve``), floored at
+           ``aperture_snr_min_ee_frac`` EE and ``min_aperture_radius_fwhm``;
+           falls back to the EE inversion when the noise curve fails.
         8. optimum_scale = ceil(optimum_radius * fwhm) + 0.5
 
         Returns
@@ -2628,6 +2930,22 @@ class Aperture:
         min_tail_flux = _cfg(
             "optimum_radius_min_tail_flux", min_tail_flux, 0.0, 1.0
         )
+
+        # Radius-selection convention: "ee" keeps the delivered radius at
+        # optimum_radius_ee_frac of the median CoG (status quo); "snr"
+        # maximises the expected signal-to-noise ratio E(r)/sigma(r) with
+        # sigma(r) measured on blank apertures, falling back to EE if the
+        # noise curve cannot be measured.
+        radius_method = str(
+            phot_cfg.get("aperture_radius_method", "ee")
+        ).strip().lower()
+        if radius_method not in ("ee", "snr"):
+            logger.warning(
+                "photometry.aperture_radius_method=%r is not one of "
+                "('ee', 'snr'); using 'ee'.",
+                phot_cfg.get("aperture_radius_method"),
+            )
+            radius_method = "ee"
 
         if not {"x_pix", "y_pix"}.issubset(sources.columns):
             raise ValueError(
@@ -3257,39 +3575,91 @@ class Aperture:
                     # Refine optimum radius from smoothed profile.  np.interp
                     # silently returns fine_r[-1] if the profile never reaches
                     # aperture_norm_factor -- detect that and warn.
-                    if use_moffat_cog:
-                        # Invert the analytic Moffat EE at the delivered
-                        # fraction so the Moffat path is internally
-                        # consistent: the empirical per-star radii are
-                        # vetting statistics only and must not leak into the
-                        # delivered radius under this flag.
-                        _b = max(float(moffat_beta), 1.01)
-                        _alpha = float(fwhm) / (
-                            2.0 * np.sqrt(2.0 ** (1.0 / _b) - 1.0)
+                    r_target_pix = np.nan
+                    if radius_method == "snr":
+                        _ref_flux = phot_cfg.get(
+                            "aperture_snr_reference_flux", None
                         )
-                        _ee = float(
-                            np.clip(aperture_norm_factor, 1e-6, 1 - 1e-6)
+                        reference_flux_e = None
+                        if _ref_flux is not None:
+                            reference_flux_e = float(_ref_flux)
+                            if (
+                                not np.isfinite(reference_flux_e)
+                                or reference_flux_e <= 0
+                            ):
+                                logger.warning(
+                                    "photometry.aperture_snr_reference_flux=%r "
+                                    "is not positive; ignoring.",
+                                    _ref_flux,
+                                )
+                                reference_flux_e = None
+                        r_target_pix = _snr_optimal_radius_pix(
+                            np.where(
+                                np.isfinite(self.image),
+                                self.image * gain,
+                                np.nan,
+                            ),
+                            gain,
+                            fine_r,
+                            fine_profile,
+                            radii,
+                            fwhm,
+                            mask,
+                            sources[["x_pix", "y_pix"]].to_numpy(float),
+                            background_rms,
+                            float(phot_cfg.get("annulus_gap_fwhm", 0.75)),
+                            float(phot_cfg.get("annulus_width_fwhm", 2.0)),
+                            _cfg("aperture_snr_min_ee_frac", 0.6, 0.3, 0.95),
+                            _cfg("min_aperture_radius_fwhm", 0.75, 0.0, 3.0),
+                            _cfg("aperture_snr_blank_trials", 200, 20, 5000),
+                            _cfg("aperture_snr_min_blank", 40, 10, 1000),
+                            reference_flux_e,
+                            aperture_norm_factor,
+                            int(self.input_yaml.get("rng_seed") or 0),
+                            logger,
                         )
-                        with np.errstate(over="ignore", invalid="ignore"):
-                            r_target_pix = _alpha * np.sqrt(
-                                (1.0 - _ee) ** (1.0 / (1.0 - _b)) - 1.0
-                            )
-                    else:
-                        r_target_pix = np.interp(
-                            aperture_norm_factor, fine_profile, fine_r
-                        )
-                        if (
-                            fine_profile is not None
-                            and float(np.nanmax(fine_profile)) < aperture_norm_factor
+                        if not (
+                            np.isfinite(r_target_pix) and r_target_pix > 0
                         ):
                             logger.warning(
-                                "Median CoG never reaches %.0f%% encircled flux "
-                                "(max=%.3f); optimum radius saturated at the search "
-                                "limit (%.2f FWHM).",
+                                "S/N-optimal radius selection failed; "
+                                "reverting to EE-%.0f%% selection.",
                                 100.0 * aperture_norm_factor,
-                                float(np.nanmax(fine_profile)),
-                                float(radii[-1] / fwhm),
                             )
+                    if not (np.isfinite(r_target_pix) and r_target_pix > 0):
+                        if use_moffat_cog:
+                            # Invert the analytic Moffat EE at the delivered
+                            # fraction so the Moffat path is internally
+                            # consistent: the empirical per-star radii are
+                            # vetting statistics only and must not leak into the
+                            # delivered radius under this flag.
+                            _b = max(float(moffat_beta), 1.01)
+                            _alpha = float(fwhm) / (
+                                2.0 * np.sqrt(2.0 ** (1.0 / _b) - 1.0)
+                            )
+                            _ee = float(
+                                np.clip(aperture_norm_factor, 1e-6, 1 - 1e-6)
+                            )
+                            with np.errstate(over="ignore", invalid="ignore"):
+                                r_target_pix = _alpha * np.sqrt(
+                                    (1.0 - _ee) ** (1.0 / (1.0 - _b)) - 1.0
+                                )
+                        else:
+                            r_target_pix = np.interp(
+                                aperture_norm_factor, fine_profile, fine_r
+                            )
+                            if (
+                                fine_profile is not None
+                                and float(np.nanmax(fine_profile)) < aperture_norm_factor
+                            ):
+                                logger.warning(
+                                    "Median CoG never reaches %.0f%% encircled flux "
+                                    "(max=%.3f); optimum radius saturated at the search "
+                                    "limit (%.2f FWHM).",
+                                    100.0 * aperture_norm_factor,
+                                    float(np.nanmax(fine_profile)),
+                                    float(radii[-1] / fwhm),
+                                )
                     if np.isfinite(r_target_pix) and r_target_pix > 0:
                         optimum_radius = float(r_target_pix / fwhm)
             except Exception as exc:
@@ -3304,7 +3674,8 @@ class Aperture:
         # either is unavailable.
         try:
             if (
-                mean_profile is not None
+                radius_method != "snr"
+                and mean_profile is not None
                 and background_rms is not None
                 and "flux_AP" in sources.columns
             ):
@@ -3413,7 +3784,11 @@ class Aperture:
             )
             ax1.text(
                 optimum_radius, 0.02,
-                r"$f_{{enc}}={:.0f}\%$".format(aperture_norm_factor * 100),
+                (
+                    r"$f_{{enc}}={:.0f}\%$".format(aperture_norm_factor * 100)
+                    if radius_method == "ee"
+                    else "S/N opt"
+                ),
                 rotation=90, va="bottom", ha="right", fontsize=7,
                 color="black",
             )
