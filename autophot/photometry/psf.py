@@ -1965,7 +1965,7 @@ def _analytic_psf_stamp(
     cutout_n,
     beta,
     stars=None,
-    max_components=3,
+    max_components=None,
     phot_cfg=None,
     ellipticity=None,
     gain=1.0,
@@ -1974,7 +1974,10 @@ def _analytic_psf_stamp(
 
     With ``stars`` a multi-Moffat composite is fitted to the cutouts
     (joint fit: shared shape, per-star position and amplitude free);
-    without them the fixed canonical composite is used.  ``ellipticity``
+    without them the fixed canonical composite is used.  ``max_components``
+    is the fitted component count - an explicit value overrides
+    ``psf_analytic_components`` in ``phot_cfg`` (default 3); the canonical
+    profile keeps its own component breakdown either way.  ``ellipticity``
     is the caller's ``(q, theta)`` fallback - a measured ensemble value
     wins when stars are present, and the caller's value applies when no
     measurement exists.  ``gain`` (e-/ADU) sets the Poisson term of the
@@ -1982,6 +1985,8 @@ def _analytic_psf_stamp(
     is the canonical fallback when the fit fails.
     """
     cfg = phot_cfg or {}
+    if max_components is None:
+        max_components = cfg.get("psf_analytic_components", 3)
     comps = None
     sfits = None
     fitted = False
