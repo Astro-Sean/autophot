@@ -842,10 +842,12 @@ def _trial_mf_stats(
     r_in,
     r_out,
     mask=None,
+    stamp_mask=None,
     edge=0,
     min_valid=50,
     scan_radius=0.0,
     resel_area=1.0,
+    factor=None,
 ):
     """Matched-filter scan-map statistics for one injection trial.
 
@@ -856,7 +858,12 @@ def _trial_mf_stats(
     ``matched_filter_snr_map`` used in production -- identical kernel
     normalisation, inverse-variance weighting, and reduced-support
     handling -- so the stamp's kernel-smeared wings enter the null
-    annulus exactly as a real source's would.
+    annulus exactly as a real source's would.  When the frame map carried
+    the coherent astrometric-noise term, ``factor`` (its
+    sqrt(den2/noise2) de-weight map on the same enlarged cutout) rescales
+    the stamp's z contribution so trials sample the same statistic --
+    ``z_frame`` itself is left untouched because the de-weight is already
+    inside it.
 
     Parameters
     ----------
@@ -874,6 +881,13 @@ def _trial_mf_stats(
                    (the position the trial flux was recovered at).
     r_in, r_out, mask, edge, min_valid, scan_radius, resel_area :
         forwarded to ``map_target_stats`` with production semantics.
+    stamp_mask   : the stamp map's bad-pixel support when it covers the
+                   map cutout -- the hardware/invalid mask only (no
+                   source exclusions), matching the production ``mask=``
+                   argument to ``matched_filter_snr_map``.
+    factor       : (Ny, Nx) map of the frame's astrometric de-weight
+                   factor, or None (stamp contributes at full weight).  A
+                   shape mismatch is a caller bug - raises ValueError.
 
     Returns
     -------
@@ -912,10 +926,24 @@ def _trial_mf_stats(
         return None
     else:
         s_use = s
+    # The stamp's own map uses the same hardware/invalid support mask as
+    # production when available, so masked pixels do not contribute stamp
+    # signal that the frame map could never see there.
+    _stamp_mask = None
+    if stamp_mask is not None and np.shape(stamp_mask) == zf.shape:
+        _stamp_mask = np.asarray(stamp_mask, dtype=bool)
     z_stamp, _amp_stamp, _kh_stamp = matched_filter_snr_map(
-        placed, s_use, kernel
+        placed, s_use, kernel, mask=_stamp_mask
     )
-    z_trial = zf + np.asarray(z_stamp, dtype=np.float64)
+    zs = np.asarray(z_stamp, dtype=np.float64)
+    if factor is not None:
+        _fc = np.asarray(factor, dtype=np.float64)
+        if _fc.shape != zf.shape:
+            raise ValueError(
+                f"factor shape {_fc.shape} != map shape {zf.shape}"
+            )
+        zs = zs * np.where(np.isfinite(_fc), _fc, 0.0)
+    z_trial = zf + zs
     return map_target_stats(
         z_trial,
         x_eval,
@@ -1583,10 +1611,12 @@ def _injection_worker(args):
                     r_in=mf_ctx["r_in"],
                     r_out=mf_ctx["r_out"],
                     mask=mf_ctx.get("mask"),
+                    stamp_mask=mf_ctx.get("stamp_mask"),
                     edge=int(mf_ctx.get("edge", 0) or 0),
                     min_valid=int(mf_ctx.get("min_valid", 50) or 50),
                     scan_radius=float(mf_ctx.get("scan_radius", 0.0) or 0.0),
                     resel_area=float(mf_ctx.get("resel_area", 1.0) or 1.0),
+                    factor=mf_ctx.get("factor"),
                 )
                 if _mf_stat is not None:
                     det_output["mf_map_snr"] = float(_mf_stat["value"])
@@ -1844,6 +1874,8 @@ class Limits:
         mf_map_kernel=None,
         mf_map_resel_area: float = 1.0,
         mf_map_edge: int = 0,
+        mf_map_factor=None,
+        mf_map_mask=None,
     ) -> float:
         """
         Bracket-and-bisect search for the limiting magnitude by injecting
@@ -1935,6 +1967,19 @@ class Limits:
         mf_map_resel_area : kernel noise-equivalent area (``kernel_resel_area``)
                           used for the null's effective-trials correction.
         mf_map_edge     : kernel half-size border margin of the map.
+        mf_map_factor   : optional full-frame astrometric de-weight map
+                          (``astrometric_out['factor']`` from
+                          ``matched_filter_snr_map``).  When the frame map
+                          carried the coherent astrometric term, the
+                          injected stamp's z contribution is scaled by
+                          this factor so trials sample the same
+                          statistic; None means unit factor.
+        mf_map_mask     : optional full-frame hardware/invalid mask (the
+                          same ``mask=`` passed to
+                          ``matched_filter_snr_map`` for the frame map --
+                          no source exclusions); the stamp map's support
+                          is cut out of it so trials share production
+                          support.  None leaves the stamp unmasked.
 
         Returns
         -------
@@ -3169,6 +3214,58 @@ class Limits:
                             _mf_msk_big = np.asarray(
                                 _mm_res[0], dtype=bool
                             )
+                    _mf_smsk_big = None
+                    if _mf_z is not None and mf_map_mask is not None:
+                        # The stamp-map support must be the production
+                        # hardware/invalid mask (the same mask passed to
+                        # matched_filter_snr_map for the frame map) -
+                        # never the site-exclusion mask, which also marks
+                        # source footprints and would wrongly zero stamp
+                        # signal there.
+                        _sm_res = self.get_cutout(
+                            image=np.asarray(mf_map_mask, dtype=float),
+                            position=_orig_position,
+                            scale_override=_mf_scale,
+                        )
+                        if _sm_res is not None and _sm_res[0] is not None:
+                            _mf_smsk_big = np.asarray(
+                                _sm_res[0], dtype=bool
+                            )
+                    _mf_fac_big = None
+                    if _mf_z is not None and mf_map_factor is not None:
+                        try:
+                            if np.shape(mf_map_factor) == np.shape(_orig_frame):
+                                _fc_res = self.get_cutout(
+                                    image=np.asarray(
+                                        mf_map_factor, dtype=np.float64
+                                    ),
+                                    position=_orig_position,
+                                    scale_override=_mf_scale,
+                                )
+                                if _fc_res is not None and _fc_res[0] is not None:
+                                    # The factor map is 0 on no-support
+                                    # pixels; out-of-frame cutout fill
+                                    # (NaN) maps to 0 as well.
+                                    _mf_fac_big = np.nan_to_num(
+                                        np.asarray(
+                                            _fc_res[0], dtype=np.float64
+                                        ),
+                                        nan=0.0,
+                                        posinf=0.0,
+                                        neginf=0.0,
+                                    )
+                            else:
+                                logger.debug(
+                                    "mf_map_factor shape %s does not match "
+                                    "the working image %s; factor ignored.",
+                                    np.shape(mf_map_factor),
+                                    np.shape(_orig_frame),
+                                )
+                        except Exception as _fc_exc:
+                            logger.debug(
+                                "mf_map_factor cutout failed: %s", _fc_exc
+                            )
+                            _mf_fac_big = None
                     _mf_scan_cfg = _mf_phot.get(
                         "detection_mf_map_scan_radius_px", 1.5
                     )
@@ -3179,6 +3276,7 @@ class Limits:
                             "z_frame": _mf_z,
                             "rms": _mf_rms_big,
                             "mask": _mf_msk_big,
+                            "stamp_mask": _mf_smsk_big,
                             "kernel": np.asarray(
                                 mf_map_kernel, dtype=np.float64
                             ),
@@ -3198,6 +3296,7 @@ class Limits:
                             ),
                             "scan_radius": float(_mf_scan_cfg),
                             "resel_area": float(mf_map_resel_area or 1.0),
+                            "factor": _mf_fac_big,
                         }
                 except Exception as _mf_exc:
                     logger.debug(
@@ -6901,7 +7000,10 @@ class Limits:
                     lambda m, zp=_zp, rs=_ap_rs: m - zp - rs,
                 ),
             )
-            secax.set_xlabel("Apparent Magnitude [mag]")
+            # Dense apparent-mag ticks put a label near the axes centre,
+            # where the default 4 pt labelpad leaves it kissing the axis
+            # title; extra pad keeps the two readable.
+            secax.set_xlabel("Apparent Magnitude [mag]", labelpad=10)
             # The monotonic transform already sets the direction;
             # secax.invert_xaxis() would double-invert it.
 
@@ -7438,6 +7540,8 @@ class Limits:
         mf_map_kernel=None,
         mf_map_resel_area: float = 1.0,
         mf_map_edge: int = 0,
+        mf_map_factor=None,
+        mf_map_mask=None,
     ) -> dict:
         """
         Calculate limiting magnitudes for multiple S/N thresholds using injection/recovery.
@@ -7482,6 +7586,8 @@ class Limits:
         mf_map_resel_area : kernel noise-equivalent area, forwarded to
                           ``get_injected_limit``.
         mf_map_edge     : kernel half-size border margin of the map,
+                          forwarded to ``get_injected_limit``.
+        mf_map_factor   : optional full-frame astrometric de-weight map,
                           forwarded to ``get_injected_limit``.
 
         Returns
@@ -7567,6 +7673,8 @@ class Limits:
                     mf_map_kernel=mf_map_kernel,
                     mf_map_resel_area=mf_map_resel_area,
                     mf_map_edge=mf_map_edge,
+                    mf_map_factor=mf_map_factor,
+                    mf_map_mask=mf_map_mask,
                 )
                 if primed_field is None:
                     primed_field = detail.get("trial_products") or None
