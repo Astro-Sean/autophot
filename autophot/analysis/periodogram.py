@@ -295,11 +295,13 @@ def plot_periodogram(
     """Two-panel product: periodogram and light curve phased at the top peak."""
     import matplotlib.pyplot as plt
 
+    from ..core.functions import fit_to_pagewidth
+
     if not interactive_display_allowed():
         plt.switch_backend("agg")
     apply_autophot_mplstyle()
     fig, axes = plt.subplots(
-        2, 1, figsize=(8, 6), sharex=False, gridspec_kw={"hspace": 0.35}
+        2, 1, figsize=fit_to_pagewidth(8, 6), sharex=False, gridspec_kw={"hspace": 0.35}
     )
     ax = axes[0]
     ax.plot(periods, power, lw=1.0, color="k")
