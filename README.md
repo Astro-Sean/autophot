@@ -76,7 +76,7 @@ pip install -e .
 
 [`docs/autophot_methods.pdf`](docs/autophot_methods.pdf) describes the pipeline stages and the photometry, calibration, and detection methods. It also lists every `default_input.yml` parameter with its default and usage notes. The LaTeX source is `docs/autophot_methods.tex`; its tables are generated from `default_input.yml`.
 
-The [`examples/run_autophot.ipynb`](examples/run_autophot.ipynb) notebook runs template subtraction on real data. Its appendix covers folder layouts, catalog choices, alignment and subtraction options, photometry, and post-processing.
+The [`examples/run_autophot.ipynb`](examples/run_autophot.ipynb) notebook runs template subtraction on real data. Its reference appendix covers folder layouts, catalogs, alignment and subtraction, photometry, post-processing, command-line tools, and the package layout.
 
 <h2 align="center">Quick start</h2>
 
@@ -96,33 +96,6 @@ output_file = AutomatedPhotometry.run_photometry(default_input=config)
 - Include `TELESCOP`, `INSTRUME`, and a bandpass keyword such as `FILTER` in each FITS header. AutoPhOT skips images without these keywords.
 - `config["nCPU"] = 4` (or `AUTOPHOT_NCPU=4`, which takes precedence) processes images in parallel, each with its own log. Worker settings like `photometry.aperture_n_jobs` multiply `nCPU`, so keep the product at or below your core count. `nGPU` / `AUTOPHOT_NGPU` pins workers to GPUs round-robin.
 - `python -m autophot.batch_main -f im1.fits im2.fits -c config.yml --jobs 4` (or `autophot-batch`) runs a file list without a driver script.
-
-<h2 align="center">Folder layout</h2>
-
-`fits_dir` is scanned recursively; outputs go to a `<fits_dir>_<outdir_name>` sibling (default `photometry_REDUCED`). Templates live in `fits_dir/templates/<band>_template/`; for nested datasets, the `templates/` folder nearest to each science image wins. The example notebook shows the flat and nested trees in detail.
-
-<h2 align="center">Command-line tools</h2>
-
-| Command | Purpose |
-|---------|---------|
-| `autophot <sub>` | Unified CLI: `run`, `driver`, `batch`, `inspect-telescope`, `gaia-curves`, `color-image`, `periodogram` |
-| `autophot-main` | Run the full photometry pipeline |
-| `autophot-driver` | Interactive driver with template setup |
-| `autophot-batch` | Batch driver over many images |
-| `autophot-gaia-curves` | Build a Gaia custom catalog from transmission curves |
-| `autophot-inspect-telescope` | Inspect telescope header keywords |
-
-<h2 align="center">Repository layout</h2>
-
-All pipeline code lives in the `autophot/` package: `pipeline/` (prepare,
-wcs, background, cosmic, fwhm, mask, telescope, main), `photometry/`
-(aperture, psf, differential, galfit_host), `calibration/` (catalog,
-zeropoint, color_correction, filter_transformations), `subtraction/`
-(templates, run_sfft, run_sex, run_IDC), `analysis/` (lightcurve, limits,
-plot, QA helpers), `services/` (tns, additional_targets, download_legacy),
-`core/` (functions, plotting_utils), `data/` (YAML configs + extinction),
-`gaia_curves/` (Gaia XP catalogs). Import from `autophot.<sub>.<module>`,
-e.g. `from autophot.analysis.lightcurve import plot_lightcurve`.
 
 <h2 align="center">Citation</h2>
 
