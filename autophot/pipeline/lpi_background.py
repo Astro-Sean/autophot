@@ -160,6 +160,7 @@ def save_lpi_diagnostic_plot(
     """
     import matplotlib.pyplot as plt
 
+    from ..core.functions import fit_to_pagewidth
     from ..core.plotting_utils import apply_autophot_mplstyle, get_plot_color
 
     apply_autophot_mplstyle()
@@ -191,7 +192,7 @@ def save_lpi_diagnostic_plot(
     vp = _robust_limits(bg_pred[hidden])
     vs = _robust_limits(bg_sig[hidden])
 
-    fig, axes = plt.subplots(2, 3, figsize=(10.5, 6.2), constrained_layout=True)
+    fig, axes = plt.subplots(2, 3, figsize=fit_to_pagewidth(10.5, 6.2), constrained_layout=True)
     ax = axes.ravel()
 
     cmap_vir = plt.get_cmap(get_plot_color("image_cmap_alt")).copy()
