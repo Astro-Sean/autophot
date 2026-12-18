@@ -180,6 +180,15 @@ def decide_detection(
        mf_map_pfalse; the map entry uses its lower credible bound
        mf_map_pfalse_lo when finite, so the veto fires only when even the
        uncertainty-aware lower bound exceeds the cap).
+    6b. Marginal-claim corroboration: a primary-SNR detection below
+       detection_mf_corroborate_snr_max must carry positive evidence
+       that the image's own null rarely reproduces its scan statistic -
+       mf_map_pfalse_hi (the same upper credible bound the map rescue
+       leg needs) at or under detection_empirical_max_pfalse.  A claim
+       whose tail interval merely straddles the cap survives criterion 6
+       unresolved, not innocent; for marginal SNR the claim is otherwise
+       only the photometric SNR.  Fails open when the bound is absent
+       (no subtraction map, LUTRA, unpopulated trials).
     7. Centroid-offset veto (see below).
 
     Config keys (under photometry):
@@ -191,6 +200,9 @@ def decide_detection(
       detection_mf_prob_min: float (default 0.9) -- prob_detect floor
       detection_mf_map_snr_min: float (default 5.0) -- scan-map floor on
         mf_map_zcal when available, otherwise mf_map_snr
+      detection_mf_corroborate_snr_max: float (default 5.0) -- SNR
+        ceiling below which a primary detection must additionally show
+        mf_map_pfalse_hi <= detection_empirical_max_pfalse
 
     When ``reason_out`` is supplied, it is populated with
     ``detection_reason`` (primary/rescue/veto provenance) and
@@ -432,6 +444,47 @@ def decide_detection(
                         best_snr,
                     )
                     break
+
+    # --- Criterion 6b: marginal-claim scan-map corroboration ---
+    # The criterion-6 veto needs the tail fraction's lower credible
+    # bound over the cap, so a claim whose interval straddles it
+    # survives unresolved - the image cannot bound how often it fakes
+    # the detection statistic, and the claim rests on the photometric
+    # SNR alone.  For a marginal primary detection the burden flips to
+    # the rescue leg's standard: positive evidence that this image
+    # rarely reproduces the scan statistic (mf_map_pfalse_hi under the
+    # same cap).  Verification reports the failure as
+    # ``pfalse_hi_above_cap``; injection trials populate
+    # mf_map_pfalse_hi through the same scan-statistic linearity as the
+    # rescue legs, so the gate fires identically there, while rows with
+    # no map (direct images, LUTRA, missing annulus) leave the bound
+    # non-finite and the leg cannot fire.  Scoped to primary_snr: the
+    # AP fallback exists for PSF-model-mismatch cases where the
+    # point-source MF legitimately underestimates, and a matched-filter
+    # rescue already met its own corroboration standard.
+    if is_det and reason == "primary_snr" and np.isfinite(best_snr):
+        # ``null`` in YAML means "default", never "disable" -- a raw
+        # float() would raise and the caller's fallback would demote
+        # every row to evaluation_failed.
+        _cor_raw = det_cfg.get("detection_mf_corroborate_snr_max", 5.0)
+        _cor_snr_max = 5.0 if _cor_raw is None else float(_cor_raw)
+        if np.isfinite(_cor_snr_max) and best_snr < _cor_snr_max:
+            _pf_hi = float(output.get("mf_map_pfalse_hi", np.nan))
+            if np.isfinite(_pf_hi) and _pf_hi > _emp_max_pf:
+                is_det = False
+                reason = "mf_map_corroboration_veto"
+                logging.info(
+                    "Detection rejected: marginal primary claim "
+                    "(SNR=%.2f < %.1f) with mf_map_pfalse_hi=%.3f > "
+                    "%.3f -- the image's null field cannot bound how "
+                    "often it reproduces the detection statistic, so "
+                    "the claim rests on the photometric SNR alone.",
+                    best_snr,
+                    _cor_snr_max,
+                    _pf_hi,
+                    _emp_max_pf,
+                )
+
     # --- Criterion 7: centroid offset ---
     # Forced photometry lets the PSF fit recentre to absorb small
     # WCS/centroiding errors.  When the fitted centroid lands far from
