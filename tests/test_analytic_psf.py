@@ -11,6 +11,7 @@ MoffatPRF and check the stamp against it.
 from types import SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import pytest
 
 psf = pytest.importorskip("autophot.photometry.psf")
@@ -150,3 +151,70 @@ class TestFallbackFwhmHelper:
     @pytest.mark.parametrize("bad", [None, np.nan, np.inf, -np.inf, 0.0, -1.0, "x"])
     def test_invalid_values(self, bad):
         assert main_mod._analytic_fallback_fwhm(bad) is None
+
+
+class TestAnalyticStarCutouts:
+    def test_edge_and_off_frame_sources(self):
+        img = np.arange(400, dtype=np.int16).reshape(20, 20)
+        mask = np.zeros_like(img, bool)
+        mask[3, 2] = True
+        sources = pd.DataFrame(
+            {"x_pix": [-100.0, 2.25, 12.0], "y_pix": [3.0, 3.25, 12.0]}
+        )
+        stars = main_mod._analytic_star_cutouts(img, sources, 9, mask=mask)
+        # An off-frame pool star is skipped, not fatal: both in-frame
+        # sources survive.
+        assert len(stars) == 2
+
+        edge = stars[0]
+        # (x=2.25, y=3.25) rounds to (ix=2, iy=3): the 9x9 cutout runs
+        # off the top and left edges, so those pixels are NaN-padded and
+        # masked, and the defect pixel lands on the cutout centre.
+        np.testing.assert_allclose(edge.cutout_center, [4.25, 4.25])
+        np.testing.assert_array_equal(edge.data[1:, 2:], img[:8, :7])
+        assert np.isnan(edge.data[0, :]).all()
+        assert np.isnan(edge.data[:, :2]).all()
+        assert edge.mask[0, :].all()
+        assert edge.mask[:, :2].all()
+        assert edge.mask[4, 4]
+        assert edge.mask[1:, 2:].sum() == 1
+        np.testing.assert_allclose(edge.weights[edge.mask], 0.0)
+
+        full = stars[1]
+        # (x=12, y=12) is fully interior: an unpadded, unmasked cutout.
+        np.testing.assert_allclose(full.cutout_center, [4.0, 4.0])
+        np.testing.assert_array_equal(full.data, img[8:17, 8:17])
+        assert full.mask.sum() == 0
+        np.testing.assert_allclose(full.weights, 1.0)
+
+
+class TestComponentConfig:
+    def test_cfg_component_count_respected(self):
+        stars = _make_stars(4.0, n_stars=4)
+        stamp, comps = psf._analytic_psf_stamp(
+            4.0,
+            1,
+            49,
+            3.0,
+            stars=stars,
+            phot_cfg={"psf_analytic_components": 1},
+        )
+        assert stamp._autophot_fitted is True
+        assert len(comps) == 1
+        assert np.nansum(stamp.data) == pytest.approx(1.0)
+        st = np.asarray(stamp.data, float)
+        truth = _truth_prf(4.0, 49)
+        a = np.nansum(st * truth) / np.nansum(st**2)
+        assert a == pytest.approx(1.0, rel=0.02)
+
+    @pytest.mark.parametrize("n_stars", [1, 2])
+    def test_sparse_stars_match_truth(self, n_stars):
+        stars = _make_stars(4.0, n_stars=n_stars)
+        stamp, _ = psf._analytic_psf_stamp(4.0, 1, 49, 3.0, stars=stars)
+        assert stamp._autophot_fitted is True
+        assert len(stamp._autophot_star_fits) == n_stars
+        assert np.nansum(stamp.data) == pytest.approx(1.0)
+        st = np.asarray(stamp.data, float)
+        truth = _truth_prf(4.0, 49)
+        a = np.nansum(st * truth) / np.nansum(st**2)
+        assert a == pytest.approx(1.0, rel=0.02)
