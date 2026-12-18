@@ -48,7 +48,7 @@ except Exception:  # pragma: no cover
     corner = None
 import emcee
 import matplotlib.pyplot as plt
-from matplotlib.colors import LogNorm
+from matplotlib.colors import LogNorm, PowerNorm
 from matplotlib.gridspec import GridSpec
 # Suppress emcee's autocorrelation warning logger. When quiet=True is passed
 # to get_autocorr_time, emcee logs via logging.warning() instead of raising,
@@ -353,6 +353,7 @@ from ..core.functions import (
     log_step,
     log_result,
     set_size,
+    fit_to_pagewidth,
     log_warning_from_exception,
     photutils_n_threads,
     psf_photometry_threads,
@@ -404,6 +405,116 @@ def _nddata_clone(nd: NDData, data: Optional[np.ndarray] = None) -> NDData:
 # ===========================================================================
 # Module-level utilities (shared by multiple classes / methods)
 # ===========================================================================
+
+
+def _flux_weight_percent(psf, xy, fit_shape, center, xx, yy, sigma, mask):
+    """Pixel share of fixed-centroid flux information for diagonal errors."""
+    model = psf.copy()
+    model.x_0, model.y_0 = xy
+    model.flux = 1.0
+    profile = np.asarray(model(xx, yy), dtype=float)
+    ny, nx = fit_shape
+    cx, cy = np.floor(np.asarray(center) + 0.5)
+    valid = (np.isfinite(profile) & np.isfinite(sigma) & (sigma > 0)
+             & (np.abs(xx - cx) <= nx // 2) & (np.abs(yy - cy) <= ny // 2))
+    if mask is not None:
+        valid &= ~mask
+    weight = np.zeros_like(profile)
+    weight[valid] = (profile[valid] / sigma[valid]) ** 2
+    total = weight.sum()
+    if not np.isfinite(total) or total <= 0:
+        return None
+    return 100.0 * weight / total
+
+
+def local_bkg_flux_error(
+    psf_model,
+    x,
+    y,
+    sigma_map,
+    data,
+    ann_inner,
+    ann_outer,
+    fit_shape,
+    mask=None,
+):
+    """Flux error from the per-source local-background subtraction.
+
+    photutils' ``LocalBackground`` subtracts a sigma-clipped annulus
+    median before fitting, but the returned flux errors reflect only the
+    fit covariance given that constant -- the constant's own uncertainty
+    is unbudgeted.  A sky-offset error ``dB`` moves the fitted amplitude
+    by ``|dA/dB| * dB`` with ``dA/dB = -sum(P*w) / sum(P**2 * w)`` for
+    ``w_i = 1/sigma_i**2`` evaluated in the fit window.  The offset is
+    coherent across the window, so the residual scatter (and therefore
+    the reduced-chi2 rescale) cannot see it; add it in quadrature instead.
+
+    ``sigma_B ~ 1.253 * median(sigma_ann) / sqrt(N_ann)`` is the standard
+    error of the annulus median, with ``sigma_ann`` taken from the same
+    per-pixel uncertainty map the fitter weighted by.  ``ann_inner`` /
+    ``ann_outer`` / ``fit_shape`` must be the radii and box the estimator
+    actually used.  Returns NaN when the annulus or window holds too few
+    usable pixels to measure the term.
+    """
+    try:
+        x, y = float(x), float(y)
+        ann_inner, ann_outer = float(ann_inner), float(ann_outer)
+    except (TypeError, ValueError):
+        return np.nan
+    if not (
+        np.isfinite(x)
+        and np.isfinite(y)
+        and ann_outer > ann_inner > 0
+    ):
+        return np.nan
+    sig = np.asarray(sigma_map, dtype=float)
+    d = np.asarray(data, dtype=float)
+    if sig.shape != d.shape:
+        return np.nan
+    ny_img, nx_img = sig.shape
+    bad = ~np.isfinite(sig) | (sig <= 0) | ~np.isfinite(d)
+    if mask is not None:
+        bad |= np.asarray(mask, dtype=bool)
+
+    # Annulus on a local bbox (pixels beyond ann_outer cannot contribute).
+    r_out = int(np.ceil(ann_outer)) + 1
+    x0 = max(0, int(np.floor(x)) - r_out)
+    x1 = min(nx_img, int(np.floor(x)) + r_out + 1)
+    y0 = max(0, int(np.floor(y)) - r_out)
+    y1 = min(ny_img, int(np.floor(y)) + r_out + 1)
+    yy_a, xx_a = np.mgrid[y0:y1, x0:x1]
+    r_a = np.hypot(xx_a - x, yy_a - y)
+    ann = (r_a >= ann_inner) & (r_a < ann_outer) & ~bad[y0:y1, x0:x1]
+    sa = sig[y0:y1, x0:x1][ann]
+    if sa.size < 10:
+        return np.nan
+    sigma_b = 1.253 * float(np.median(sa)) / np.sqrt(sa.size)
+
+    # Flux transfer of a constant-offset error through the fit window.
+    # The box mirrors photutils' pixel-snapped fit_shape window.
+    hny, hnx = int(fit_shape[0]) // 2, int(fit_shape[1]) // 2
+    cx, cy = np.floor(np.asarray([x, y]) + 0.5)
+    wx0 = max(0, int(cx - hnx))
+    wx1 = min(nx_img, int(cx + hnx + 1))
+    wy0 = max(0, int(cy - hny))
+    wy1 = min(ny_img, int(cy + hny + 1))
+    sig_w = sig[wy0:wy1, wx0:wx1]
+    win_ok = ~bad[wy0:wy1, wx0:wx1]
+    if not np.any(win_ok):
+        return np.nan
+    loc = epsf_at_position(psf_model, x, y).copy()
+    loc.x_0, loc.y_0, loc.flux = x, y, 1.0
+    yy_w, xx_w = np.mgrid[wy0:wy1, wx0:wx1]
+    prof = np.asarray(loc(xx_w, yy_w), dtype=float)
+    win_ok &= np.isfinite(prof) & (prof > 0)
+    if not np.any(win_ok):
+        return np.nan
+    w = 1.0 / sig_w[win_ok] ** 2
+    p = prof[win_ok]
+    den = float(np.sum(p * p * w))
+    if not np.isfinite(den) or den <= 0:
+        return np.nan
+    return sigma_b * abs(float(np.sum(p * w)) / den)
 
 
 def _sanitize_error_array(err: np.ndarray, fallback: float) -> np.ndarray:
@@ -1599,7 +1710,7 @@ def _fit_moffat_composite_full(
     # pixels but only one noisy PSF realisation - so the tried count
     # is capped at n_stars - 1.
     n_stars = len(infos)
-    k_try = max(1, min(int(max_components), max(1, n_stars - 1)))
+    k_try = max(1, min(int(max_components), n_stars - 1, 4))
     if k_try < int(max_components):
         logger.debug(
             "Moffat composite: %d stars support at most %d component(s).",
@@ -1689,9 +1800,15 @@ def _fit_moffat_composite_full(
     # requested count at all.
     best = None  # (n_surviving, bic, comps, asym, sfits, k)
     for k in range(k_try, 0, -1):
-        g0 = fwhm * np.array([0.8, 1.8, 4.5][:k])
-        b0 = np.array([4.5, 2.5, 1.7][:k])
-        a0 = peak * np.array([0.7, 0.25, 0.05][:k])
+        if k == 4:
+            # Split the mid-wing seed, keeping the same total peak amplitude.
+            g0 = fwhm * np.array([0.8, 1.8, 3.0, 4.5])
+            b0 = np.array([4.5, 2.5, 2.0, 1.7])
+            a0 = peak * np.array([0.7, 0.2, 0.05, 0.05])
+        else:
+            g0 = fwhm * np.array([0.8, 1.8, 4.5][:k])
+            b0 = np.array([4.5, 2.5, 1.7][:k])
+            a0 = peak * np.array([0.7, 0.25, 0.05][:k])
         for asym in (False, True):
             if asym and not component_offsets:
                 continue
@@ -4958,7 +5075,7 @@ def plot_analytic_psf(
 
         apply_autophot_mplstyle()
         fig = plt.figure(
-            figsize=(10.5, max(4.6, 1.5 * n_rows + 0.8)),
+            figsize=fit_to_pagewidth(10.5, max(4.6, 1.5 * n_rows + 0.8)),
             constrained_layout=False,
         )
         gs = GridSpec(
@@ -12345,7 +12462,7 @@ class PSF:
         else:
             _right_w = 0.0
         fig = plt.figure(
-            figsize=(_left_w + _right_w + 0.9, _content_h + 1.0)
+            figsize=fit_to_pagewidth(_left_w + _right_w + 0.9, _content_h + 1.0)
         )
         # Explicit margins: subgridspec axes are "not compatible" with
         # tight_layout, so its rect cannot reserve suptitle space here.
@@ -12551,6 +12668,7 @@ class PSF:
             fig_w * (g_right - g_left) * nrows
             / ((g_top - g_bottom) * col_units)
         )
+        fig_w, fig_h = fit_to_pagewidth(fig_w, fig_h)
         fig = plt.figure(figsize=(fig_w, fig_h))
         # Centre the right-hand block: equal empty rows above and below
         start_row = (total_rows - block_height) // 2
@@ -15350,6 +15468,65 @@ class PSF:
         # for uncertainty calibration; scaling the already-combined error
         # would also scale systematics the injections never exercised.
         flux_err_stat = np.asarray(flux_err, dtype=float).copy()
+
+        # Local-background subtraction noise.  photutils subtracts a
+        # per-source annulus median before fitting, but its flux errors
+        # reflect only the fit covariance given that constant - the
+        # constant's own uncertainty is unbudgeted, and a coherent offset
+        # leaves the residual scatter unchanged so neither the chi2
+        # rescale nor the empirical factor can see it.  The term is
+        # statistical (injection trials exercise the same annulus
+        # subtraction), so it joins flux_err and flux_err_stat in
+        # quadrature after the chi2/ENF scaling.
+        _bkg_err_e = np.full(len(flux_err), np.nan)
+        _sig_map = (
+            np.asarray(ndimage.uncertainty.array, dtype=float)
+            if getattr(ndimage, "uncertainty", None) is not None
+            else None
+        )
+        if _sig_map is not None:
+            try:
+                for _li, (_lx, _ly) in enumerate(
+                    zip(np.asarray(x_fit, float), np.asarray(y_fit, float))
+                ):
+                    _bkg_err_e[_li] = local_bkg_flux_error(
+                        epsf_model,
+                        _lx,
+                        _ly,
+                        _sig_map,
+                        ndimage.data,
+                        bright_inner,
+                        bright_outer,
+                        fit_shape,
+                        mask=getattr(ndimage, "mask", None),
+                    )
+            except Exception as _lb_exc:
+                logging.getLogger(__name__.rsplit(".", 1)[-1]).warning(
+                    "Local-background error term failed (%s); "
+                    "fit errors unchanged.",
+                    _lb_exc,
+                )
+                _bkg_err_e[:] = np.nan
+        _n_lb = int(np.count_nonzero(np.isfinite(_bkg_err_e)))
+        if _n_lb:
+            logging.getLogger(__name__.rsplit(".", 1)[-1]).info(
+                "PSF errors: added local-background subtraction noise "
+                "sigma_B*|dA/dB| in quadrature for %d/%d sources "
+                "(median %.3g e-).",
+                _n_lb,
+                len(flux_err),
+                float(np.nanmedian(_bkg_err_e)),
+            )
+            flux_err = np.where(
+                np.isfinite(_bkg_err_e),
+                np.sqrt(np.asarray(flux_err, float) ** 2 + _bkg_err_e**2),
+                flux_err,
+            )
+            flux_err_stat = np.where(
+                np.isfinite(_bkg_err_e),
+                np.sqrt(flux_err_stat**2 + _bkg_err_e**2),
+                flux_err_stat,
+            )
         # Model-error floor: the chi2/ENF terms cover pixel noise and
         # visible mismatch but not a smoothly-wrong ePSF (ensemble bias,
         # spatial or brightness-regime mismatch) - such a model leaves
@@ -15395,6 +15572,14 @@ class PSF:
             _snap_chi2_scale = np.where(np.isfinite(_snap_chi2_scale) & (_snap_chi2_scale > 0), _snap_chi2_scale, 1.0)
             _snap_chi2_scale = np.clip(_snap_chi2_scale, 1.0, 10.0)
             snap_flux_err_e = snap_flux_err_e * _snap_chi2_scale * _enf
+            # Same annulus, same image: the local-background subtraction
+            # noise added to flux_err above applies identically to the
+            # pre-inverted snapshot errors (rows share combined order).
+            snap_flux_err_e = np.where(
+                np.isfinite(_bkg_err_e),
+                np.sqrt(np.asarray(snap_flux_err_e, float) ** 2 + _bkg_err_e**2),
+                snap_flux_err_e,
+            )
             snap_flux_err_stat_e = np.asarray(snap_flux_err_e, dtype=float).copy()
             if _model_frac > 0:
                 _me_s = _model_frac * np.abs(
@@ -15607,6 +15792,60 @@ class PSF:
                 _chi2_scale_inv = np.clip(_chi2_scale_inv, 1.0, 10.0)
                 flux_err_inv = flux_err_inv * _chi2_scale_inv * _enf
             flux_err_inv_stat = np.asarray(flux_err_inv, dtype=float).copy()
+            # Inversion flips the sign of the data, not its noise: the
+            # same annulus-subtraction term applies at the inverted fit
+            # positions.  Recomputed per row because the inverted
+            # centroids can differ from the normal-fit ones.
+            try:
+                _x_inv_lb = np.asarray(
+                    self._first_present(
+                        combined_inv, ["x_fit", "xcenter_fit", "x_0_fit"]
+                    ),
+                    dtype=float,
+                )
+                _y_inv_lb = np.asarray(
+                    self._first_present(
+                        combined_inv, ["y_fit", "ycenter_fit", "y_0_fit"]
+                    ),
+                    dtype=float,
+                )
+                _bkg_err_inv = np.array(
+                    [
+                        local_bkg_flux_error(
+                            epsf_model,
+                            _x,
+                            _y,
+                            _sig_map,
+                            ndimage.data,
+                            bright_inner,
+                            bright_outer,
+                            fit_shape,
+                            mask=getattr(ndimage, "mask", None),
+                        )
+                        for _x, _y in zip(_x_inv_lb, _y_inv_lb)
+                    ]
+                ) if _sig_map is not None else np.full(
+                    len(flux_err_inv), np.nan
+                )
+                flux_err_inv = np.where(
+                    np.isfinite(_bkg_err_inv),
+                    np.sqrt(
+                        np.asarray(flux_err_inv, float) ** 2
+                        + _bkg_err_inv**2
+                    ),
+                    flux_err_inv,
+                )
+                flux_err_inv_stat = np.where(
+                    np.isfinite(_bkg_err_inv),
+                    np.sqrt(flux_err_inv_stat**2 + _bkg_err_inv**2),
+                    flux_err_inv_stat,
+                )
+            except Exception as _lb_inv_exc:
+                logging.getLogger(__name__.rsplit(".", 1)[-1]).warning(
+                    "Inverted local-background error term failed (%s); "
+                    "errors unchanged.",
+                    _lb_inv_exc,
+                )
             if is_target_fit and _model_frac > 0:
                 _me_inv = _model_frac * np.abs(np.asarray(flux_fit_inv, float))
                 flux_err_inv = np.where(
@@ -16169,6 +16408,7 @@ class PSF:
             # when one is supplied.
             _n_target_rows = 1
             _target_centers = []  # list of (x, y) per target row
+            _target_indices = []  # sources row index per target row
             _target_names = []    # labels per target row
             if plotTarget and len(sources) > 1 and "x_pix" in sources.columns:
                 # Primary target is row 0; additional targets use their
@@ -16198,6 +16438,7 @@ class PSF:
                         else:
                             _tn = f"Sub target {_i}"
                     _target_centers.append((_tx, _ty))
+                    _target_indices.append(_i)
                     _target_names.append(str(_tn))
                 _n_target_rows = len(_target_centers) if _target_centers else 1
 
@@ -16215,6 +16456,7 @@ class PSF:
                     else ndimage.data.shape[0] / 2
                 )
                 _target_centers = [(_tcx, _tcy)]
+                _target_indices = [0]
                 _target_names = ["Main target"]
                 _n_target_rows = 1
 
@@ -16226,10 +16468,23 @@ class PSF:
                 _y1 = min(int(np.ceil(_tcy + scale)), ndimage.data.shape[0])
                 _target_zooms.append((_x0, _x1, _y0, _y1))
 
+            # Show each pixel's share of the fitted PSF flux information,
+            # (P/sigma)^2 normalised per target, as an extra column on the
+            # target diagnostic when the model, fit shape, per-pixel
+            # uncertainty and fitted positions are all available.
+            _show_weights = (
+                bool(plotTarget)
+                and getattr(psfphot, "psf_model", None) is not None
+                and getattr(psfphot, "fit_shape", None) is not None
+                and nd_for_plot.uncertainty is not None
+                and {"x_fit", "y_fit"}.issubset(sources.columns)
+                and len(sources) > 0
+            )
             ncols = (
                 1
                 + int(psfphot is not None)
                 + int(epsf is not None)
+                + int(_show_weights)
             )
 
             # Equal-aspect image panels shrink inside mismatched figure
@@ -16246,6 +16501,8 @@ class PSF:
             if epsf is not None:
                 _esh, _esw = np.shape(epsf.data)
                 _col_aspects.append(_esw / max(_esh, 1))
+            if _show_weights:
+                _col_aspects.append(_target_aspect)
 
             apply_autophot_mplstyle()
             # Each cell packs the main image plus appended axes: right
@@ -16271,6 +16528,7 @@ class PSF:
                 * (1 + hspace * (_n_target_rows - 1) / _n_target_rows)
                 / (top - bottom)
             )
+            fig_w, fig_h = fit_to_pagewidth(fig_w, fig_h)
             fig = plt.figure(figsize=(fig_w, fig_h))
             gs = GridSpec(
                 _n_target_rows,
@@ -16707,6 +16965,105 @@ class PSF:
                     _epsf_images.append(im3)
                     overlay_mask_hatch(ax3, ~np.isfinite(epsf.data))
 
+            # ---- Flux-weight panels (last column, per target row) --------
+            # Each pixel's share of the fitted PSF flux information,
+            # (P/sigma)^2 normalised to 100% over the model footprint: the
+            # diagonal likelihood term for a fixed centroid.
+            if _show_weights:
+                for _trow, (x0, x1, y0, y1) in enumerate(_target_zooms):
+                    axw, right_w, bottom_w = ax_list[_trow][-1]
+                    cax = cax_list[_trow][-1]
+                    row = sources.iloc[_target_indices[_trow]]
+                    # Include the pixels visible at the upper edges of the
+                    # science axes.
+                    x1 = min(x1 + 1, first_image.shape[1])
+                    y1 = min(y1 + 1, first_image.shape[0])
+                    yy, xx = np.mgrid[y0:y1, x0:x1]
+                    sigma = uncertainty[y0:y1, x0:x1]
+                    bad = (
+                        ~np.isfinite(sigma)
+                        | (sigma <= 0)
+                        | ~np.isfinite(first_image[y0:y1, x0:x1])
+                    )
+                    if nd_for_plot.mask is not None:
+                        bad |= np.asarray(
+                            nd_for_plot.mask[y0:y1, x0:x1], dtype=bool
+                        )
+                    weights = None
+                    try:
+                        xy = (float(row["x_fit"]), float(row["y_fit"]))
+                        if np.isfinite(xy).all():
+                            weights = _flux_weight_percent(
+                                psfphot.psf_model,
+                                xy,
+                                psfphot.fit_shape,
+                                _target_centers[_trow],
+                                xx,
+                                yy,
+                                sigma,
+                                bad,
+                            )
+                    except Exception as exc:
+                        log.warning(
+                            "Fit weight map evaluation failed: %s", exc
+                        )
+                        weights = None
+                    if weights is None:
+                        axw.text(
+                            0.5,
+                            0.5,
+                            "Fit weight unavailable",
+                            ha="center",
+                            va="center",
+                            transform=axw.transAxes,
+                        )
+                        for _a in (right_w, bottom_w, cax):
+                            _a.set_visible(False)
+                        continue
+                    extent = (x0 - 0.5, x1 - 0.5, y0 - 0.5, y1 - 0.5)
+                    # Linear 0 -> peak scaling: the map is a fractional
+                    # share, so the colour axis reads as the percentage
+                    # itself (peak pixel saturates).
+                    _wval = weights[~bad]
+                    peak = float(_wval.max()) if _wval.size else 1.0
+                    if not np.isfinite(peak) or peak <= 0:
+                        peak = 1.0
+                    wmax = peak
+                    imw = axw.imshow(
+                        np.ma.array(weights, mask=bad),
+                        origin="lower",
+                        extent=extent,
+                        interpolation="nearest",
+                        cmap="RdBu_r",
+                        norm=PowerNorm(gamma=0.5, vmin=0.0, vmax=wmax),
+                    )
+                    overlay_mask_hatch(axw, bad, extent=extent)
+                    axw.set_xlim(_all_science_axes[_trow][0].get_xlim())
+                    axw.set_ylim(_all_science_axes[_trow][0].get_ylim())
+                    bottom_w.step(
+                        xx[0],
+                        weights.sum(axis=0),
+                        where="mid",
+                        color="dodgerblue",
+                        lw=1,
+                    )
+                    _draw_right_step(
+                        right_w,
+                        weights.sum(axis=1),
+                        y0,
+                        y1,
+                        color="dodgerblue",
+                        lw=1,
+                    )
+                    bottom_w.set_ylim(bottom=0)
+                    right_w.set_xlim(left=0)
+                    cb = fig.colorbar(
+                        imw, cax=cax, orientation="horizontal"
+                    )
+                    cb.set_label("PSF flux weight [% of total]")
+                    cax.xaxis.set_ticks_position("top")
+                    cax.xaxis.set_label_position("top")
+
             # ---- Colorbars -------------------------------------------------
             # Every row gets its own colorbar so each target keeps the limits
             # used by its science and residual stamps.
@@ -16758,8 +17115,16 @@ class PSF:
                         MaxNLocator(nbins=3, integer=False)
                     )
                     _ax_B.set_xlabel("X position (pixels)")
-                    _ax_B.set_ylabel("Flux [e$^-$]")
-                    _ax_R.set_xlabel("Flux [e$^-$]")
+                    _ax_B.set_ylabel(
+                        "Weight [%]"
+                        if _show_weights and _ax is _row_axes[-1][0]
+                        else "Flux [e$^-$]"
+                    )
+                    _ax_R.set_xlabel(
+                        "Weight [%]"
+                        if _show_weights and _ax is _row_axes[-1][0]
+                        else "Flux [e$^-$]"
+                    )
                     _ax_R.yaxis.set_label_position("right")
             # Build legend only from handle types that matplotlib can render
             # (PatchCollection / QuadMesh are not supported by legend and
