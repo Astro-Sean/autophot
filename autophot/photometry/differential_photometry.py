@@ -52,7 +52,7 @@ from matplotlib.gridspec import GridSpec
 from matplotlib.lines import Line2D
 from matplotlib.ticker import MaxNLocator
 
-from ..core.functions import set_size, border_msg
+from ..core.functions import set_size, fit_to_pagewidth, border_msg
 from ..core.plotting_utils import (
     apply_autophot_mplstyle,
     get_marker_size,
@@ -1418,7 +1418,7 @@ def differential_photometry(
     width_in = set_size(540, aspect=1)[0]
     height_in = 0.95 * total_rel + 1.5 + 0.5 * (n_bands - 1)
 
-    fig = plt.figure(figsize=(width_in, height_in))
+    fig = plt.figure(figsize=fit_to_pagewidth(width_in, height_in))
     # Reserve the top of the figure for the title plus one legend row per
     # content class; product entries (~6 + one per band) may wrap.
     _leg_row = 0.17 / height_in
