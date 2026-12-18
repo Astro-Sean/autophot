@@ -65,6 +65,7 @@ from ..core.functions import (
     mag,
     snr,
     set_size,
+    fit_to_pagewidth,
     stat_block,
     normalize_photometric_filter_name,
     parse_supported_filter_group_key,
@@ -701,7 +702,7 @@ def plot_optimized_catalog_coverage(
     fig, axes = plt.subplots(
         nrows + score_rows,
         ncols,
-        figsize=(5.2 * ncols, 4.6 * nrows + 3.4 * score_rows),
+        figsize=fit_to_pagewidth(5.2 * ncols, 4.6 * nrows + 3.4 * score_rows),
         squeeze=False,
         constrained_layout=True,
         height_ratios=[4.6] * nrows + [3.4] * score_rows,
@@ -7590,6 +7591,7 @@ class Catalog:
             hspace = wspace = 0.01
             fig_w = (ncols + 2.1) * cell_w * (1 + wspace) / (right - left)
             fig_h = nrows * ax_h * (1 + hspace) / (top - bottom)
+            fig_w, fig_h = fit_to_pagewidth(fig_w, fig_h)
             fig = plt.figure(figsize=(fig_w, fig_h))
             grid = fig.add_gridspec(
                 nrows=nrows,
