@@ -535,5 +535,144 @@ def photometric_bkg_error(variance, data, gain):
     except (TypeError, ValueError):
         g = np.nan
     extra = np.clip(d, 0.0, None) / g if np.isfinite(g) and g > 0 else 0.0
-    b2 = np.where(np.isfinite(v), np.maximum(v - extra, 0.0), np.nan)
+    b2 = np.where(
+        np.isfinite(v) & (v > 0), np.maximum(v - extra, 0.0), np.nan
+    )
     return np.sqrt(b2)
+
+
+def fitted_psf_adu(psf, sources, shape, *, exposure_time, gain):
+    """Render signed fitted rates in the original ADU frame without
+    changing the PSF.
+
+    ``flux_PSF`` is a per-second rate in electrons; the model image is in
+    ADU over ``exposure_time`` seconds at ``gain`` e-/ADU.  Each row's
+    ``x_fit``/``y_fit`` position is applied to a private copy of the PSF
+    (the callable Astropy model interface - analytic models need extra
+    parameters for ``evaluate``), so the original model is left frozen.
+    """
+    if not (
+        np.isfinite(exposure_time)
+        and exposure_time > 0
+        and np.isfinite(gain)
+        and gain > 0
+    ):
+        raise ValueError("Expected positive exposure time and gain")
+    yy, xx = np.indices(shape, dtype=float)
+    model = np.zeros(shape, dtype=float)
+    component = psf.copy()
+    for x, y, rate in sources[["x_fit", "y_fit", "flux_PSF"]].to_numpy(
+        dtype=float
+    ):
+        if not (np.isfinite(x) and np.isfinite(y) and np.isfinite(rate)):
+            continue
+        component.x_0, component.y_0 = x, y
+        component.flux = rate * exposure_time / gain
+        model += np.asarray(component(xx, yy), dtype=float)
+    return model
+
+
+def residual_reweighted_error(
+    variance,
+    data,
+    model,
+    center_xy,
+    radius,
+    mask=None,
+    gain=1.0,
+    z_soft=3.0,
+    z_hard=9.0,
+    infl_cap=64.0,
+):
+    """Residual-reweighted photometric error map for a target stamp.
+
+    ``variance`` and ``data`` are same-shaped stamp arrays in the fit's
+    own geometry; ``model`` is the fitted PSF model rendered on the
+    stamp.  A subtraction-corrupted site (dipoles, edge residuals)
+    appears as model residuals inconsistent with the propagated
+    variance, so the normalized residual ``z`` of each pixel is the
+    Scorr-statistic way to find the corrupted ones - the source itself
+    stays at z~0 because the fitted model explains it.
+
+    The residual's own pedestal is removed first: the median over the
+    annulus just outside ``radius`` of ``center_xy``, so the fitted
+    local background does not masquerade as corruption.  Inside
+    ``radius``, pixels are deweighted quadratically once ``|z|`` passes
+    ``z_soft`` and hard-capped at ``infl_cap`` past ``z_hard``:
+
+        inflation = 1 + (|z| - z_soft)^2      (z_soft < |z| <= z_hard)
+                  = infl_cap                  (|z| > z_hard)
+
+    The return is ``(bkg_map, n_deweighted, max|z|)`` where ``bkg_map``
+    is the equivalent background-RMS map through
+    :func:`photometric_bkg_error`, so a fitter's ``calc_total_error``
+    lands exactly on ``sqrt(variance * inflation)``.  ``bkg_map`` is
+    ``None`` when nothing was deweighted or too few usable pixels exist
+    to judge the residuals.
+    """
+    v = np.asarray(variance, dtype=np.float64)
+    d = np.asarray(data, dtype=np.float64)
+    if v.shape != d.shape:
+        raise ValueError(
+            f"variance shape {v.shape} != data shape {d.shape}"
+        )
+    m = np.zeros_like(d) if model is None else np.asarray(
+        model, dtype=np.float64
+    )
+    if m.shape != d.shape:
+        raise ValueError(
+            f"model shape {m.shape} != data shape {d.shape}"
+        )
+    try:
+        cx, cy = float(center_xy[0]), float(center_xy[1])
+        rad = float(radius)
+    except (TypeError, ValueError, IndexError):
+        return None, 0, np.nan
+    if not (np.isfinite(cx) and np.isfinite(cy) and rad > 0):
+        return None, 0, np.nan
+
+    resid = d - m
+    ny, nx = d.shape
+    yy, xx = np.mgrid[0:ny, 0:nx]
+    rr = np.hypot(xx - cx, yy - cy)
+    ok = np.isfinite(resid) & np.isfinite(v) & (v > 0)
+    if mask is not None:
+        mk = np.asarray(mask, dtype=bool)
+        if mk.shape != d.shape:
+            raise ValueError(
+                f"mask shape {mk.shape} != data shape {d.shape}"
+            )
+        ok &= ~mk
+
+    ann = ok & (rr >= rad) & (rr <= 2.0 * rad)
+    if int(ann.sum()) < 20:
+        ann = ok & (rr >= rad)
+    if int(ann.sum()) < 20:
+        return None, 0, np.nan
+    ped = float(np.nanmedian(resid[ann]))
+    if not np.isfinite(ped):
+        ped = 0.0
+
+    region = ok & (rr <= rad)
+    if int(region.sum()) < 16:
+        return None, 0, np.nan
+    # z is only defined inside ``region`` (where v is finite and
+    # positive): masked invalid variance can never reach sqrt.
+    z = np.zeros_like(v)
+    z[region] = np.abs(resid[region] - ped) / np.sqrt(v[region])
+    zmax = float(np.nanmax(np.where(region, z, np.nan)))
+
+    soft = float(z_soft)
+    hard = float(z_hard) if float(z_hard) > soft else soft + 6.0
+    cap = max(float(infl_cap), 2.0)
+    infl = np.where(z > soft, 1.0 + (z - soft) ** 2, 1.0)
+    infl = np.where(z > hard, cap, np.minimum(infl, cap))
+    infl = np.where(region, infl, 1.0)
+    n_dew = int((infl > 1.0).sum())
+    if n_dew == 0:
+        return None, 0, zmax
+    return (
+        photometric_bkg_error(v * infl, d, gain),
+        n_dew,
+        zmax,
+    )
