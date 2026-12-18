@@ -92,6 +92,7 @@ def plot_target_verification(path, row, difference, scorr, mf_map,
     import matplotlib.pyplot as plt
     from matplotlib.patches import Circle
 
+    from ..core.functions import fit_to_pagewidth
     from ..core.plotting_utils import (
         PLOT_COLORS,
         apply_autophot_mplstyle,
@@ -131,24 +132,36 @@ def plot_target_verification(path, row, difference, scorr, mf_map,
     if mf_cut is not None and np.isfinite(width) and width > 1e-3:
         mf_cal = mf_cut / width
 
-    # Square cutout cells, sized the same way as subtraction_check so each
-    # panel keeps equal aspect with tight horizontal spacing; extra bottom
-    # space is reserved for the horizontal colorbars.
-    ax_h = 2.9
-    left, right, top, bottom = 0.055, 0.99, 0.93, 0.28
-    wspace = 0.05
-    fig_w = 3 * ax_h * (1 + wspace) / (right - left)
-    fig_h = ax_h / (top - bottom)
-    fig, axes = plt.subplots(1, 3, figsize=(fig_w, fig_h))
-    fig.subplots_adjust(
-        left=left, right=right, top=top, bottom=bottom, wspace=wspace
-    )
+    # Square cutout cells, sized the same way as subtraction_check, laid
+    # out manually so each horizontal colorbar sits exactly under its
+    # panel at the panel's width - fig.colorbar(ax=...) would steal space
+    # from the parent and the equal-aspect panel would then shrink.
+    ax_s = 2.9
+    gap_in, left_in, right_in, top_in = 0.12, 0.55, 0.07, 0.30
+    xlab_in, cbpad_in, cb_in, cblab_in, bot_in = 0.42, 0.05, 0.14, 0.45, 0.06
+    fig_w = left_in + 3 * ax_s + 2 * gap_in + right_in
+    fig_h = top_in + ax_s + xlab_in + cbpad_in + cb_in + cblab_in + bot_in
+    fig_w, fig_h = fit_to_pagewidth(fig_w, fig_h)
+    fig = plt.figure(figsize=(fig_w, fig_h))
+    pan_y = (xlab_in + cbpad_in + cb_in + cblab_in + bot_in) / fig_h
+    cbar_y = (cblab_in + bot_in) / fig_h
+    axes, caxes = [], []
+    for _i in range(3):
+        _x0 = (left_in + _i * (ax_s + gap_in)) / fig_w
+        axes.append(
+            fig.add_axes([_x0, pan_y, ax_s / fig_w, ax_s / fig_h])
+        )
+        caxes.append(
+            fig.add_axes([_x0, cbar_y, ax_s / fig_w, cb_in / fig_h])
+        )
 
-    diff_title = "Difference"
-    if inverted:
-        diff_title += " (inverted fit)"
-    scorr_title = (
-        "ZOGY Scorr" if str(scormeth).lower() == "zogy" else "Direct Scorr"
+    diff_label = (
+        "Difference units (inverted fit)" if inverted else "Difference units"
+    )
+    scorr_label = (
+        "ZOGY score / local noise"
+        if str(scormeth).lower() == "zogy"
+        else "Direct score / local noise"
     )
 
     vlim = 7.0 * _robust_sigma(diff_cut)
@@ -158,33 +171,37 @@ def plot_target_verification(path, row, difference, scorr, mf_map,
         vlim = None
 
     if mf_cal is not None:
-        mf_panel = (mf_cal, "MF significance",
+        mf_panel = (mf_cal, "Matched Filter",
                     "MF / local width", -7.0, 7.0)
     elif mf_cut is not None:
         mlim = 7.0 * _robust_sigma(mf_cut)
         ok = np.isfinite(mlim) and mlim > 0
-        mf_panel = (mf_cut, "MF significance (width unavailable)",
-                    "raw MF", -mlim if ok else None, mlim if ok else None)
+        mf_panel = (mf_cut, "Matched Filter",
+                    "Raw MF (local width unavailable)",
+                    -mlim if ok else None, mlim if ok else None)
     else:
-        mf_panel = (None, "MF significance",
+        mf_panel = (None, "Matched Filter",
                     "MF / local width", -7.0, 7.0)
 
     panels = [
-        (diff_cut, diff_title, "Difference units",
+        (diff_cut, "Difference", diff_label,
          -vlim if vlim else None, vlim),
-        (scorr_cut, scorr_title, "Score / local noise", -5.0, 5.0),
+        (scorr_cut, r"$S_{\mathrm{corr}}$", scorr_label, -5.0, 5.0),
         mf_panel,
     ]
 
     exp_color = PLOT_COLORS.get("transient_marker", "#FF00FF")
     fit_color = PLOT_COLORS.get("matched_box", "#00CFFF")
 
-    for ax, (data, title, clabel, vmin, vmax) in zip(axes, panels):
+    for ax, cax, (data, title, clabel, vmin, vmax) in zip(
+        axes, caxes, panels
+    ):
         ax.set_title(title, fontsize=10, pad=5)
         ax.set_xlabel("x offset [pixel]", fontsize=9)
         ax.set_xlim(extent[:2])
         ax.set_ylim(extent[2:])
         if data is None or not np.isfinite(data).any():
+            cax.set_visible(False)
             ax.imshow(
                 np.full((_CUT_SIDE, _CUT_SIDE), np.nan),
                 extent=extent, origin="lower", cmap=cmap,
@@ -197,8 +214,7 @@ def plot_target_verification(path, row, difference, scorr, mf_map,
             data, extent=extent, origin="lower", aspect="equal",
             cmap=cmap, vmin=vmin, vmax=vmax, interpolation="nearest",
         )
-        cbar = fig.colorbar(im, ax=ax, orientation="horizontal",
-                            pad=0.12, fraction=0.05, shrink=1.0)
+        cbar = fig.colorbar(im, cax=cax, orientation="horizontal")
         cbar.set_label(clabel, fontsize=9)
         ax.add_patch(
             Circle(exp_off, 3.0, fill=False, edgecolor=exp_color, lw=1.0)
