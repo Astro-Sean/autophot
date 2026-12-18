@@ -985,6 +985,7 @@ class TestAnalyticFallbackPolicy:
         # Shipped default must enable the sparse-field fallback; setting it
         # False restores the strict empirical-or-aperture-only policy.
         assert phot.get("psf_analytic_fallback") is True
+        assert phot["psf_sparse_single_moffat"] is False
         assert phot.get("psf_build_min_stars", 2) >= 1
 
     def test_psf_model_kind_defaults_none(self):
