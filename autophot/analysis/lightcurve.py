@@ -26,7 +26,7 @@ import matplotlib.pyplot as plt
 import pathlib
 import glob
 import shutil
-from ..core.functions import set_size, get_distance_modulus, border_msg
+from ..core.functions import set_size, fit_to_pagewidth, get_distance_modulus, border_msg
 from ..core.quality_flags import QualityFlag
 from ..core.plotting_utils import (
     apply_autophot_mplstyle,
@@ -462,13 +462,66 @@ def _resolve_upper_limit(df: pd.DataFrame, upper_col: str) -> pd.Series:
     return out
 
 
+# (table column, source column) pairs carried into the photometry table
+# when the source CSV provides them - the advisory scorr/MF verification
+# verdicts plus the numbers behind them.
+_VERIFICATION_TABLE_COLS = (
+    ("Detection_Check", "detection_check"),
+    ("Mag_Check", "magnitude_check"),
+    ("MF_Z", "mf_expected_zcal"),
+    ("MF_Fit_Z", "mf_map_zcal"),
+    ("MF_Pfalse", "mf_map_pfalse_hi"),
+    ("DMag", "verification_dmag"),
+    ("Flux_MF", "flux_mf"),
+    ("Flux_MF_Err", "flux_mf_err"),
+)
+
+
+def _verification_table_columns(df: pd.DataFrame) -> dict:
+    """Advisory scorr/MF verification columns for the photometry table.
+
+    Returns ``{table_name: Series}`` for the columns present in *df*;
+    missing source columns are skipped so older CSVs are unaffected.
+    """
+    out = {}
+    for name, src in _VERIFICATION_TABLE_COLS:
+        if src not in df.columns:
+            continue
+        if src in ("detection_check", "magnitude_check"):
+            s = df[src].fillna("").astype(str).str.strip()
+            out[name] = s.where(s != "", "--")
+        else:
+            out[name] = pd.to_numeric(df[src], errors="coerce").round(3)
+    return out
+
+
+def _verification_review_mask(df: pd.DataFrame) -> pd.Series:
+    """Rows whose advisory scorr/MF verification did not pass.
+
+    A verdict counts whenever it is present and not a pass
+    ('supported'/'consistent'); empty and absent columns pass silently
+    so frames without a subtraction verification stay unflagged.
+    """
+    mask = pd.Series(False, index=df.index)
+    for col, ok in (
+        ("detection_check", "supported"),
+        ("magnitude_check", "consistent"),
+    ):
+        if col in df.columns:
+            v = df[col].fillna("").astype(str).str.strip().str.lower()
+            mask = mask | ((v != "") & (v != ok))
+    return mask
+
+
 def _epoch_flags(df: pd.DataFrame, method: str, zp_col: str) -> pd.Series:
     """Per-epoch flag strings for the photometry table.
 
     Assembles every quality verdict a row carries into one cell: the
     decoded ``quality_flags`` bitmask names first (the canonical
-    verdict), then the pipeline ``photometry_flags`` tokens and the
-    ``limit_consistent``/``diff_quality`` outcomes.  Empty when clean.
+    verdict), then the pipeline ``photometry_flags`` tokens, the
+    ``limit_consistent``/``diff_quality`` outcomes, and the advisory
+    scorr/MF ``detection_check``/``magnitude_check`` verdicts with their
+    ``verification_reasons``.  Empty when clean.
     """
     n = len(df)
     phot = (
@@ -505,8 +558,25 @@ def _epoch_flags(df: pd.DataFrame, method: str, zp_col: str) -> pd.Series:
         if "epoch_verdict" in df.columns
         else pd.Series([""] * n, index=df.index)
     )
+    det_chk = (
+        df["detection_check"].fillna("").astype(str).str.strip().str.lower()
+        if "detection_check" in df.columns
+        else pd.Series([""] * n, index=df.index)
+    )
+    mag_chk = (
+        df["magnitude_check"].fillna("").astype(str).str.strip().str.lower()
+        if "magnitude_check" in df.columns
+        else pd.Series([""] * n, index=df.index)
+    )
+    vreasons = (
+        df["verification_reasons"].fillna("").astype(str).str.strip()
+        if "verification_reasons" in df.columns
+        else pd.Series([""] * n, index=df.index)
+    )
     out = []
-    for p, q, lb, d, v in zip(phot, qfn, lc_bad, dq, verdict):
+    for p, q, lb, d, v, dc, mc, rs in zip(
+        phot, qfn, lc_bad, dq, verdict, det_chk, mag_chk, vreasons
+    ):
         toks = []
         if v == "no_result":
             toks.append("epoch no_result")
@@ -518,6 +588,14 @@ def _epoch_flags(df: pd.DataFrame, method: str, zp_col: str) -> pd.Series:
             toks.append("limit inconsistent")
         if d in ("downgrade", "fail"):
             toks.append(f"diff_quality {d}")
+        if dc and dc != "supported":
+            toks.append(f"detection check {dc}")
+        if mc and mc != "consistent":
+            toks.append(f"magnitude check {mc}")
+        for tok in rs.split(";"):
+            tok = tok.strip()
+            if tok and tok not in toks:
+                toks.append(tok)
         out.append("; ".join(toks))
     return pd.Series(out, index=df.index)
 
@@ -894,7 +972,7 @@ def plot_lightcurve(
     Produces a scientifically formatted plot with clear axis labels (with units),
     readable fonts, optional title, legend for filters and limit symbols,
     and optional absolute-magnitude axis. Default figure size uses journal-friendly
-    single-column width (set_size). Use format='pdf' for vector output.
+    full text width (540 pt via set_size). Use format='pdf' for vector output.
 
     Parameters
     ----------
@@ -918,7 +996,8 @@ def plot_lightcurve(
     show_details : bool
         Show detection/non-detection counts in corner.
     size : tuple or None
-        (width_inch, height_inch). If None, uses set_size(505, aspect=0.6) for single.
+        (width_inch, height_inch). If None, uses set_size(540, aspect=1) for a
+        single panel and the same width with per-band heights for a stack.
     return_detections : bool
         If True, return path to detections CSV.
     format : str
@@ -1067,7 +1146,7 @@ def plot_lightcurve(
     if plot_color and len(data) <= 1:
         plot_color = False
 
-    # Publication-style sizing via set_size (journal single-column width).
+    # Publication-style sizing via set_size (540 pt = full journal text width).
     if size is None:
         if single_plot:
             figsize = set_size(540, aspect=1)
@@ -1083,6 +1162,8 @@ def plot_lightcurve(
     n_total = n_curve + (1 if plot_color else 0)
     if plot_color and size is None:
         figsize = (figsize[0], figsize[1] * (1 + 0.45))
+    if size is None:
+        figsize = fit_to_pagewidth(*figsize)
 
     if n_total == 1:
         fig, ax = plt.subplots(figsize=figsize)
@@ -1102,7 +1183,7 @@ def plot_lightcurve(
     curve_axes = axes[:n_curve]
     color_ax = axes[-1] if plot_color else None
 
-    # Tick styling suited to a single-column journal figure.
+    # Tick styling suited to a journal figure.
     for ax in curve_axes:
         ax.tick_params(axis="both", which="major")
         ax.tick_params(axis="both", which="minor", length=2.5)
@@ -1115,6 +1196,7 @@ def plot_lightcurve(
     plotted_inverted_hatch = False
     plotted_positive_flux_marker = False
     plotted_marginal_chi2_marker = False
+    plotted_verify_marker = False
     mid_idx = (
         len(bands_in_data) - 1
     ) // 2  # reference band (offset 0) is the middle one
@@ -1456,6 +1538,23 @@ def plot_lightcurve(
                     ax.scatter([], [], s=get_marker_size('medium') ** 2, c=c, marker='o', edgecolors='black',
                              linewidth=0.8, label=leg_label if leg_label else "")
 
+            # Advisory scorr/MF verification: ring detections whose
+            # position-consistent detection check or magnitude check did
+            # not pass, so a review verdict stays visible on the curve.
+            verify_pts = all_detects[_verification_review_mask(all_detects)]
+            if not verify_pts.empty:
+                plotted_verify_marker = True
+                ax.scatter(
+                    x_transform(verify_pts.mjd),
+                    verify_pts["plot_mag"],
+                    s=(get_marker_size('medium') * 1.8) ** 2,
+                    facecolors="none",
+                    edgecolors="red",
+                    linewidth=1.0,
+                    marker="o",
+                    zorder=4,
+                )
+
         if show_limits and not nondetects.empty:
             has_limits_plotted = True
             # Use ZTF-style SNU (5sigma) upper limit for non-detections where available
@@ -1594,6 +1693,21 @@ def plot_lightcurve(
         )
         handles.append(marginal_handle)
         labels.append(f"Marginal (high chi^2, >{chi2_marginal_threshold:g})")
+    if plotted_verify_marker and "Verification review" not in labels:
+        verify_handle = Line2D(
+            [0],
+            [0],
+            color="black",
+            marker="o",
+            markersize=get_marker_size('medium') * 1.4,
+            markerfacecolor="none",
+            markeredgecolor="red",
+            markeredgewidth=1.0,
+            ls="",
+            label="Verification review",
+        )
+        handles.append(verify_handle)
+        labels.append("Verification review")
 
     # Choose number of legend columns so that the legend is taller than wide.
     n_labels = len(labels)
@@ -2261,6 +2375,7 @@ def generate_photometry_table(
 
             limiting_mags = _lmag_to_apparent_multi_snr(detects, zp_col, input_yaml=input_yaml)
 
+            verif = _verification_table_columns(detects)
             row_data = {
                 'Filter': band_label,
                 'MJD': detects["mjd"].round(3),
@@ -2270,6 +2385,7 @@ def generate_photometry_table(
                 'Detection': True,
                 'Flags': _epoch_flags(detects, method, zp_col),
             }
+            row_data.update(verif)
             if _include_telescope:
                 row_data['Telescope'] = _telescope_label_series(detects, _tel_aliases)
 
@@ -2278,10 +2394,11 @@ def generate_photometry_table(
 
             detects = detects.assign(**row_data)
 
-            # Column order: base columns first, then all Limit_* columns.
+            # Column order: base columns first, then the verification
+            # columns present, then all Limit_* columns.
             base_cols = ["MJD", "Date", "Mag", "Error", "Detection", "Filter", "Flags"]
             limit_cols = sorted([k for k in limiting_mags.keys() if k.startswith('Limit')])
-            all_cols = base_cols + limit_cols + (
+            all_cols = base_cols + list(verif) + limit_cols + (
                 ["Telescope"] if _include_telescope else []
             )
 
@@ -2346,6 +2463,7 @@ def generate_photometry_table(
                 _err_s = _base_err_s.round(3)
                 limiting_mags_inv = _lmag_to_apparent_multi_snr(inv_detects, zp_col, input_yaml=input_yaml)
 
+                verif = _verification_table_columns(inv_detects)
                 inv_row_data = {
                     'Filter': band_label,
                     'MJD': inv_detects["mjd"].round(3),
@@ -2355,6 +2473,7 @@ def generate_photometry_table(
                     'Detection': True,
                     'Flags': _epoch_flags(inv_detects, method, zp_col),
                 }
+                inv_row_data.update(verif)
                 if _include_telescope:
                     inv_row_data['Telescope'] = _telescope_label_series(
                         inv_detects, _tel_aliases
@@ -2365,10 +2484,11 @@ def generate_photometry_table(
 
                 inv_detects = inv_detects.assign(**inv_row_data)
 
-                # Column order: base columns first, then all Limit_* columns.
+                # Column order: base columns first, then the verification
+                # columns present, then all Limit_* columns.
                 base_cols = ["MJD", "Date", "Mag", "Error", "Detection", "Filter", "Flags"]
                 limit_cols = sorted([k for k in limiting_mags_inv.keys() if k.startswith('Limit')])
-                all_cols = base_cols + limit_cols + (
+                all_cols = base_cols + list(verif) + limit_cols + (
                     ["Telescope"] if _include_telescope else []
                 )
 
@@ -2397,6 +2517,7 @@ def generate_photometry_table(
             else:
                 nd_mag_values = pd.to_numeric(nondetects[col], errors="coerce")
 
+            verif = _verification_table_columns(nondetects)
             nd_row_data = {
                 'Filter': band_label,
                 'MJD': nondetects["mjd"].round(3),
@@ -2406,6 +2527,7 @@ def generate_photometry_table(
                 'Detection': False,
                 'Flags': _epoch_flags(nondetects, method, zp_col),
             }
+            nd_row_data.update(verif)
             if _include_telescope:
                 nd_row_data['Telescope'] = _telescope_label_series(
                     nondetects, _tel_aliases
@@ -2416,10 +2538,11 @@ def generate_photometry_table(
 
             nondetects = nondetects.assign(**nd_row_data)
 
-            # Column order: base columns first, then all Limit_* columns.
+            # Column order: base columns first, then the verification
+            # columns present, then all Limit_* columns.
             base_cols = ["MJD", "Date", "Mag", "Error", "Detection", "Filter", "Flags"]
             limit_cols = sorted([k for k in limiting_mags_nd.keys() if k.startswith('Limit')])
-            all_cols = base_cols + limit_cols + (
+            all_cols = base_cols + list(verif) + limit_cols + (
                 ["Telescope"] if _include_telescope else []
             )
 
@@ -2969,6 +3092,29 @@ def check_detection_plots(output_file, method="PSF", *, snr_limit: float = 3.0, 
             copied_pairs.add(dedupe_key)
             key = ("detections" if is_detection else "nondetections", band)
             band_counter[key] += 1
+
+            # Carry the advisory scorr/MF verification figure alongside:
+            # it is named Target_Verification_<stem>, where <stem> is the
+            # same row stem used to match the copied plot.
+            _vstem = row_stem
+            if _vstem is None:
+                _sb = os.path.basename(src_file)
+                for _p in prefixes:
+                    if _sb.startswith(_p):
+                        _vstem = _sb[len(_p):].rsplit(".", 1)[0]
+                        break
+            if _vstem:
+                for _vf in glob.glob(
+                    os.path.join(loc, f"Target_Verification_{_vstem}.*")
+                ):
+                    if _vf.lower().endswith((".png", ".svg")):
+                        shutil.copyfile(
+                            _vf,
+                            os.path.join(
+                                band_dir,
+                                f"{band}band_{date}_{os.path.basename(_vf)}",
+                            ),
+                        )
         except (IndexError, KeyError, AttributeError) as exc:
             log.warning(
                 "Skipping detections row due to missing or malformed fields: %s",
