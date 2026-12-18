@@ -207,6 +207,16 @@ class TestComponentConfig:
         a = np.nansum(st * truth) / np.nansum(st**2)
         assert a == pytest.approx(1.0, rel=0.02)
 
+    def test_four_component_request_fits_instead_of_falling_back(self):
+        stamp, comps = psf._analytic_psf_stamp(
+            4.0, 1, 49, 3.0, stars=_make_stars(4.0, n_stars=5),
+            phot_cfg={"psf_analytic_components": 4},
+        )
+        assert stamp._autophot_fitted is True
+        assert len(stamp._autophot_star_fits) == 5
+        assert 1 <= len(comps) <= 4  # weak components may collapse
+        assert np.sum(stamp.data) == pytest.approx(1.0)
+
     @pytest.mark.parametrize("n_stars", [1, 2])
     def test_sparse_stars_match_truth(self, n_stars):
         stars = _make_stars(4.0, n_stars=n_stars)
@@ -218,3 +228,45 @@ class TestComponentConfig:
         truth = _truth_prf(4.0, 49)
         a = np.nansum(st * truth) / np.nansum(st**2)
         assert a == pytest.approx(1.0, rel=0.02)
+
+
+class TestSparseFallbackPolicy:
+    @pytest.mark.parametrize(
+        "n,width,floor,expected",
+        [
+            (0, 2.0, 6, None),
+            (2, 2.0, 6, None),
+            (3, 2.0, 6, 1),
+            (4, 2.5, 6, 1),
+            (5, 2.5, 6, 1),
+            (6, 2.0, 10, None),
+            (4, 2.0, 4, None),
+            (5, 2.51, 6, None),
+        ],
+    )
+    def test_sparse_fallback_scope(self, n, width, floor, expected):
+        cfg = {"psf_sparse_single_moffat": True, "psf_empirical_min_stars": floor}
+        assert main_mod._analytic_fallback_components(cfg, width, n) == expected
+        assert main_mod._analytic_fallback_components({}, width, n) is None
+
+    def test_sparse_fallback_single_moffat(self):
+        cfg = {"psf_sparse_single_moffat": True, "psf_analytic_components": 3}
+        stars = _make_stars(2.0, n_stars=5)
+        model, comps = psf._analytic_psf_stamp(
+            2.0,
+            1,
+            25,
+            TRUTH_BETA,
+            stars=stars,
+            phot_cfg=cfg,
+            max_components=main_mod._analytic_fallback_components(
+                cfg, 2.0, len(stars)
+            ),
+        )
+        assert model._autophot_fitted and len(comps) == 1
+        assert model._autophot_kind == "analytic-moffat"
+        assert np.sum(model.data) == pytest.approx(1.0)
+        assert cfg["psf_analytic_components"] == 3
+        truth = _truth_prf(2.0, 25)
+        amplitude = np.sum(model.data * truth) / np.sum(model.data**2)
+        assert amplitude == pytest.approx(1.0, rel=0.02)
