@@ -2048,6 +2048,43 @@ def set_size(width, aspect=1, fraction=1):
     return fig_dim
 
 
+def fit_to_pagewidth(fig_width, fig_height, width_pt=540, max_height_in=9.0):
+    """
+     Bound a figure size to journal page dimensions, preserving aspect.
+
+     Multi-panel diagnostic figures are sized from their content (equal-aspect
+     image cells, stamp grids), so the natural figure width grows with panel
+     count and can exceed the text width of a journal page.  This scales the
+     figure uniformly to fit within ``width_pt`` points (540 pt ~ 7.5 in full
+     page width; 340 pt ~ 4.7 in column width) and within ``max_height_in``
+     inches, so every inch-based margin and panel proportion is preserved
+     while the bounding box stays page-sized.  Sizes already inside the bounds
+     are returned unchanged.
+
+     :param fig_width: Natural figure width in inches.
+     :type fig_width: float
+     :param fig_height: Natural figure height in inches.
+     :type fig_height: float
+     :param width_pt: Text width the figure must fit, in pts, default 540.
+     :type width_pt: float
+     :param max_height_in: Maximum figure height in inches, default 9.0
+        (a journal page is ~9-9.5 in of usable height).  ``None`` disables
+        the height bound.
+     :type max_height_in: float
+     :return: Tuple of (width, height) in inches.
+     :rtype: Tuple
+    """
+    max_w = set_size(width_pt)[0]
+    scale = 1.0
+    if fig_width > max_w:
+        scale = max_w / float(fig_width)
+    if max_height_in is not None and fig_height * scale > max_height_in:
+        scale = float(max_height_in) / float(fig_height)
+    if scale >= 1.0:
+        return (fig_width, fig_height)
+    return (fig_width * scale, fig_height * scale)
+
+
 def convert_to_mjd_astropy(date_string):
     """Parse a date string (ISOT or FITS format) and return MJD."""
     try:
