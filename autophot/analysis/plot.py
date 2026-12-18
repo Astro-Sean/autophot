@@ -262,7 +262,7 @@ class Plot:
             transient positions to mark and keep inside the target inset.
         """
         import matplotlib.pyplot as plt
-        from ..core.functions import set_size
+        from ..core.functions import set_size, fit_to_pagewidth
         from matplotlib.collections import LineCollection, PatchCollection
         from matplotlib.gridspec import GridSpec
         from mpl_toolkits.axes_grid1.inset_locator import inset_axes
@@ -330,6 +330,7 @@ class Plot:
             wspace = 0.04
             fig_w = n_images * ax_h * aspect * (1 + wspace) / (right - left)
             fig_h = ax_h / (top - bottom)
+            fig_w, fig_h = fit_to_pagewidth(fig_w, fig_h)
             fig = plt.figure(figsize=(fig_w, fig_h), constrained_layout=False)
             gs = GridSpec(1, n_images, figure=fig, wspace=wspace)
             axes = [fig.add_subplot(gs[0, i]) for i in range(n_images)]
@@ -903,6 +904,7 @@ class Plot:
         from astropy.visualization import ZScaleInterval
         import matplotlib.patches as mpatches
         import matplotlib.lines as mlines
+        from ..core.functions import fit_to_pagewidth
 
         cx, cy = center
         if cx is None or cy is None:
@@ -957,6 +959,7 @@ class Plot:
         wspace = 0.05
         fig_w = 3 * ax_h * aspect * (1 + wspace) / (right - left)
         fig_h = ax_h / (top - bottom)
+        fig_w, fig_h = fit_to_pagewidth(fig_w, fig_h)
 
         fig, axes = plt.subplots(1, 3, figsize=(fig_w, fig_h))
         fig.subplots_adjust(
@@ -2207,7 +2210,7 @@ class Plot:
                 df_plot = df.copy()
                 logger.info("WCS vs PSF offset plot: no error columns available, plotting without error bars")
 
-            width_pt = 5.5 * 72.27
+            width_pt = 540
             aspect = 1.0
             fig, ax = plt.subplots(figsize=set_size(width_pt, aspect=aspect))
 
@@ -2332,6 +2335,12 @@ class Plot:
                 )
                 ax_top.set_xlabel(r"$\Delta$RA [arcsec]", fontsize="small")
                 ax_right.set_ylabel(r"$\Delta$Dec [arcsec]", fontsize="small")
+                # The mplstyle mirrors the main axis's ticks onto the
+                # top/right spines; once the secondary axes exist those
+                # unlabeled pixel ticks interleave with the arcsec ones
+                # as a second, mismatched major set.
+                ax.tick_params(axis="x", which="both", top=False)
+                ax.tick_params(axis="y", which="both", right=False)
             ax.set_aspect("equal", adjustable="box")
 
             # --- Colorbar anchored to the axes box ---------------------
@@ -2428,7 +2437,7 @@ class Plot:
             Maximum sky separation for cross-matching (default 2 arcsec).
         """
         import matplotlib.pyplot as plt
-        from ..core.functions import set_size
+        from ..core.functions import set_size, fit_to_pagewidth
         import numpy as np
         from astropy.io import fits
         from astropy.wcs import WCS
@@ -2499,7 +2508,10 @@ class Plot:
                     _resolved_targets.append(
                         (
                             float(_tx), float(_ty),
-                            str(self.input_yaml.get("target_name", "Target")),
+                            str(
+                                self.input_yaml.get("target_name_display")
+                                or self.input_yaml.get("target_name", "Target")
+                            ),
                         )
                     )
                 for _target in (
@@ -2654,7 +2666,7 @@ class Plot:
                 )
 
             # Same layout as WCS_vs_PSF_Offset.
-            width_pt = 5.5 * 72.27
+            width_pt = 540
             aspect = 1.0
             fig, ax = plt.subplots(figsize=set_size(width_pt, aspect=aspect))
 
@@ -2775,6 +2787,12 @@ class Plot:
                 )
                 ax_top.set_xlabel(r"$\Delta$RA [arcsec]", fontsize="small")
                 ax_right.set_ylabel(r"$\Delta$Dec [arcsec]", fontsize="small")
+                # The mplstyle mirrors the main axis's ticks onto the
+                # top/right spines; once the secondary axes exist those
+                # unlabeled pixel ticks interleave with the arcsec ones
+                # as a second, mismatched major set.
+                ax.tick_params(axis="x", which="both", top=False)
+                ax.tick_params(axis="y", which="both", right=False)
             ax.set_aspect("equal", adjustable="box")
 
             # --- Colorbar anchored to the axes box ---------------------
@@ -2866,11 +2884,11 @@ class Plot:
                 )
                 ax_h = min(5.5, max(3.5, 4.0 * _panel_ar))
                 ax_w = ax_h / _panel_ar
-                import matplotlib.patheffects as pe
                 _left_in, _right_in = 0.65, 0.85
                 _gap_in, _bottom_in, _top_in = 0.85, 0.55, 0.25
                 fig_w = _left_in + 2.0 * ax_w + _gap_in + _right_in
                 fig_h = _bottom_in + ax_h + _top_in
+                fig_w, fig_h = fit_to_pagewidth(fig_w, fig_h)
                 _wspace = _gap_in / ax_w
                 fig2, (ax2, ax3) = plt.subplots(1, 2, figsize=(fig_w, fig_h))
                 fig2.subplots_adjust(
@@ -2930,25 +2948,20 @@ class Plot:
                         linewidths=1.6, zorder=5,
                     )
                     if _ti < len(_target_labels):
-                        _near_right = _tx > 0.7 * _nx
                         _near_top = _ty > 0.9 * _ny
-                        ax2.text(
-                            _tx - 4 if _near_right else _tx + 4,
-                            _ty - 4 if _near_top else _ty + 4,
+                        ax2.annotate(
                             _target_labels[_ti],
+                            (_tx, _ty),
+                            xytext=(0, -10 if _near_top else 10),
+                            textcoords="offset points",
                             color=PLOT_COLORS.get(
                                 "variable_label", "#D9A020"
                             ),
                             fontsize="x-small", fontweight="bold",
-                            ha="right" if _near_right else "left",
+                            ha="center",
                             va="top" if _near_top else "bottom",
                             clip_on=True,
                             zorder=6,
-                            path_effects=[
-                                pe.withStroke(
-                                    linewidth=1.4, foreground="black", alpha=0.8
-                                )
-                            ],
                         )
                 # Anchor the colorbar to the axes so it matches the plot
                 # height exactly (the aspect-equal axes is shorter than
@@ -3120,6 +3133,43 @@ class Plot:
                         transform=ax3.transAxes, ha="center", va="center",
                         fontsize="x-small",
                     )
+                # Outline the science/template overlap: aligned images share
+                # the output grid, so the meaningful region is the jointly
+                # valid-data mask (the template is NaN-padded outside the
+                # resampled footprint).  Only when the shapes differ - the
+                # template was not resampled onto this grid - does the WCS
+                # footprint carry the information.
+                try:
+                    from .match_footprint import (
+                        draw_mask_boundary,
+                        draw_projected_footprint,
+                        wcs_projector,
+                    )
+
+                    _tpl_data = fits.getdata(template_fpath)
+                    if _tpl_data.shape == _img.shape:
+                        _ov_mask = np.isfinite(_img) & np.isfinite(_tpl_data)
+                        for _vax in (ax2, ax3):
+                            draw_mask_boundary(_vax, _ov_mask)
+                    else:
+                        _tpl_proj = wcs_projector(ref_header, sci_header)
+                        if _tpl_proj is None:
+                            logger.warning(
+                                "Alignment vector footprint skipped: missing "
+                                "celestial WCS"
+                            )
+                        else:
+                            for _vax in (ax2, ax3):
+                                draw_projected_footprint(
+                                    _vax,
+                                    _img.shape,
+                                    _tpl_data.shape,
+                                    _tpl_proj,
+                                )
+                except Exception as _fp_err:
+                    logger.warning(
+                        "Overlap footprint overlay skipped: %s", _fp_err
+                    )
                 _vec_path = os.path.join(
                     write_dir,
                     f"Alignment_Vectors_{base}{get_plot_ext(self.input_yaml)}",
@@ -3157,6 +3207,7 @@ class Plot:
         sci_target_xy=None,
         tpl_target_xy=None,
         target_names=None,
+        tpl_transform=None,
     ):
         """Side-by-side plot of matched sources on science and template images.
 
@@ -3192,6 +3243,10 @@ class Plot:
             primary position is used as a fallback when omitted.
         target_names : sequence of str, optional
             Labels matching ``sci_target_xy``.
+        tpl_transform : optional
+            Affine transform with ``apply_transform`` (template -> science
+            pixel coordinates) and ``inverse().apply_transform`` (science
+            -> template), used to outline the shared footprint.
         """
         try:
             import matplotlib.pyplot as plt
@@ -3203,6 +3258,7 @@ class Plot:
             )
             from matplotlib.collections import PatchCollection
             from matplotlib.patches import Circle
+            from ..core.functions import fit_to_pagewidth
 
             apply_autophot_mplstyle()
             plt.ioff()
@@ -3236,6 +3292,7 @@ class Plot:
                 (ax_h * sum(_aspects) + _gap_in) / (right - left)
             )
             fig_h = ax_h / (top - bottom)
+            fig_w, fig_h = fit_to_pagewidth(fig_w, fig_h)
             fig, (ax1, ax2) = plt.subplots(
                 1, 2,
                 figsize=(fig_w, fig_h),
@@ -3272,6 +3329,27 @@ class Plot:
                 else:
                     ax.set_ylabel("")
                     ax.tick_params(axis="y", labelleft=False)
+
+            if tpl_transform is not None:
+                try:
+                    from .match_footprint import draw_projected_footprint
+
+                    draw_projected_footprint(
+                        ax1,
+                        sci_image.shape,
+                        tpl_image.shape,
+                        tpl_transform.apply_transform,
+                    )
+                    draw_projected_footprint(
+                        ax2,
+                        tpl_image.shape,
+                        sci_image.shape,
+                        tpl_transform.inverse().apply_transform,
+                    )
+                except Exception as _fp_err:
+                    logger.warning(
+                        "Overlap footprint overlay skipped: %s", _fp_err
+                    )
 
             _fwhm_default = float(self.input_yaml.get("fwhm", 3.0))
             _r_sci = 3.0 * (float(sci_fwhm) if sci_fwhm is not None else _fwhm_default)
