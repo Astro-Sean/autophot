@@ -22,6 +22,7 @@ venv/
 *.fz
 *.fits
 *.fits.gz
+*.fits.original
 *.head
 *.weight
 *.cat
@@ -36,6 +37,7 @@ venv/
 *_REDUCED/
 *_reduced/
 REDUCED/
+examples/example_data_MFTEST/
 
 # Local secrets (do not commit)
 autophot_tokens_local.py
