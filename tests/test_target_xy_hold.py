@@ -16,9 +16,13 @@ import pandas as pd
 import pytest
 
 photutils = pytest.importorskip("photutils", reason="photutils")
-from photutils.psf import CircularGaussianPRF
+from photutils.psf import CircularGaussianPRF, ImagePSF
 
 import autophot.photometry.psf as psf_mod
+from autophot.subtraction.significance import (
+    fitted_psf_adu,
+    residual_reweighted_error,
+)
 
 FWHM = 3.0
 SIG = FWHM / 2.3548
@@ -486,3 +490,88 @@ class TestApplyPositionBounds:
         psf_mod._apply_position_bounds(m, m.parameters, delta=4.5)
         assert m.x_0.bounds == (24.9, 25.1)
         assert m.y_0.bounds == (20.5, 29.5)
+
+
+class TestFittedPSFAdu:
+    """flux_PSF is an e-/s rate: the residual model must be rendered in
+    ADU (rate * exposure_time / gain) or a bright source is falsely
+    deweighted by the Scorr residual reweight."""
+
+    def test_rate_rendered_in_adu_and_no_false_deweight(self):
+        y, x = np.mgrid[:61, :61]
+        p = np.exp(-((x - 30) ** 2 + (y - 30) ** 2) / 3.2)
+        p /= p.sum()
+        m = ImagePSF(p)
+        d = p * 6000
+        v = 4 + d / 2
+        cfg = _yaml(empirical_noise_factor=False)
+        cfg["gain"] = 2.0
+        out = psf_mod.PSF(cfg, d, header={}).fit(
+            m,
+            pd.DataFrame(
+                dict(x_pix=[30.0], y_pix=[30.0], counts_AP=[12000.0])
+            ),
+            is_target_fit=True,
+            background_rms=np.full_like(d, 2.0),
+        )
+        assert out["flux_PSF"].iloc[0] == pytest.approx(400.0, rel=1e-3)
+        # flux_PSF_err = quadrature of the formal WLS covariance and the
+        # annulus-subtraction noise term sigma_B*|dA/dB| (the local-bkg
+        # constant photutils subtracts without propagating its error).
+        # sigma_B = 1.253*median(sigma_ann)/sqrt(N_ann) on the electron-
+        # scale error map; |dA/dB| = sum(P w)/sum(P^2 w), w = 1/sigma^2.
+        sig_e = np.sqrt((2.0 * 2.0) ** 2 + np.clip(d, 0.0, None) * 2.0)
+        r = np.hypot(x - 30, y - 30)
+        ann = (r >= 7) & (r < 13)  # ceil(4.5 + 0.75*fwhm) .. +2*fwhm
+        sigma_B = 1.253 * np.median(sig_e[ann]) / np.sqrt(ann.sum())
+        # target-fit window: fit_shape = (13, 13), pixel-snapped half = 6
+        win = (np.abs(x - 30) <= 6) & (np.abs(y - 30) <= 6)
+        w = 1.0 / sig_e[win] ** 2
+        dA_dB = np.sum(p[win] * w) / np.sum(p[win] ** 2 * w)
+        bkg_term = sigma_B * abs(dA_dB) / 30.0
+        formal = 2 / 30 / np.sqrt(np.sum(p * p / v))
+        assert out["flux_PSF_err"].iloc[0] == pytest.approx(
+            np.hypot(formal, bkg_term), rel=1e-4
+        )
+        model = fitted_psf_adu(
+            m, out, d.shape, exposure_time=30.0, gain=2.0
+        )
+        np.testing.assert_allclose(model, d, atol=1e-5)
+        _bkg, n_dew, _zmax = residual_reweighted_error(
+            v, d, model, (30.0, 30.0), 7.5, gain=2.0
+        )
+        assert n_dew == 0
+
+    def test_signed_two_source_render(self):
+        # Signed rates render as signed ADU amplitudes; the caller's
+        # model object stays untouched.
+        m0 = CircularGaussianPRF(fwhm=FWHM)
+        src = pd.DataFrame(
+            dict(
+                x_fit=[30.0, 33.0],
+                y_fit=[30.0, 30.0],
+                flux_PSF=[400.0, -200.0],
+            )
+        )
+        out = fitted_psf_adu(m0, src, SHAPE, exposure_time=30.0, gain=2.0)
+        y, x = np.mgrid[: SHAPE[0], : SHAPE[1]]
+        g1 = CircularGaussianPRF(fwhm=FWHM)
+        g1.x_0, g1.y_0, g1.flux = 30.0, 30.0, 6000.0
+        g2 = CircularGaussianPRF(fwhm=FWHM)
+        g2.x_0, g2.y_0, g2.flux = 33.0, 30.0, -3000.0
+        np.testing.assert_allclose(
+            out, np.asarray(g1(x, y)) + np.asarray(g2(x, y)), atol=1e-10
+        )
+        np.testing.assert_allclose(
+            [m0.flux.value, m0.x_0.value, m0.y_0.value], [1.0, 0.0, 0.0]
+        )
+
+    def test_exposure_gain_validation(self):
+        m0 = CircularGaussianPRF(fwhm=FWHM)
+        src = pd.DataFrame(
+            dict(x_fit=[30.0], y_fit=[30.0], flux_PSF=[400.0])
+        )
+        with pytest.raises(ValueError):
+            fitted_psf_adu(m0, src, SHAPE, exposure_time=0.0, gain=2.0)
+        with pytest.raises(ValueError):
+            fitted_psf_adu(m0, src, SHAPE, exposure_time=30.0, gain=-1.0)
