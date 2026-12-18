@@ -164,6 +164,12 @@ from typing import NamedTuple
 # =============================================================================
 from ..calibration.catalog import Catalog
 from ._kernel_size import auto_kernel_half_width
+from .significance import (
+    _astrometric_noise_axis,
+    _astrometric_variance,
+    _direct_diff_significance,
+    _load_sfft_matching_kernel,
+)
 from ..core.functions import (
     log_step,
     distance_to_uniform_row_col,
@@ -2374,6 +2380,7 @@ def _zogy_subtract(
     source_var_r=None,
     sigma_ast_x=0.0,
     sigma_ast_y=0.0,
+    reference_out=None,
 ):
     """Core ZOGY subtraction (Zackay, Ofek & Gal-Yam 2016, ApJ, 830, 27).
 
@@ -2417,11 +2424,18 @@ def _zogy_subtract(
         must be convolved with the squared matching kernel.
     sigma_ast_x, sigma_ast_y : float
         Residual registration error per axis in pixels (ZOGY 2016,
-        Sec. III.3).  When > 0, an astrometric variance map
-        sigma_ast^2 * |grad I|^2 is added to each image's variance before
-        the kernel convolutions, so the dipole residuals left by
+        Sec. III.3, Eqs. 30-33).  When > 0, the astrometric variance
+        sigma_ast^2 * |grad S_R|^2 is added to V(S) after the kernel
+        convolutions - the coherent-shift model evaluated on the
+        filtered reference component - so the dipole residuals left by
         misregistration are correctly weighted in Scorr instead of
         flagged as transients.  0 disables the term.
+    reference_out : dict or None
+        When given, populated with ``image``: the reference component of
+        the written D - the same D numerator evaluated on R alone with
+        positive sign and the same fD normalisation - i.e. the matched
+        reference as it entered the delivered difference, NaN where
+        invalid.  Handed off to the matched-filter map.
 
     Returns
     -------
@@ -2583,34 +2597,28 @@ def _zogy_subtract(
         source_var_r = np.where(mask_zero, 0.0, source_var_r)
 
     if sn_map is not None:
-        Vn = source_var_n + np.asarray(sn_map, dtype=np.float64) ** 2
+        sn_map = np.asarray(sn_map, dtype=np.float64)
+        if sn_map.shape != N.shape:
+            raise ValueError("science noise map shape does not match N")
+        if not np.isfinite(sn_map).all() or np.any(sn_map < 0):
+            raise ValueError(
+                "science noise map must be finite and nonnegative"
+            )
+        Vn = source_var_n + sn_map**2
     else:
         Vn = source_var_n + sn2
     if sr_map is not None:
-        Vr = source_var_r + np.asarray(sr_map, dtype=np.float64) ** 2
+        sr_map = np.asarray(sr_map, dtype=np.float64)
+        if sr_map.shape != R.shape:
+            raise ValueError("reference noise map shape does not match R")
+        if not np.isfinite(sr_map).all() or np.any(sr_map < 0):
+            raise ValueError(
+                "reference noise map must be finite and nonnegative"
+            )
+        Vr = source_var_r + sr_map**2
     else:
         Vr = source_var_r + sr2
 
-    # Astrometric noise (ZOGY 2016, Sec. III.3): a registration error of
-    # sigma_ast pixels leaves residuals proportional to the local image
-    # gradient, so its variance contribution is sigma_ast^2 * |grad I|^2.
-    # It propagates through the same matching-kernel convolution as the
-    # Poisson variance, which puts the extra weight where dipoles live -
-    # bright source edges - and leaves blank-sky significance untouched.
-    # Central differences of white noise add a floor of ~0.5*sigma_ast^2*
-    # sn^2, negligible for sub-pixel errors.
-    try:
-        _sax2 = float(sigma_ast_x) ** 2
-        _say2 = float(sigma_ast_y) ** 2
-    except (TypeError, ValueError):
-        _sax2 = _say2 = 0.0
-    if not (np.isfinite(_sax2) and np.isfinite(_say2)):
-        _sax2 = _say2 = 0.0
-    if _sax2 > 0.0 or _say2 > 0.0:
-        _gy_n, _gx_n = np.gradient(N)
-        Vn = Vn + _say2 * _gy_n**2 + _sax2 * _gx_n**2
-        _gy_r, _gx_r = np.gradient(R)
-        Vr = Vr + _say2 * _gy_r**2 + _sax2 * _gx_r**2
     Vn_hat = np.fft.fft2(Vn)
     Vr_hat = np.fft.fft2(Vr)
 
@@ -2618,6 +2626,26 @@ def _zogy_subtract(
     VSr = np.real(np.fft.ifft2(Vr_hat * kr2_hat))
 
     V_S = VSr + VSn
+
+    # Astrometric noise (ZOGY 2016, Sec. III.3, Eqs. 30-33): a residual
+    # registration error delta displaces an image coherently, so the
+    # residual it leaves in the score image is delta times the gradient
+    # of the FILTERED component it enters - the variance terms are
+    # sigma_x^2*(dS_R/dx)^2 + sigma_y^2*(dS_R/dy)^2 evaluated on
+    # S_R = kr * R, not on R.  The measured relative shift is a
+    # displacement of the template onto the science frame, so only the
+    # reference component carries it - applying it to the science
+    # component as well would double-count the jitter (the science
+    # image is not displaced).
+    try:
+        _sax_on = float(sigma_ast_x) > 0
+        _say_on = float(sigma_ast_y) > 0
+    except (TypeError, ValueError):
+        _sax_on = _say_on = False
+    if _sax_on or _say_on:
+        _S_R = np.real(np.fft.ifft2(kr_hat * R_hat))
+        V_S = V_S + _astrometric_variance(_S_R, sigma_ast_x, sigma_ast_y)
+
     V_S = np.where(V_S > 0, V_S, 1e-30)
 
     Scorr = S / np.sqrt(V_S)
@@ -2626,6 +2654,19 @@ def _zogy_subtract(
     # pre-convolution is applied (forceconv=AUTO).  P_D is in native
     # image pixels, same shape as D.
     P_D = np.real(np.fft.ifft2(P_D_hat))
+
+    if reference_out is not None:
+        # The reference component of the written D: the same D numerator
+        # evaluated on R alone with positive sign and the same fD
+        # normalisation - the matched reference exactly as it entered
+        # the delivered difference.  Handed off to the matched-filter
+        # map so its astrometric term uses the same gradient convention.
+        _R_ref = np.real(
+            np.fft.ifft2(fn * (Pn_hat * R_hat) / np.sqrt(denominator))
+        ) / fD
+        reference_out["image"] = np.where(
+            mask_zero | ~np.isfinite(_R_ref), np.nan, _R_ref
+        )
 
     return D, S, Scorr, P_D
 
@@ -3083,18 +3124,31 @@ def _mad_clip_mask(d, sigma_mult=3.0, max_rounds=4, min_keep=5):
 def _local_median_residual(anchor_xy, mag, k=5):
     """Worst self-supported k-nearest-neighbour median residual.
 
-    Each anchor's score is the smaller of its own residual and the
-    median of its k nearest neighbours' residuals.  A real regional
-    warp failure elevates an anchor *and* its neighbourhood together,
-    while an isolated bad pair cannot move the median of its
-    neighbourhood - and a clean anchor encircled by scattered
-    mismatched pairs is itself clean.  This is the remaining signature
-    of spatially clustered misregistration after the global MAD clip
-    removes minority outliers.  At least four clustered bad anchors
-    (a centre plus three of its five nearest neighbours) are needed
-    before a region reads as bad; three clustered false pairs cannot
-    masquerade as a regional failure through a clean centre's
+    Each anchor's score is the smaller of its own residual, the median
+    of its k nearest neighbours' residuals, and the smallest residual
+    among neighbours *interior* to the elevated support set.  A real
+    regional warp failure elevates an anchor *and* every anchor inside
+    its neighbourhood together, while an isolated bad pair cannot move
+    the median of its neighbourhood - and a clean anchor encircled by
+    scattered mismatched pairs is itself clean.  This is the remaining
+    signature of spatially clustered misregistration after the global
+    MAD clip removes minority outliers.  At least four clustered bad
+    anchors (a centre plus three of its five nearest neighbours) are
+    needed before a region reads as bad; three clustered false pairs
+    cannot masquerade as a regional failure through a clean centre's
     neighbourhood.
+
+    The interior term covers the remaining false positive: corrupted
+    pairs (wrong cross-identifications, moving sources, centroids
+    biased by saturation trails or footprint edges) also cluster
+    spatially, so enough of them can satisfy the median while clean
+    anchors sit between them.  The support set the median rests on is
+    the three strongest neighbours; a neighbour closer than the
+    furthest of those three yet still clean is incompatible with a
+    smooth regional failure - no position-varying warp can leave it
+    unaffected - and its residual caps the centre's score.  Contiguous
+    clusters in which every interior anchor is also elevated still
+    read as regional failures.
     """
     anchor_xy = np.asarray(anchor_xy, dtype=float)
     mag = np.asarray(mag, dtype=float)
@@ -3104,8 +3158,24 @@ def _local_median_residual(anchor_xy, mag, k=5):
     k = min(k, n - 1)
     d2 = np.sum((anchor_xy[:, None, :] - anchor_xy[None, :, :]) ** 2, axis=2)
     idx = np.argsort(d2, axis=1)[:, 1 : k + 1]
-    nmed = np.median(mag[idx], axis=1)
-    return float(np.max(np.minimum(mag, nmed)))
+    nb_mag = mag[idx]
+    nmed = np.median(nb_mag, axis=1)
+    score = np.minimum(mag, nmed)
+    if k >= 3:
+        # Distance-ordered positions of the three strongest neighbours
+        # (the support set).  Any non-support neighbour interior to the
+        # furthest supporter caps the score at its own residual.
+        _sup = np.zeros((n, k), dtype=bool)
+        np.put_along_axis(
+            _sup, np.argsort(nb_mag, axis=1)[:, k - 3 :], True, axis=1
+        )
+        _r3 = np.max(np.where(_sup, np.arange(k)[None, :], -1), axis=1)
+        _interior = (np.arange(k)[None, :] < _r3[:, None]) & ~_sup
+        _interior_min = np.min(
+            np.where(_interior, nb_mag, np.inf), axis=1
+        )
+        score = np.minimum(score, _interior_min)
+    return float(np.max(score))
 
 
 def _anchor_residual_rows(anchor_xy, dx, dy, mag, clip_mask):
@@ -3797,8 +3867,12 @@ def _classify_alignment_quality(
     remaining signature of a genuine spatially localised
     misregistration: a smooth regional failure raises an anchor and its
     neighbours together, while an isolated bad pair or a clean anchor
-    encircled by mismatches cannot move the score.  It is gated against
-    ``max_rms``.
+    encircled by mismatches cannot move the score.  The score also
+    requires the elevated support to be spatially contiguous - a clean
+    anchor sitting interior to the elevated supporters contradicts a
+    smooth warp and marks the cluster as individually corrupted pairs
+    (mismatches, movers, artifact-biased centroids) instead.  It is
+    gated against ``max_rms``.
     """
     measured = [
         v for v in (median_offset, rms, p90) if v is not None and np.isfinite(v)
@@ -3825,8 +3899,8 @@ def _classify_alignment_quality(
         and regional_med > max_rms
     ):
         reasons.append(
-            "regional misalignment: worst neighbourhood median=%.3f px (> %.2f px)"
-            % (regional_med, max_rms)
+            "regional misalignment: worst supported neighbourhood "
+            "residual=%.3f px (> %.2f px)" % (regional_med, max_rms)
         )
     if reasons:
         if sparse_sample and not any(r.startswith("offset=") for r in reasons):
@@ -6343,6 +6417,37 @@ def write_fits(
     safe_fits_write(fpath, data, header, overwrite=overwrite)
 
 
+def _write_score_atomic(
+    fpath: str,
+    data: np.ndarray,
+    header: fits.Header,
+) -> str:
+    """Atomically write a diagnostic FITS product.
+
+    Writes to a tempfile.mkstemp sibling of *fpath* and renames it into
+    place, so a reader can never observe a partially written score map
+    and a failed write leaves no truncated file behind.  The own temp
+    file is removed in ``finally`` on failure.
+    """
+    fpath = str(fpath)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=".score_", suffix=".fits", dir=os.path.dirname(fpath) or "."
+    )
+    os.close(fd)
+    try:
+        write_fits(tmp_path, np.asarray(data), header)
+        os.replace(tmp_path, fpath)
+        tmp_path = None
+        invalidate_fits_cache(fpath)
+    finally:
+        if tmp_path is not None:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    return fpath
+
+
 def flux_to_mag(
     flux: np.ndarray,
     flux_err: np.ndarray,
@@ -7782,6 +7887,15 @@ class Templates:
 
     def __init__(self, input_yaml: Dict[str, Any]):
         self.input_yaml = input_yaml
+        # Matched reference on the science grid, handed off to the
+        # matched-filter map in main.py after subtract() (see the
+        # backend-specific blocks; None when no subtraction ran or the
+        # backend produced no reference).
+        self.matched_reference = None
+        # Propagated per-pixel variance of the delivered difference (the
+        # Scorr denominator V_D), handed off with matched_reference for
+        # the V_D-weighted photometry error model; None when unavailable.
+        self.diff_variance = None
 
     # -----------------------------------------------------------------
     # Masking utilities
@@ -15920,6 +16034,12 @@ class Templates:
             )
             method = "sfft"
 
+        # Fresh run: reset the matched-reference handoff so a stale
+        # reference from a previous subtract() can never leak into the
+        # matched-filter map.
+        self.matched_reference = None
+        self.diff_variance = None
+
         if method == "lutra":
             return self.subtract_lutra(
                 scienceFpath=scienceFpath,
@@ -18460,6 +18580,294 @@ class Templates:
                     diff_data[diff_invalid_mask] = np.nan
             except Exception:
                 pass
+
+            # Direct-difference significance product for the kernel-
+            # convolution backends (SFFT/HOTPANTS): the analogue of the
+            # ZOGY-path scorr map - per-pixel D/sqrt(V_D) with the
+            # propagated variance of both inputs and the coherent
+            # sigma_ast^2*|grad R_matched|^2 misregistration term (ZOGY
+            # Eqs. 30-33).  The blank-sky floor is the measured diff
+            # noise, which folds the kernel's net L2 amplification and
+            # resampling correlation into a scalar floor (it does not
+            # recover the covariance).  The ZOGY backend writes its own score products
+            # earlier; LUTRA is excluded (its amplitude map is already
+            # the MF).
+            #
+            # The per-axis ASTN_X/ASTN_Y cards are stamped
+            # unconditionally - independent of write_score_images - so
+            # the mf_map gate's registration term always uses the same
+            # sigma_ast the significance product claims, and
+            # self.matched_reference carries the matched reference on
+            # the science grid to the matched-filter map even when the
+            # diagnostic score image is disabled (kernel work is skipped
+            # in that case - the reference does not need it).
+            # ZOGY score-product finalisation: the score files were
+            # written by _subtract_zogy before the late masks above
+            # (artifact erasure, diff_invalid_mask) were known, so re-impose
+            # the delivered invalid footprint on them now.  Only files this
+            # run owns are retouched - the header pointer must still resolve
+            # to the expected sibling path - and on any failure the link is
+            # dropped rather than left pointing at a stale product.
+            if backend_used == 'zogy':
+                _zinv = ~np.isfinite(diff_data)
+                if self.matched_reference is not None:
+                    self.matched_reference[_zinv] = np.nan
+                if self.diff_variance is not None:
+                    self.diff_variance = np.where(
+                        _zinv, np.nan, self.diff_variance
+                    )
+                _zstem = os.path.splitext(str(differenceFpath))[0]
+                for _zkey, _zprefix in [
+                    ('DIFFS', 'zogy_score_'),
+                    ('DIFFSCOR', 'zogy_scorr_'),
+                ]:
+                    if _zkey not in diff_header:
+                        continue
+                    _zpath = os.path.join(
+                        os.path.dirname(_zstem),
+                        _zprefix + os.path.basename(_zstem) + '.fits',
+                    )
+                    try:
+                        if str(diff_header[_zkey]) != _zpath:
+                            raise ValueError('unexpected score path')
+                        if _zinv.any():
+                            _zdata, _zhdr = fits.getdata(
+                                _zpath, header=True, memmap=False
+                            )
+                            if _zdata.shape != _zinv.shape:
+                                raise ValueError('score shape mismatch')
+                            if np.any(_zinv & np.isfinite(_zdata)):
+                                _zdata[_zinv] = np.nan
+                                _write_score_atomic(_zpath, _zdata, _zhdr)
+                    except Exception as _zf_e:
+                        logger.warning('Cannot finalize %s: %s', _zkey, _zf_e)
+                        del diff_header[_zkey]
+            if backend_used in ("sfft", "hotpants"):
+                _sd_score_published = False
+                # Clear any reference a failed-then-fell-back backend
+                # might have staged; only a reference produced for THIS
+                # delivered difference is handed off.
+                self.matched_reference = None
+                self.diff_variance = None
+                # Score-product cards are owned by this run: strip values
+                # inherited from the science header before any copies.
+                for _inh_k in (
+                    "DIFFS", "DIFFSCOR", "SCORMETH", "DIFFSIG", "SCORVAR"
+                ):
+                    if _inh_k in diff_header:
+                        del diff_header[_inh_k]
+                try:
+                    _sd_sx = _sd_sy = 0.0
+                    if _as_bool(
+                        ts_cfg.get("zogy_astrometric_noise", True), True
+                    ):
+                        # Shared radial fallback: ALIGRMS is a *radial*
+                        # 2-D RMS, so the per-axis term is
+                        # max(floor, ALIGRMS/sqrt(2)).
+                        _sd_ax = _astrometric_noise_axis(
+                            templateHeader.get("ALIGRMS", 0.0),
+                            floor=ts_cfg.get(
+                                "zogy_astrometric_noise_floor_px", 0.02
+                            ),
+                        )
+                        _sd_sx = _sd_sy = _sd_ax
+                    diff_header["SCORMETH"] = (
+                        "direct-diff",
+                        "significance statistic matching the written difference",
+                    )
+                    diff_header["ASTN_X"] = (
+                        float(_sd_sx),
+                        "astrometric-noise sigma x in significance [px]",
+                    )
+                    diff_header["ASTN_Y"] = (
+                        float(_sd_sy),
+                        "astrometric-noise sigma y in significance [px]",
+                    )
+                    _sd_side = (
+                        str(diff_header.get("CONVD", "REF") or "REF")
+                        .strip()
+                        .upper()
+                    )
+                    _sd_side = "SCI" if _sd_side == "SCI" else "REF"
+                    # Convolved-side flux multiplier: SFFT's FSCAL_CONV
+                    # scales whichever side was convolved; for HOTPANTS
+                    # the template->science scale is re-measured on the
+                    # matching sources (do NOT apply SFFT's convention).
+                    _sd_f = None
+                    if backend_used == "sfft":
+                        try:
+                            _fc = float(
+                                diff_header.get("FSCAL_CONV", 0.0) or 0.0
+                            )
+                            if np.isfinite(_fc) and _fc > 0:
+                                _sd_f = _fc
+                        except (TypeError, ValueError):
+                            _sd_f = None
+                    elif backend_used == "hotpants":
+                        try:
+                            _f_hp, _f_hp_n = _zogy_matched_aperture_scale(
+                                scienceImage,
+                                templateImage,
+                                matching_sources,
+                                max(
+                                    float(science_fwhm),
+                                    float(template_fwhm),
+                                ),
+                                sat_sci=science_saturate,
+                                sat_ref=template_saturate,
+                            )
+                        except Exception as _f_exc:
+                            _f_hp = np.nan
+                            logger.debug(
+                                "HOTPANTS matched-aperture scale failed: %s",
+                                _f_exc,
+                            )
+                        if np.isfinite(_f_hp) and _f_hp > 0:
+                            _sd_f = float(_f_hp)
+                        elif _sd_side == "SCI":
+                            # The SCI branch needs the template->science
+                            # scale for both the matched reference and the
+                            # a^2*vr variance term - without it the model
+                            # assumes unity and is flagged in the header.
+                            logger.warning(
+                                "HOTPANTS CONVD=SCI: template->science "
+                                "flux scale unavailable; assuming unity "
+                                "for the matched reference and variance "
+                                "model (flagged in the score header)."
+                            )
+                    _want_score = _as_bool(
+                        ts_cfg.get("write_score_images", True), True
+                    )
+                    _sd_kernel = None
+                    if _want_score and backend_used == "sfft":
+                        _sd_kernel, _sd_kernel_note = _load_sfft_matching_kernel(
+                            diff_header.get("SOLPATH"),
+                            diff_data.shape,
+                            flux_scale=_sd_f if _sd_side == "REF" else None,
+                        )
+                        if _sd_kernel is None and _sd_kernel_note:
+                            logger.warning(
+                                "SFFT kernel realization unavailable (%s); "
+                                "using the empirical propagated-variance "
+                                "model for the significance map.",
+                                _sd_kernel_note,
+                            )
+                        elif (
+                            _sd_side == "REF"
+                            and isinstance(_sd_kernel, (list, tuple))
+                            and _sd_f is not None
+                        ):
+                            # DK>0 tile kernels carry the SOLVED spatial
+                            # scale.  A photometric repair (FSCAL_CV2 keeps
+                            # the original convolved-side scale; FSCAL_CONV
+                            # now holds the repaired one) rescaled the
+                            # delivered diff by _sd_f/FSCAL_CV2, so multiply
+                            # every tile kernel by that same scalar - never
+                            # renormalise per tile, the tile-to-tile
+                            # variation IS the kernel.  The constant-kernel
+                            # branch was already folded inside the loader.
+                            try:
+                                _cv2 = float(
+                                    diff_header.get("FSCAL_CV2", 0.0) or 0.0
+                                )
+                            except (TypeError, ValueError):
+                                _cv2 = np.nan
+                            if np.isfinite(_cv2) and _cv2 > 0:
+                                _dk_fix = float(_sd_f) / _cv2
+                                _sd_kernel = [
+                                    (_a, _b, _c, _d, _k * _dk_fix)
+                                    for (_a, _b, _c, _d, _k) in _sd_kernel
+                                ]
+                    _ref_out = {}
+                    _sd_scorr, _sd_sig = _direct_diff_significance(
+                        diff_data,
+                        scienceImage,
+                        templateImage,
+                        scienceSTD,
+                        templateSTD,
+                        science_gain,
+                        template_gain,
+                        convd_side=_sd_side,
+                        sigma_ast_x=_sd_sx,
+                        sigma_ast_y=_sd_sy,
+                        flux_scale=_sd_f,
+                        invalid_mask=diff_invalid_mask,
+                        backend=backend_used,
+                        kernel=_sd_kernel,
+                        reference_out=_ref_out,
+                    )
+                    # Set before the score write so a diagnostic-write
+                    # failure cannot lose the handed-off reference.
+                    self.matched_reference = _ref_out.get("image")
+                    self.diff_variance = _ref_out.get("variance")
+                    if _want_score:
+                        _sd_stem = os.path.splitext(
+                            os.path.basename(str(differenceFpath))
+                        )[0]
+                        _sd_path = os.path.join(
+                            os.path.dirname(str(differenceFpath)) or ".",
+                            f"{backend_used}_scorr_{_sd_stem}.fits",
+                        )
+                        diff_header["DIFFSIG"] = (
+                            float(_sd_sig),
+                            "measured blank-sky diff noise sigma in significance",
+                        )
+                        _sd_model = str(
+                            _ref_out.get("model", "empirical")
+                        )
+                        if _ref_out.get("flux_scale_assumed"):
+                            _sd_model += "+scale-assumed"
+                        diff_header["SCORVAR"] = (
+                            _sd_model,
+                            "propagated source-variance model used for scorr",
+                        )
+                        # The scorr file is dimensionless: write it with a
+                        # copied header so BUNIT='1' cannot claim the diff
+                        # carries no units.
+                        _sd_hdr = diff_header.copy()
+                        _sd_hdr["BUNIT"] = (
+                            "1",
+                            "dimensionless significance (D/sqrt(var))",
+                        )
+                        try:
+                            _write_score_atomic(_sd_path, _sd_scorr, _sd_hdr)
+                            diff_header["DIFFSCOR"] = (
+                                _sd_path,
+                                "direct-difference significance map",
+                            )
+                            _sd_score_published = True
+                            logger.info(
+                                "%s: wrote significance map %s "
+                                "(sigma_ast=%.3f px, sigma_diff=%.3g, "
+                                "convd=%s, var-model=%s).",
+                                backend_used.upper(),
+                                os.path.basename(_sd_path),
+                                _sd_sx,
+                                _sd_sig,
+                                _sd_side,
+                                _sd_model,
+                            )
+                        except Exception as _sd_w_exc:
+                            logger.warning(
+                                "%s significance map write failed; "
+                                "not publishing DIFFSCOR: %s",
+                                backend_used.upper(),
+                                _sd_w_exc,
+                            )
+                except Exception as _sd_exc:
+                    logger.warning(
+                        "%s significance product failed (non-fatal): %s",
+                        (backend_used or "?").upper(),
+                        _sd_exc,
+                    )
+                if not _sd_score_published:
+                    # Never publish a score pointer that does not describe
+                    # a file written this run - a stale DIFFSCOR/DIFFS
+                    # inherited from the science header would be a silent
+                    # lie.
+                    for _stale_k in ("DIFFSCOR", "DIFFS"):
+                        if _stale_k in diff_header:
+                            del diff_header[_stale_k]
             # Write to a sibling temp file and rename atomically so a crash
             # mid-write cannot leave a truncated difference image that the
             # caller would mistake for a valid product.
@@ -20621,8 +21029,11 @@ class Templates:
             _sigma_ast_x = _sigma_ast_y = 0.0
             if _as_bool(ts_cfg.get("zogy_astrometric_noise", True), True):
                 try:
-                    _ast_floor = float(
-                        ts_cfg.get("zogy_astrometric_noise_floor_px", 0.02) or 0.02
+                    _ast_floor_cfg = ts_cfg.get(
+                        "zogy_astrometric_noise_floor_px", 0.02
+                    )
+                    _ast_floor = (
+                        0.02 if _ast_floor_cfg is None else float(_ast_floor_cfg)
                     )
                 except (TypeError, ValueError):
                     _ast_floor = 0.02
@@ -20637,16 +21048,24 @@ class Templates:
                     _my = _warp_info.get("raw_rms_y")
                 if _mx is None or _my is None:
                     # The aligned template header carries the ALIGRMS card
-                    # stamped by the alignment stage.
+                    # stamped by the alignment stage - a *radial* 2-D RMS,
+                    # so the per-axis term is max(floor, ALIGRMS/sqrt(2))
+                    # via the shared helper (identical to the SFFT/
+                    # HOTPANTS fallback in subtract()).
                     _al = 0.0
                     try:
                         _al = float(
                             fits.getheader(templateFpath).get("ALIGRMS", 0.0) or 0.0
                         )
-                    except Exception:
+                    except Exception as _al_e:
+                        logger.debug(
+                            "ZOGY: could not read ALIGRMS from %s (%s); "
+                            "using the floor.",
+                            os.path.basename(str(templateFpath)),
+                            _al_e,
+                        )
                         _al = 0.0
-                    if np.isfinite(_al) and _al > 0:
-                        _mx = _my = _al
+                    _mx = _my = _astrometric_noise_axis(_al, floor=_ast_floor)
                 _ok = (
                     _mx is not None
                     and _my is not None
@@ -20668,6 +21087,24 @@ class Templates:
                     _sigma_ast_y,
                     _ast_floor,
                 )
+            # The residual-shift stamp (above) deliberately writes NaN
+            # into _sr_map where the shifted invalid footprint lands, and
+            # the kernel rescales (_ksum_l, _conv_noise_factor) can in
+            # principle leave non-finite/non-positive entries.  Those
+            # pixels sit inside _fill_regions - their data is synthetic
+            # and the written products mask them - so they only need a
+            # finite variance for the ZOGY FFTs.  Fill with the (already
+            # convolution-scaled) scalar, matching _supplied_noise_map
+            # semantics; _zogy_subtract validates the maps it is handed.
+            if _sn_map is not None:
+                _sn_map = np.where(
+                    np.isfinite(_sn_map) & (_sn_map > 0), _sn_map, _sn
+                )
+            if _sr_map is not None:
+                _sr_map = np.where(
+                    np.isfinite(_sr_map) & (_sr_map > 0), _sr_map, _sr
+                )
+            _zref_out = {}
             _D, _S, _Scorr, _P_D = _zogy_subtract(
                 _sci_clean,
                 _ref_clean,
@@ -20684,6 +21121,10 @@ class Templates:
                 source_var_r=_source_var_r,
                 sigma_ast_x=_sigma_ast_x,
                 sigma_ast_y=_sigma_ast_y,
+                # The reference component costs an extra ifft; only the
+                # canonical branch consumes it (the direct path hands off
+                # _ref_clean instead).
+                reference_out=_zref_out if _zogy_convolved is None else None,
             )
             if _zogy_convolved is not None:
                 # After pre-convolution both images share (approximately) the
@@ -20696,6 +21137,12 @@ class Templates:
                 # dipole blobs.  The direct difference is the honest output
                 # for the claimed CONVD PSF and keeps such features compact.
                 diff_image = _sci_clean - _ref_clean
+                # Hand the matched reference (the convolved/rescaled
+                # template) to the matched-filter map; pixels whose
+                # content is synthetic fill carry NaN.
+                self.matched_reference = np.where(
+                    _fill_regions, np.nan, np.asarray(_ref_clean, dtype=np.float64)
+                )
                 # The written product is now a direct subtraction, not the
                 # ZOGY proper difference - so the Fourier S/Scorr returned
                 # above describe a different estimator than the image being
@@ -20723,13 +21170,33 @@ class Templates:
                         + np.asarray(_source_var_r, dtype=np.float64)
                         + _vr_bg
                     )
+                    # Astrometric term (the direct-difference analogue of
+                    # the Scorr correction, ZOGY Eqs. 30-33): a residual
+                    # registration error delta leaves a coherent dipole
+                    # delta*grad(R_matched) in the unfiltered difference,
+                    # so the per-pixel variance picks up
+                    # sigma_ast^2*|grad R|^2 evaluated on the regridded
+                    # reference - the convolved copy for CONVD=REF, the
+                    # rescaled one for CONVD=SCI.  Fill-region pixels are
+                    # synthetic content: their derivatives are zeroed by
+                    # the NaN-masked gradient rather than manufacturing
+                    # artificial gradients at the mask boundary.
+                    if _sigma_ast_x > 0.0 or _sigma_ast_y > 0.0:
+                        _v_direct = _v_direct + _astrometric_variance(
+                            np.where(_fill_regions, np.nan, _ref_clean),
+                            _sigma_ast_x,
+                            _sigma_ast_y,
+                        )
                     _v_direct = np.where(
-                        np.isfinite(_v_direct) & (_v_direct > 0), _v_direct, np.inf
+                        np.isfinite(_v_direct) & (_v_direct > 0),
+                        _v_direct,
+                        np.nan,
                     )
-                    _scorr_direct = diff_image / np.sqrt(_v_direct)
-                    _scorr_direct = np.where(
-                        np.isfinite(_scorr_direct), _scorr_direct, 0.0
-                    )
+                    # Same propagated variance the Scorr map divides by:
+                    # hand it to the V_D-weighted photometry error model.
+                    self.diff_variance = _v_direct
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        _scorr_direct = diff_image / np.sqrt(_v_direct)
                 except Exception as _vdir_e:
                     logger.debug(
                         "ZOGY: direct-difference variance map failed: %s", _vdir_e
@@ -20738,11 +21205,52 @@ class Templates:
             else:
                 diff_image = _D
                 _scorr_direct = None
+                # Canonical ZOGY: the filtered score image S = D/sqrt(V_D)
+                # inverts to the filtered variance V_D = (D/S)^2 exactly,
+                # so photometry weights share the written estimator's
+                # variance model.
+                try:
+                    if _S is not None:
+                        with np.errstate(divide="ignore", invalid="ignore"):
+                            _v_filt = np.where(
+                                np.isfinite(_S) & (np.abs(_S) > 1e-12),
+                                (_D / _S) ** 2,
+                                np.nan,
+                            )
+                        self.diff_variance = np.where(
+                            _fill_regions | ~np.isfinite(diff_image),
+                            np.nan,
+                            _v_filt,
+                        )
+                except Exception as _vf_e:
+                    logger.debug(
+                        "ZOGY: filtered-variance handoff failed: %s", _vf_e
+                    )
+                # Canonical ZOGY: the matched reference is the exact
+                # reference component of the written D (same numerator on
+                # R alone, same fD normalisation), NaN over the fill
+                # regions and wherever the delivered diff is invalid.
+                _zref_img = _zref_out.get("image")
+                self.matched_reference = (
+                    np.where(
+                        _fill_regions | ~np.isfinite(diff_image),
+                        np.nan,
+                        _zref_img,
+                    )
+                    if _zref_img is not None
+                    else None
+                )
             # Add ZOGY metadata to the header BEFORE writing so it survives
             # the subsequent background-zeroing rewrite in subtract().
             # When pre-convolution was applied (CONVD=REF or SCI), the
             # difference image has that image's PSF, not the geometric mean.
             _zogy_hdr = scienceHeader.copy()
+            # Score-product cards are owned by this run: strip any values
+            # inherited from the science header so a stale pointer or
+            # statistic can never ride the copy into the delivered diff.
+            for _inh_k in ("DIFFS", "DIFFSCOR", "SCORMETH", "DIFFSIG", "SCORVAR"):
+                if _inh_k in _zogy_hdr:
+                    del _zogy_hdr[_inh_k]
             _zogy_hdr["FORCECON"] = "ZOGY"
             _zogy_hdr["FWHM_SCI"] = _fwhm_s_psf
             _zogy_hdr["FWHM_REF"] = _fwhm_t_psf
@@ -20912,6 +21420,13 @@ class Templates:
                 )
             except Exception as _psf_e:
                 logger.warning("ZOGY: failed to write diff PSF stamp: %s", _psf_e)
+            _zscore_written = {}
+            # Filled pixels carry synthetic (median/zero-filled) values,
+            # not real signal - NaN them in the written products so
+            # consumers cannot false-positive on fill-region structure
+            # (the same convention the difference image gets).  Pixels the
+            # canonical D itself left non-finite are invalid too.
+            _score_invalid = _fill_regions | ~np.isfinite(diff_image)
             if _as_bool(ts_cfg.get("zogy_write_score_images", False), False):
                 # S/Scorr are ZOGY's matched-filter detection maps and the
                 # only products that use the per-pixel noise maps; D itself
@@ -20930,35 +21445,85 @@ class Templates:
                     )[0]
                     _s_path = os.path.join(_diff_dir, f"zogy_score_{_diff_base}.fits")
                     _sc_path = os.path.join(_diff_dir, f"zogy_scorr_{_diff_base}.fits")
-                    if _scorr_direct is not None:
-                        _zogy_hdr["SCORMETH"] = (
-                            "direct-diff",
-                            "significance statistic matching the written difference",
-                        )
-                        write_fits(
-                            _s_path, np.asarray(diff_image, dtype=float), _zogy_hdr
-                        )
-                        write_fits(
-                            _sc_path, np.asarray(_scorr_direct, dtype=float), _zogy_hdr
-                        )
+                    # The scorr file is dimensionless - a copied header gets
+                    # BUNIT='1' so the diff's units are never misclaimed.
+                    # SCORMETH is set on the copy here (not inherited):
+                    # _sc_hdr was taken before the SCORMETH assignment below.
+                    _sc_hdr = _zogy_hdr.copy()
+                    _sc_hdr["SCORMETH"] = (
+                        "direct-diff" if _zogy_convolved is not None else "zogy"
+                    )
+                    _sc_hdr["BUNIT"] = (
+                        "1",
+                        "dimensionless significance",
+                    )
+                    if _zogy_convolved is not None:
+                        if _scorr_direct is not None:
+                            _zogy_hdr["SCORMETH"] = (
+                                "direct-diff",
+                                "significance statistic matching the written difference",
+                            )
+                            _write_score_atomic(
+                                _s_path,
+                                np.where(_score_invalid, np.nan, diff_image),
+                                _zogy_hdr,
+                            )
+                            _write_score_atomic(
+                                _sc_path,
+                                np.where(_score_invalid, np.nan, _scorr_direct),
+                                _sc_hdr,
+                            )
+                            _zscore_written["DIFFS"] = _s_path
+                            _zscore_written["DIFFSCOR"] = _sc_path
+                            logger.info(
+                                "ZOGY: wrote score images to %s and %s",
+                                os.path.basename(_s_path),
+                                os.path.basename(_sc_path),
+                            )
+                        else:
+                            # The canonical S/Scorr describe the Fourier
+                            # estimator, not the written direct difference
+                            # - substituting them would mislabel the
+                            # product.  No score files, no pointers.
+                            logger.warning(
+                                "ZOGY: direct-difference significance "
+                                "unavailable; no score products written "
+                                "(canonical S/Scorr describe a different "
+                                "estimator than the delivered image)."
+                            )
                     else:
                         _zogy_hdr["SCORMETH"] = (
                             "zogy",
                             "ZOGY proper score/significance statistics",
                         )
-                        write_fits(_s_path, np.asarray(_S, dtype=float), _zogy_hdr)
-                        write_fits(
-                            _sc_path, np.asarray(_Scorr, dtype=float), _zogy_hdr
+                        _write_score_atomic(
+                            _s_path,
+                            np.where(_score_invalid, np.nan, _S),
+                            _zogy_hdr,
                         )
-                    _zogy_hdr["DIFFS"] = _s_path
-                    _zogy_hdr["DIFFSCOR"] = _sc_path
-                    logger.info(
-                        "ZOGY: wrote score images to %s and %s",
-                        os.path.basename(_s_path),
-                        os.path.basename(_sc_path),
-                    )
+                        _write_score_atomic(
+                            _sc_path,
+                            np.where(_score_invalid, np.nan, _Scorr),
+                            _sc_hdr,
+                        )
+                        _zscore_written["DIFFS"] = _s_path
+                        _zscore_written["DIFFSCOR"] = _sc_path
+                        logger.info(
+                            "ZOGY: wrote score images to %s and %s",
+                            os.path.basename(_s_path),
+                            os.path.basename(_sc_path),
+                        )
+                    for _sc_k in ("DIFFS", "DIFFSCOR"):
+                        if _zscore_written.get(_sc_k) is not None:
+                            _zogy_hdr[_sc_k] = _zscore_written[_sc_k]
+                        elif _sc_k in _zogy_hdr:
+                            del _zogy_hdr[_sc_k]
                 except Exception as _sc_e:
                     logger.warning("ZOGY: failed to write score images: %s", _sc_e)
+                    _zscore_written = {}
+                    for _sc_k in ("DIFFS", "DIFFSCOR"):
+                        if _sc_k in _zogy_hdr:
+                            del _zogy_hdr[_sc_k]
             # Propagate the measured diff noise into the error model the same
             # way run_sfft does: the diff carries Var ~ sigma_sci^2 +
             # sigma_ref^2*|k|^2, so the science-image RMS map underestimates
@@ -21016,9 +21581,16 @@ class Templates:
                             )
             except Exception as _vs_e:
                 logger.debug("ZOGY VSCALE measurement failed: %s", _vs_e)
-            write_fits(
-                str(differenceFpath), np.asarray(diff_image, dtype=float), _zogy_hdr
-            )
+            # Final invalid footprint: the delivered difference masks
+            # _score_invalid on write - filled/shifted pixels carry
+            # synthetic content and must not be photometered.  Late masks
+            # applied by subtract() (artifact erasure, diff_invalid_mask)
+            # are re-imposed on the owned score files there, immediately
+            # before the common final write - not here, where later masks
+            # could not yet be known.
+            _diff_arr = np.asarray(diff_image, dtype=float)
+            _diff_out = np.where(_score_invalid, np.nan, _diff_arr)
+            write_fits(str(differenceFpath), _diff_out, _zogy_hdr)
             logger.info("ZOGY subtraction succeeded")
             return "done"
         except Exception as exc:
