@@ -837,6 +837,124 @@ class TestLocalMedianResidual:
         mag[3] = 4.0
         assert _local_median_residual(xy, mag) < 0.5
 
+    def test_interleaved_clean_anchors_veto_corrupted_cluster(self):
+        """Clustered corrupted pairs with clean anchors between them
+        must not read as a regional warp.
+
+        Regression (SN2024pba, ZTF r 2024-12-07): six corrupted anchors
+        clustered at the partial template footprint's east edge - two
+        catastrophic cross-id/mover pairs (6.0, 8.3 px), three on
+        saturation trails or the coverage boundary (0.5-1.8 px), one
+        blend-level offset (0.52 px) - satisfied the old median gate at
+        0.523 px and rejected a spalipy transform whose held-out median
+        was 0.023 px.  Clean anchors at 0.03-0.04 px sit interior to
+        the elevated support (one 15 px from a 6 px bad pair), which no
+        smooth warp allows: the interior-clean cap clears the gate.
+        """
+        xy = np.array(
+            [
+                [308.8, 729.8],
+                [382.2, 728.1],
+                [636.7, 728.6],
+                [265.8, 721.3],
+                [545.7, 719.0],
+                [435.2, 710.9],
+                [412.7, 695.0],
+                [353.2, 676.5],
+                [311.3, 669.4],
+                [609.4, 668.5],
+                [402.9, 655.2],
+                [617.1, 657.4],
+                [532.5, 644.5],
+                [500.0, 628.4],
+                [511.9, 610.7],
+                [458.9, 606.5],
+                [491.5, 601.6],
+                [341.4, 590.8],
+                [610.5, 596.3],
+                [310.1, 571.8],
+                [547.1, 581.5],
+                [426.2, 571.3],
+                [341.4, 564.9],
+                [618.7, 562.1],
+                [354.1, 535.1],
+                [518.3, 519.0],
+                [336.2, 510.1],
+                [385.6, 508.5],
+                [604.6, 504.9],
+                [438.6, 496.1],
+                [366.7, 486.9],
+                [270.7, 481.4],
+                [387.5, 479.1],
+                [328.0, 592.9],
+                [356.6, 471.9],
+                [574.5, 423.7],
+                [350.5, 423.7],
+                [546.2, 418.8],
+                [265.3, 407.4],
+                [375.3, 397.0],
+                [515.6, 392.1],
+                [467.1, 385.3],
+                [516.9, 348.7],
+                [274.0, 346.6],
+                [412.6, 346.4],
+                [314.9, 319.6],
+                [507.5, 313.9],
+                [451.3, 295.4],
+                [427.3, 289.9],
+                [277.5, 278.7],
+                [482.0, 277.3],
+                [250.0, 276.1],
+                [535.6, 272.7],
+                [390.6, 268.6],
+                [597.7, 266.2],
+                [351.5, 258.4],
+                [375.0, 258.7],
+                [498.3, 251.6],
+                [352.8, 364.1],
+            ]
+        )
+        mag = np.array(
+            [
+                0.127, 0.076, 1.758, 0.070, 0.173, 0.139, 0.116, 0.025,
+                0.031, 0.034, 0.023, 0.217, 0.348, 0.043, 0.039, 0.075,
+                0.084, 0.024, 0.043, 0.050, 5.997, 0.161, 0.086, 0.631,
+                0.019, 0.050, 0.016, 0.057, 0.523, 0.218, 0.068, 0.041,
+                0.266, 0.061, 0.032, 1.606, 0.119, 0.034, 0.072, 0.006,
+                0.024, 0.031, 0.035, 0.059, 0.038, 0.052, 0.006, 0.025,
+                0.150, 0.049, 0.070, 8.332, 0.066, 0.063, 0.171, 0.088,
+                0.042, 0.066, 0.108,
+            ]
+        )
+        # The old median read 0.523 px here and failed the transform.
+        assert _local_median_residual(xy, mag) < 0.48
+
+    def test_contiguous_cluster_without_clean_interior_still_detected(
+        self,
+    ):
+        """A tight cluster of bad anchors with no clean anchor inside
+        its extent still trips - the veto only fires on interleaved
+        clean anchors."""
+        xy = np.array(
+            [
+                [500.0, 500.0],
+                [520.0, 505.0],
+                [510.0, 522.0],
+                [532.0, 515.0],
+                [516.0, 490.0],
+                [100.0, 100.0],
+                [200.0, 100.0],
+                [100.0, 200.0],
+                [900.0, 900.0],
+                [800.0, 900.0],
+                [900.0, 800.0],
+            ]
+        )
+        mag = np.array(
+            [1.2, 1.1, 1.3, 1.0, 0.9, 0.05, 0.05, 0.04, 0.06, 0.05, 0.05]
+        )
+        assert _local_median_residual(xy, mag) > 0.5
+
 
 class TestDropDetectionsNearTargets:
     """The transient itself must not be an alignment anchor."""
