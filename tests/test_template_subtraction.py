@@ -25,7 +25,12 @@ if str(ROOT) not in sys.path:
 from astropy.io import fits
 
 import autophot.subtraction.templates as templates_mod
-from autophot.subtraction.templates import _zogy_subtract, _pad_psf_to_image, Templates
+from autophot.subtraction.templates import (
+    _zogy_subtract,
+    _pad_psf_to_image,
+    _direct_diff_significance,
+    Templates,
+)
 
 
 def _gauss_psf(sigma: float, size: int = 31) -> np.ndarray:
@@ -695,6 +700,155 @@ class TestZogySubtraction:
         # transient flux (1000).
         assert np.nanmax(np.abs(D[0:10, 0:10])) < 50.0
 
+    def test_scorr_blank_sky_unit_variance(self):
+        """Noise-only inputs: interior Scorr must be ~N(0, 1)."""
+        rng = np.random.default_rng(31)
+        psf = _gauss_psf(2.0)
+        sci = rng.normal(0.0, 1.0, SHAPE)
+        ref = rng.normal(0.0, 1.0, SHAPE)
+        Pn = _pad_psf_to_image(psf, SHAPE)
+        _, _, Scorr, _ = _zogy_subtract(
+            sci, ref, Pn, Pn, sn=1.0, sr=1.0,
+        )
+        interior = Scorr[16:-16, 16:-16]
+        assert np.isfinite(interior).all()
+        std = float(np.nanstd(interior))
+        assert 0.7 < std < 1.3
+
+    def test_astrometric_noise_suppresses_misregistration_dipole(self):
+        """ZOGY Eqs. 30-33 regression guard: the astrometric variance is
+        the coherent-shift model sigma_ast^2*|grad S_N|^2 evaluated on
+        the filtered score components.  A sub-pixel-misregistered bright
+        star leaves a dipole the term must pull below detection
+        threshold; the earlier incoherent form
+        (sigma_ast^2*|grad I|^2 folded through the kernel convolution)
+        under-weights it by the kernel's effective area and leaves the
+        dipole at ~6+ sigma."""
+        from scipy.ndimage import shift as _ndi_shift
+
+        rng = np.random.default_rng(17)
+        psf = _gauss_psf(1.5)
+        star = np.zeros(SHAPE)
+        star[64 - 15 : 64 + 16, 64 - 15 : 64 + 16] = 30000.0 * psf
+        sci = star + rng.normal(0.0, 1.0, SHAPE)
+        ref = _ndi_shift(star, (0.15, 0.0), order=3) + rng.normal(
+            0.0, 1.0, SHAPE
+        )
+        Pn = _pad_psf_to_image(psf, SHAPE)
+
+        _, _, scorr_noast, _ = _zogy_subtract(
+            sci, ref, Pn, Pn, sn=1.0, sr=1.0, gain_n=8.0, gain_r=8.0,
+        )
+        _, _, scorr_ast, _ = _zogy_subtract(
+            sci, ref, Pn, Pn, sn=1.0, sr=1.0, gain_n=8.0, gain_r=8.0,
+            sigma_ast_x=0.15, sigma_ast_y=0.15,
+        )
+        peak_noast = float(np.nanmax(np.abs(scorr_noast[16:-16, 16:-16])))
+        peak_ast = float(np.nanmax(np.abs(scorr_ast[16:-16, 16:-16])))
+        assert peak_noast > 6.0  # the test must exercise the term
+        assert peak_ast < 4.0
+        assert peak_ast < 0.6 * peak_noast
+
+    def test_noise_map_requires_finite_nonnegative_values(self):
+        """Non-finite or negative entries in a supplied noise map must
+        raise, not silently poison the whole Scorr map."""
+        rng = np.random.default_rng(19)
+        psf = _gauss_psf(2.0)
+        sci = rng.normal(0.0, 1.0, SHAPE)
+        ref = rng.normal(0.0, 1.0, SHAPE)
+        Pn = _pad_psf_to_image(psf, SHAPE)
+
+        bad_n = np.ones(SHAPE)
+        bad_n[40, 40] = np.nan
+        with pytest.raises(ValueError, match="science noise map"):
+            _zogy_subtract(sci, ref, Pn, Pn, sn=1.0, sr=1.0, sn_map=bad_n)
+        bad_n[40, 40] = -2.0
+        with pytest.raises(ValueError, match="science noise map"):
+            _zogy_subtract(sci, ref, Pn, Pn, sn=1.0, sr=1.0, sn_map=bad_n)
+
+        bad_r = np.ones(SHAPE)
+        bad_r[50, 50] = np.inf
+        with pytest.raises(ValueError, match="reference noise map"):
+            _zogy_subtract(sci, ref, Pn, Pn, sn=1.0, sr=1.0, sr_map=bad_r)
+
+        wrong_shape = np.ones((64, 64))
+        with pytest.raises(ValueError, match="shape"):
+            _zogy_subtract(
+                sci, ref, Pn, Pn, sn=1.0, sr=1.0, sn_map=wrong_shape
+            )
+
+
+class TestDirectDiffSignificance:
+    """Per-pixel D/sqrt(V_D) significance for the kernel-convolution
+    backends (SFFT/HOTPANTS): measured blank-sky floor, propagated
+    source-Poisson terms, and the coherent sigma_ast^2*|grad sci|^2
+    misregistration term (the mf_map convention)."""
+
+    def test_blank_sky_unit_significance(self):
+        rng = np.random.default_rng(41)
+        sci = rng.normal(0.0, 1.0, SHAPE)
+        tpl = rng.normal(0.0, 1.0, SHAPE)
+        diff = sci - 1.2 * tpl  # kernel-convolved side noise folded in
+        scorr, sig = _direct_diff_significance(
+            diff, sci, tpl, 1.0, 1.0, 1.0, 1.0, convd_side="REF"
+        )
+        interior = scorr[16:-16, 16:-16]
+        assert np.isfinite(interior).all()
+        assert sig == pytest.approx(np.std(diff), rel=0.15)
+        std = float(np.nanstd(interior))
+        assert 0.7 < std < 1.3
+
+    def test_transient_significance(self):
+        rng = np.random.default_rng(43)
+        psf = _gauss_psf(2.0)
+        sci = _make_image(rng, SHAPE, psf, COMMON + [TRANSIENT], 1.0)
+        tpl = _make_image(rng, SHAPE, psf, COMMON, 1.0)
+        diff = sci - tpl
+        scorr, _ = _direct_diff_significance(
+            diff, sci, tpl, 1.0, 1.0, 1.0, 1.0, convd_side="REF"
+        )
+        x, y, f = TRANSIENT
+        assert scorr[y, x] > 4.0
+
+    def test_astrometric_term_suppresses_dipole(self):
+        from scipy.ndimage import shift as _ndi_shift
+
+        rng = np.random.default_rng(47)
+        psf = _gauss_psf(1.5)
+        star = np.zeros(SHAPE)
+        star[64 - 15 : 64 + 16, 64 - 15 : 64 + 16] = 30000.0 * psf
+        sci = star + rng.normal(0.0, 1.0, SHAPE)
+        tpl = _ndi_shift(star, (0.15, 0.0), order=3) + rng.normal(
+            0.0, 1.0, SHAPE
+        )
+        diff = sci - tpl
+        scorr_no, _ = _direct_diff_significance(
+            diff, sci, tpl, 1.0, 1.0, 8.0, 8.0, convd_side="REF"
+        )
+        scorr_as, _ = _direct_diff_significance(
+            diff, sci, tpl, 1.0, 1.0, 8.0, 8.0, convd_side="REF",
+            sigma_ast_x=0.15, sigma_ast_y=0.15,
+        )
+        peak_no = float(np.nanmax(np.abs(scorr_no[16:-16, 16:-16])))
+        peak_as = float(np.nanmax(np.abs(scorr_as[16:-16, 16:-16])))
+        assert peak_no > 5.0
+        assert peak_as < 0.8 * peak_no
+
+    def test_convd_sci_branch_and_mask(self):
+        rng = np.random.default_rng(53)
+        sci = rng.normal(0.0, 1.0, SHAPE)
+        tpl = rng.normal(0.0, 1.0, SHAPE)
+        diff = sci - tpl
+        mask = np.zeros(SHAPE, bool)
+        mask[0:8, :] = True
+        scorr, _ = _direct_diff_significance(
+            diff, sci, tpl, 1.0, 1.0, 1.0, 1.0,
+            convd_side="SCI", flux_scale=1.1,
+            invalid_mask=mask,
+        )
+        assert np.isnan(scorr[0:8, :]).all()
+        assert np.isfinite(scorr[16:-16, 16:-16]).all()
+
 
 class TestSubtractZogyWrapper:
     """End-to-end coverage of Templates._subtract_zogy: config plumbing,
@@ -988,7 +1142,8 @@ class TestSubtractZogyWrapper:
         A saturated spike inside the masked footprint carries non-linear
         flux that would otherwise print as a huge residual (and ring into
         neighbouring pixels); filling it like a NaN region keeps the diff
-        clean while the caller re-imposes the mask on the output file.
+        clean, and the footprint itself is masked with NaN on write so
+        synthetic fill is never shipped in the product.
         """
         sci_f, ref_f, diff_f, psf_n_f, psf_r_f = self._inputs(tmp_path)
         with fits.open(sci_f) as hdul:
@@ -1005,13 +1160,12 @@ class TestSubtractZogyWrapper:
         )
         assert res == "done"
         data = fits.getdata(diff_f)
-        # The masked blob must not leak flux into the diff: the fill
-        # produces ~(med_sci - med_ref) inside the footprint, and the
-        # pixels just outside it must not carry a spike's wings/ringing.
-        inner = np.nanmax(np.abs(data[93:107, 93:107]))
+        # The masked blob must not leak flux into the diff: the fill is
+        # masked with NaN inside the footprint on write, and the pixels
+        # just outside it must not carry a spike's wings/ringing.
+        assert np.isnan(data[93:107, 93:107]).all()
         ring = data[88:112, 88:112].copy()
         ring[5:19, 5:19] = np.nan  # exclude the masked block itself
-        assert inner < 5.0
         assert np.nanmax(np.abs(ring)) < 20.0
 
         # Without the mask the same blob dominates the difference.
@@ -2957,6 +3111,24 @@ class TestSfftEndToEnd:
             xi, yi = int(round(x)), int(round(y))
             res.append(np.nanmax(np.abs(diff[yi - 2 : yi + 3, xi - 2 : xi + 3])))
         assert np.median(res) < 8.0 * np.nanstd(diff[160:178, 200:238])
+        # A real solution FITS must realise a finite, positive-sum kernel
+        # spec on the diff's own pixel grid.
+        solpath = hdr.get("SOLPATH")
+        if solpath and os.path.isfile(str(solpath)):
+            from autophot.subtraction.significance import (
+                _load_sfft_matching_kernel,
+            )
+
+            _spec, _note = _load_sfft_matching_kernel(solpath, diff.shape)
+            assert _spec is not None, _note
+            _kerns = (
+                [_spec]
+                if isinstance(_spec, np.ndarray)
+                else [_t[-1] for _t in _spec]
+            )
+            for _k in _kerns:
+                assert np.isfinite(_k).all()
+                assert float(np.sum(_k)) > 0
         return hdr
 
     @pytest.mark.slow
