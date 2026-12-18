@@ -145,6 +145,7 @@ from ..photometry.aperture import (
     Aperture,
     exposure_seconds_from_header,
     gain_e_per_adu_from_header,
+    resolve_exposure_time_seconds,
     resolve_gain_e_per_adu,
 )
 from .background import BackgroundSubtractor
@@ -238,6 +239,11 @@ from ..analysis.target_verification import (
     run_target_verification,
 )
 from ..photometry.psf import PSF, _psf_mask_distances
+from ..subtraction.significance import (
+    fitted_psf_adu,
+    photometric_bkg_error,
+    residual_reweighted_error,
+)
 from ..subtraction.templates import Templates
 from ..subtraction import run_IDC
 from ..subtraction.run_sex import SExtractorWrapper
@@ -985,6 +991,44 @@ def _sources_far_from_positions(xy, banned_xy, radius):
     return keep
 
 
+def _record_failed_subtraction(input_yaml, attempt):
+    """Persist attempted-subtraction provenance when no product survives.
+
+    ``Templates.subtract()`` keeps a ``subtraction_attempt`` ledger that is
+    enriched as far as the run gets: the backend actually tried and the
+    difference-image QC verdict.  When the product is discarded (QC fail,
+    invalid/empty difference image, backend exception) the pipeline falls
+    back to science-image photometry, and the epoch row would otherwise
+    read identically to one where subtraction was never requested.  Writing
+    the ledger into ``input_yaml`` lets the ``sub_backend`` /
+    ``diff_quality`` columns report "attempted, failed", and
+    ``diff_quality`` feeds the ALIGNMENT_POOR quality flag.
+
+    ``attempt`` is None when ``subtract()`` never ran (subtraction off,
+    missing template, self-subtraction skip): the columns then stay empty
+    and the epoch correctly reads as a non-subtraction product.
+    """
+    if not isinstance(attempt, dict) or not attempt:
+        return
+    _subalgo = str(attempt.get("subalgo") or "").strip()
+    if _subalgo:
+        input_yaml["_sub_backend"] = _subalgo
+    _dq = str(attempt.get("diffqual") or "").strip().lower()
+    if _dq not in ("fail", "unknown"):
+        # Discarded products are failures for the delivered row even when
+        # a preliminary QC class said otherwise (e.g. the post-QC
+        # all-zero check).
+        _dq = "fail"
+    input_yaml["_sub_diffqual"] = _dq
+    for _ak, _col in (
+        ("fscalsrc", "_sub_fscalsrc"),
+        ("aligvsrc", "_sub_aligvsrc"),
+    ):
+        _v = str(attempt.get(_ak) or "").strip()
+        if _v:
+            input_yaml[_col] = _v
+
+
 def _header_numeric_value(cfg_value, header):
     """
     Resolve a telescope.yml keyword entry to a numeric value, or None.
@@ -1025,6 +1069,24 @@ def _analytic_fallback_fwhm(value) -> Optional[float]:
     except (TypeError, ValueError):
         return None
     return v if np.isfinite(v) and v > 0 else None
+
+
+def _analytic_fallback_components(phot_cfg, fwhm, n_cutouts):
+    """Override the component count only for sparse, undersampled photometry."""
+    if (
+        phot_cfg.get("psf_sparse_single_moffat", False)
+        and 3 <= n_cutouts <= 5
+        and n_cutouts < int(phot_cfg.get("psf_empirical_min_stars", 6))
+        and fwhm <= float(phot_cfg.get("undersampled_fwhm_threshold", 2.5))
+    ):
+        logging.info(
+            "Sparse analytic fallback: fitting one Moffat to %d cutouts "
+            "at FWHM=%.2f px.",
+            n_cutouts,
+            fwhm,
+        )
+        return 1
+    return None
 
 
 def _analytic_star_cutouts(image, sources, cutout_n, mask=None):
@@ -7392,6 +7454,9 @@ def run_photometry():
                         _an_cutout,
                         _an_beta,
                         stars=_an_stars if _an_stars else None,
+                        max_components=_analytic_fallback_components(
+                            phot_cfg, _an_fwhm, len(_an_stars)
+                        ),
                         phot_cfg=phot_cfg,
                         gain=_an_gain,
                     )
@@ -8100,6 +8165,10 @@ def run_photometry():
         # Propagated V_D from the same handoff - the Scorr denominator,
         # used to weight the difference-image photometry error model.
         _diff_variance = None
+        # Attempt ledger from the same handoff - records which backend
+        # was tried and its QC verdict when subtraction produced no
+        # usable product; None when subtract() never ran.
+        _sub_attempt = None
 
         _sub_method = (
             str(input_yaml["template_subtraction"].get("method", "sfft") or "sfft")
@@ -8121,9 +8190,10 @@ def run_photometry():
             # only names a member of the set for logging; subtract()
             # rediscovers the full set via get_template_set().
             begin_stage("Difference image (template subtraction)")
+            _subtractor = Templates(input_yaml=input_yaml)
             try:
                 fpath, subtraction_mask, masked_centers, kernel_half_width = (
-                    Templates(input_yaml=input_yaml).subtract(
+                    _subtractor.subtract(
                         scienceFpath=fpath,
                         templateFpath=templateFpath,
                         method="lutra",
@@ -8143,6 +8213,7 @@ def run_photometry():
                     PreformSubtraction = False
                 else:
                     PreformSubtraction = True
+            _sub_attempt = getattr(_subtractor, "subtraction_attempt", None)
             # Same null-difference sanity check as the aligned backends.
             image = get_image(fpath)
             if not np.any(image) or not np.any(np.isfinite(image)):
@@ -12035,6 +12106,9 @@ def run_photometry():
                     _diff_variance = getattr(
                         _subtractor, "diff_variance", None
                     )
+                    _sub_attempt = getattr(
+                        _subtractor, "subtraction_attempt", None
+                    )
                     _subtractor = None
                 if fpath is None:
                     logging.warning(
@@ -12264,6 +12338,14 @@ def run_photometry():
             except Exception as e:
                 log_exception(e)
                 PreformSubtraction = False
+                # The engine may have raised after subtract() recorded an
+                # attempt; keep the ledger so the failure still reports
+                # which backend was tried.  _subtractor only exists if the
+                # exception came after construction.
+                if _sub_attempt is None:
+                    _sub_attempt = getattr(
+                        locals().get("_subtractor"), "subtraction_attempt", None
+                    )
 
             # fpath now refers to the difference image written by subtract().
             image = get_image(fpath)
@@ -12284,6 +12366,13 @@ def run_photometry():
 
             # Difference image is written by subtract() with NaN masking only
             # (no background zeroing).  Do not re-subtract here.
+
+        if not PreformSubtraction:
+            # A subtraction attempt that produced no usable product must
+            # not read identically to one never run: record which backend
+            # was tried and that its product was rejected.  No-op when
+            # subtract() never ran.
+            _record_failed_subtraction(input_yaml, _sub_attempt)
 
         header = get_header(fpath)
 
@@ -13087,6 +13176,7 @@ def run_photometry():
                                         import matplotlib.pyplot as plt
                                         from astropy.visualization import ZScaleInterval
 
+                                        from ..core.functions import fit_to_pagewidth
                                         from ..core.plotting_utils import (
                                             apply_autophot_mplstyle,
                                             get_plot_color,
@@ -13101,7 +13191,7 @@ def run_photometry():
                                         _cmap_v = _cmap_v.with_extremes(bad="none")
 
                                         _fig, _axes = plt.subplots(
-                                            1, 3, figsize=(15, 5)
+                                            1, 3, figsize=fit_to_pagewidth(15, 5)
                                         )
                                         _fig.suptitle(
                                             f"PSF Convolution - gridded ePSF cell {_ic} "
@@ -13313,6 +13403,7 @@ def run_photometry():
                                     import matplotlib.pyplot as plt
                                     from astropy.visualization import ZScaleInterval
 
+                                    from ..core.functions import fit_to_pagewidth
                                     from ..core.plotting_utils import (
                                         apply_autophot_mplstyle,
                                         get_plot_color,
@@ -13326,7 +13417,7 @@ def run_photometry():
                                     _cmap_v = plt.get_cmap(get_plot_color("image_cmap_alt")).copy()
                                     _cmap_v = _cmap_v.with_extremes(bad="none")
 
-                                    _fig, _axes = plt.subplots(1, 3, figsize=(15, 5))
+                                    _fig, _axes = plt.subplots(1, 3, figsize=fit_to_pagewidth(15, 5))
                                     _fig.suptitle(
                                         f"PSF Convolution (ForceConv=SCI, KerHW={_kerhw}, order={_kerorder})\n"
                                         f"{base_filename}",
@@ -13722,6 +13813,7 @@ def run_photometry():
                             import matplotlib.pyplot as plt
                             from astropy.visualization import ZScaleInterval
 
+                            from ..core.functions import fit_to_pagewidth
                             from ..core.plotting_utils import (
                                 apply_autophot_mplstyle,
                                 get_plot_color,
@@ -13735,7 +13827,7 @@ def run_photometry():
                             _cmap_vr = plt.get_cmap(get_plot_color("image_cmap_alt")).copy()
                             _cmap_vr = _cmap_vr.with_extremes(bad="none")
 
-                            _fig_r, _axes_r = plt.subplots(1, 3, figsize=(15, 5))
+                            _fig_r, _axes_r = plt.subplots(1, 3, figsize=fit_to_pagewidth(15, 5))
                             _fig_r.suptitle(
                                 f"PSF Re-convolution at target ({target_x_pix:.1f}, {target_y_pix:.1f})\n"
                                 f"ForceConv=SCI, KerHW={_kerhw_re}, order={_kerorder_re} | {base_filename}",
@@ -14499,6 +14591,7 @@ def run_photometry():
         # unchanged.
         phot_rms_for_target = background_rms_for_target
         _vd_corr = None
+        _vd_target = None
         if (
             PreformSubtraction
             and _diff_variance is not None
@@ -14519,58 +14612,51 @@ def run_photometry():
             and bool(phot_cfg.get("use_scorr_variance_weights", True))
         ):
             try:
-                from ..subtraction.significance import photometric_bkg_error
-
-                _vd = _vd_corr
-                _pe_full = photometric_bkg_error(
-                    _vd, image, resolve_gain_e_per_adu(None, input_yaml)
-                )
-                _pe_tgt = _pe_full
+                # Select the raw propagated variance in the target
+                # geometry - no abs(): a negative/NaN V_D must stay
+                # invalid until the _bad_v merge below, not turn into a
+                # positive error bar.
+                _vd_t = _vd_corr
                 if target_cutout is not None:
-                    _pe_tgt = None
-                    _pe_res = getDetectionLimits.get_cutout(image=_pe_full)
-                    if _pe_res is not None:
-                        _pe_c = np.abs(np.asarray(_pe_res[0], dtype=float))
-                        if np.shape(_pe_c) == np.shape(target_cutout):
-                            _pe_tgt = _pe_c
-                    if _pe_tgt is None and local_cutout_box is not None:
+                    _vd_t = None
+                    _vd_res = getDetectionLimits.get_cutout(image=_vd_corr)
+                    if _vd_res is not None:
+                        _vd_c = np.asarray(_vd_res[0], dtype=float)
+                        if np.shape(_vd_c) == np.shape(target_cutout):
+                            _vd_t = _vd_c
+                    if _vd_t is None and local_cutout_box is not None:
                         # Cutout may have come from the direct-slice
                         # fallback (get_cutout geometry differs).
                         _y0v, _y1v, _x0v, _x1v = [
                             int(v) for v in local_cutout_box
                         ]
-                        _pe_c = np.abs(
-                            np.asarray(
-                                _pe_full[_y0v:_y1v, _x0v:_x1v], dtype=float
-                            )
+                        _vd_c = np.asarray(
+                            _vd_corr[_y0v:_y1v, _x0v:_x1v], dtype=float
                         )
-                        if np.shape(_pe_c) == np.shape(target_cutout):
-                            _pe_tgt = _pe_c
-                if _pe_tgt is None or np.shape(_pe_tgt) != np.shape(
+                        if np.shape(_vd_c) == np.shape(target_cutout):
+                            _vd_t = _vd_c
+                if _vd_t is None or np.shape(_vd_t) != np.shape(
                     image_for_target
                 ):
                     logging.warning(
-                        "Scorr-variance photometry weights: error map %s "
-                        "incompatible with target image %s; using "
+                        "Scorr-variance photometry weights: variance map "
+                        "%s incompatible with target image %s; using "
                         "background_rms.",
-                        np.shape(_pe_tgt)
-                        if _pe_tgt is not None
+                        np.shape(_vd_t)
+                        if _vd_t is not None
                         else None,
                         np.shape(image_for_target),
                     )
+                    _target_phot_flags.append("scorr_variance_failed")
                 else:
-                    phot_rms_for_target = _pe_tgt
-                    logging.info(
-                        "Photometry error model: propagated V_D "
-                        "(Scorr denominator) weighting the target fits."
-                    )
+                    _vd_target = _vd_t
             except Exception as _pe_e:
                 logging.warning(
                     "Scorr-variance photometry weights failed (%s); "
                     "using background_rms.",
                     _pe_e,
                 )
-                phot_rms_for_target = background_rms_for_target
+                _target_phot_flags.append("scorr_variance_failed")
 
         # Source footprints (host galaxy, neighbours) also belong in the
         # target mask: smooth residual light is not caught by the annulus
@@ -15142,6 +15228,37 @@ def run_photometry():
                 "; ".join(_sub_resid_flags),
             )
 
+        # Convert the selected V_D to the fitters' equivalent background
+        # RMS only after every mask merge and the GALFIT replacement, so
+        # pixels with non-finite or non-positive propagated variance end
+        # up inside mask_for_target (the fitter's own error path cannot
+        # represent them).
+        if _vd_target is not None:
+            _bad_v = ~np.isfinite(_vd_target) | (_vd_target <= 0)
+            if np.all(_bad_v):
+                logging.warning(
+                    "No usable target variance; using background RMS."
+                )
+                _target_phot_flags.append("scorr_variance_failed")
+                _vd_target = None
+            else:
+                if np.any(_bad_v):
+                    mask_for_target = (
+                        _bad_v
+                        if mask_for_target is None
+                        else np.logical_or(mask_for_target, _bad_v)
+                    )
+                phot_rms_for_target = photometric_bkg_error(
+                    _vd_target,
+                    image_for_target,
+                    resolve_gain_e_per_adu(None, input_yaml),
+                )
+                getDetectionLimits.target_uses_scorr_variance = True
+                logging.info(
+                    "Photometry error model: propagated V_D (Scorr "
+                    "denominator) weighting the target fits."
+                )
+
         # Centroid-refinement box: ~1xFWHM, forced odd for a central pixel.
         boxsize = int(np.ceil(ImageFWHM))
         if boxsize % 2 == 0:
@@ -15607,29 +15724,146 @@ def run_photometry():
                 mf_map_resel_area = 1.0
                 mf_map_factor = None
 
-            TargetPosition = PSF(
-                image=image_for_target,
-                input_yaml=input_yaml,
-                header=header,
-            ).fit(
-                epsf_model=_epsf_for_target,
-                sources=TargetPosition,
-                plotTarget=True,
-                forcePhotometry=perform_ForcePhotometry,
-                is_target_fit=True,
-                background_rms=phot_rms_for_target,
-                inverted_image=inverted_image,
-                mask=mask_for_target,
-                null_image=image,
-                null_background_rms=background_rms,
-                null_mask=hardware_defects_mask,
-                null_offset=(cutout_x0, cutout_y0),
-                null_exclude_xy=_null_excl,
-                mf_snr_map=mf_snr_map,
-                mf_map_offset=(cutout_x0, cutout_y0),
-                mf_map_edge=mf_map_edge,
-                mf_map_resel_area=mf_map_resel_area,
+            # Residual reweighting: when the propagated V_D feeds the
+            # fit errors, a subtraction-corrupted transient site
+            # (dipoles, edge residuals) shows up as model residuals
+            # inconsistent with that variance.  Deweight those pixels
+            # and refit to reduce their influence on the centroid and flux.
+            _rw_iters = (
+                max(
+                    0,
+                    int(
+                        phot_cfg.get("scorr_residual_reweight_iters", 1)
+                        or 0
+                    ),
+                )
+                if _vd_target is not None
+                else 0
             )
+            _tgt_fit_err = phot_rms_for_target
+            _tgt_fit_sources = TargetPosition
+            _rew_npx = 0
+            _vd_fit = None
+            for _rw_i in range(_rw_iters + 1):
+                TargetPosition = PSF(
+                    image=image_for_target,
+                    input_yaml=input_yaml,
+                    header=header,
+                ).fit(
+                    epsf_model=_epsf_for_target,
+                    sources=_tgt_fit_sources,
+                    plotTarget=True,
+                    forcePhotometry=perform_ForcePhotometry,
+                    is_target_fit=True,
+                    background_rms=_tgt_fit_err,
+                    inverted_image=inverted_image,
+                    mask=mask_for_target,
+                    null_image=image,
+                    null_background_rms=background_rms,
+                    null_mask=hardware_defects_mask,
+                    null_offset=(cutout_x0, cutout_y0),
+                    null_exclude_xy=_null_excl,
+                    mf_snr_map=mf_snr_map,
+                    mf_map_offset=(cutout_x0, cutout_y0),
+                    mf_map_edge=mf_map_edge,
+                    mf_map_resel_area=mf_map_resel_area,
+                )
+                if (
+                    _rw_i >= _rw_iters
+                    or TargetPosition is None
+                    or len(TargetPosition) == 0
+                ):
+                    break
+                try:
+                    _fx = float(TargetPosition["x_fit"].iloc[0])
+                    _fy = float(TargetPosition["y_fit"].iloc[0])
+                    _ff = (
+                        float(TargetPosition["flux_PSF"].iloc[0])
+                        if "flux_PSF" in TargetPosition.columns
+                        else np.nan
+                    )
+                    if not (
+                        np.isfinite(_fx)
+                        and np.isfinite(_fy)
+                        and np.isfinite(_ff)
+                    ):
+                        break
+
+                    if _vd_fit is None:
+                        # The fit's own effective variance: the supplied
+                        # map plus the source-Poisson term
+                        # calc_total_error re-adds (= V_D when the Scorr
+                        # weighting supplied it).
+                        _vd_gain = resolve_gain_e_per_adu(
+                            None, input_yaml
+                        )
+                        _vd_fit = np.asarray(
+                            _tgt_fit_err, dtype=float
+                        ) ** 2 + np.clip(
+                            np.asarray(image_for_target, dtype=float),
+                            0.0,
+                            None,
+                        ) / _vd_gain
+                    # Convert fitted rates to the same ADU scale as the
+                    # difference image.
+                    _mod = fitted_psf_adu(
+                        _epsf_for_target,
+                        TargetPosition,
+                        image_for_target.shape,
+                        exposure_time=resolve_exposure_time_seconds(
+                            None, input_yaml
+                        ),
+                        gain=_vd_gain,
+                    )
+                    _rw = residual_reweighted_error(
+                        _vd_fit,
+                        image_for_target,
+                        _mod,
+                        (_fx, _fy),
+                        float(
+                            phot_cfg.get(
+                                "scorr_residual_reweight_radius_fwhm",
+                                2.5,
+                            )
+                        )
+                        * float(ImageFWHM),
+                        mask=mask_for_target,
+                        gain=_vd_gain,
+                        z_soft=float(
+                            phot_cfg.get(
+                                "scorr_residual_reweight_zsoft", 3.0
+                            )
+                        ),
+                        z_hard=float(
+                            phot_cfg.get(
+                                "scorr_residual_reweight_zhard", 9.0
+                            )
+                        ),
+                        infl_cap=float(
+                            phot_cfg.get(
+                                "scorr_residual_reweight_cap", 64.0
+                            )
+                        ),
+                    )
+                    if _rw is None or _rw[0] is None:
+                        break
+                    _tgt_fit_err, _rew_npx, _rw_zmax = _rw
+                    logging.info(
+                        "Scorr residual reweight pass %d: %d px "
+                        "deweighted at the target site (max|z|=%.1f); "
+                        "refitting.",
+                        _rw_i + 1,
+                        _rew_npx,
+                        _rw_zmax,
+                    )
+                except Exception as _rw_e:
+                    logging.warning(
+                        "Scorr residual reweight failed: %s", _rw_e
+                    )
+                    _target_phot_flags.append("scorr_resid_failed")
+                    break
+            if _rew_npx:
+                _target_phot_flags.append("scorr_resid_reweighted")
 
         # If we used a cutout for the target fit, shift results back to full-image pixels
         # so downstream logging/output stays consistent.  Shift ALL rows (the
@@ -17925,8 +18159,8 @@ def run_photometry():
                 _uncal_nsrc = int(getattr(_uncal_res, "n_sources", 0) or 0)
                 _uncal_zstd = float(getattr(_uncal_res, "z_mad_std", np.nan))
                 _uncal_min = int(_lim_cfg_uncal.get("uncal_min_sources", 30))
-                _uncal_clip = _lim_cfg_uncal.get("uncal_factor_clip", [0.5, 2.0])
-                _clip_lo, _clip_hi = float(_uncal_clip[0]), float(_uncal_clip[1])
+                _uncal_clip = getDetectionLimits.uncertainty_factor_clip
+                _clip_lo, _clip_hi = _uncal_clip
                 # Shrinking errors (factor < 1) is only safe when the
                 # post-scaling 2-sigma coverage stays acceptable: a uniform
                 # error overestimate shrinks cleanly, but a compressed-core /
@@ -18374,7 +18608,7 @@ def run_photometry():
             output["detection_unvalidated"] = bool(
                 _det_reason.get("detection_unvalidated", False)
             )
-            output["detection_gate_version"] = "mfscan1"
+            output["detection_gate_version"] = "mfscan2"
             output["detection_limit"] = float(detection_limit)
             best_snr = float(output.get("snr", np.nan))
             det_thresh = float(detection_limit)
@@ -18462,7 +18696,7 @@ def run_photometry():
             output["is_detection"] = False
             output["detection_reason"] = "evaluation_failed"
             output["detection_unvalidated"] = False
-            output["detection_gate_version"] = "mfscan1"
+            output["detection_gate_version"] = "mfscan2"
             output["detection_limit"] = float(detection_limit)
 
         try:
