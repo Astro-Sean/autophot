@@ -234,7 +234,6 @@ class Plot:
         masked_source_centers=None,
         kernel_half_width=None,
         diff_decorrelated=None,
-        mf_snr_map=None,
         additional_locations=None,
     ):
         """
@@ -256,13 +255,9 @@ class Plot:
         target_ra (float or None): Target RA in degrees for marking on weight maps.
         target_dec (float or None): Target Dec in degrees for marking on weight maps.
         masked_source_centers (list or None): List of (x, y) tuples for masked point source centers to mark with red 'x'.
-        diff_decorrelated (ndarray or None): Decorrelated difference image for additional panel (SFFT v1.5.0+). 
-                                              If provided, main diff is non-decorrelated (for photometry), 
+        diff_decorrelated (ndarray or None): Decorrelated difference image for additional panel (SFFT v1.5.0+).
+                                              If provided, main diff is non-decorrelated (for photometry),
                                               diff_decorrelated is decorrelated (for detection).
-        mf_snr_map (ndarray or None): Matched-filter significance map (mfsig_*.fits product,
-                                              the backend-agnostic S_corr equivalent) for an additional
-                                              diverging-colormap panel showing where significance
-                                              concentrates.
         additional_locations (list or None): Additional full-frame ``(x, y)``
             transient positions to mark and keep inside the target inset.
         """
@@ -294,9 +289,6 @@ class Plot:
             if diff_decorrelated is not None:
                 images["Decorrelated (Detection)"] = diff_decorrelated
 
-            if mf_snr_map is not None:
-                images["MF significance"] = mf_snr_map
-
             for key, img_data in images.items():
                 finite_frac = np.sum(np.isfinite(img_data)) / img_data.size * 100
                 logger.debug(
@@ -325,21 +317,6 @@ class Plot:
                     logger.warning("subtraction_check: zscale failed for %s, using min/max: %s", key, e)
                     vmins[key] = np.nanmin(img_data)
                     vmaxs[key] = np.nanmax(img_data)
-
-            # The significance map is a signed statistic: symmetrise the
-            # display limits about zero so the diverging colormap reads
-            # correctly (red = positive residual, blue = negative dip).
-            if "MF significance" in vmins:
-                _sig_lim = float(
-                    np.nanmax(
-                        np.abs(
-                            [vmins["MF significance"], vmaxs["MF significance"]]
-                        )
-                    )
-                )
-                if np.isfinite(_sig_lim) and _sig_lim > 0:
-                    vmins["MF significance"] = -_sig_lim
-                    vmaxs["MF significance"] = _sig_lim
 
             n_images = len(images)
             # Panels use aspect="equal" on the Image dimensions, so size the
@@ -397,13 +374,8 @@ class Plot:
                 logger.debug("subtraction_check: %s shape=%s", title, images[title].shape)
             for i, (ax, title) in enumerate(zip(axes, image_titles)):
                 img_data = images[title]
-                # Grayscale keeps colored markers readable; the significance
-                # panel uses a diverging map (signed statistic).
-                cmap = plt.get_cmap(
-                    "RdBu_r"
-                    if title == "MF significance"
-                    else PLOT_COLORS.get('image_cmap', 'gray')
-                ).copy()
+                # Grayscale keeps colored markers readable.
+                cmap = plt.get_cmap(PLOT_COLORS.get('image_cmap', 'gray')).copy()
                 cmap = cmap.with_extremes(bad="none")
                 ax.imshow(
                     img_data,
@@ -413,7 +385,7 @@ class Plot:
                     vmin=vmins[title],
                     vmax=vmaxs[title],
                 )
-                if title not in ("Difference", "MF significance"):
+                if title != "Difference":
                     overlay_mask_hatch(ax, ~np.isfinite(np.asarray(img_data)))
                 ax.set_xlim(0, ref_width)
                 ax.set_ylim(0, ref_height)
@@ -428,7 +400,7 @@ class Plot:
 
             if _additional_locs.size:
                 for _panel_idx, ax in enumerate(axes):
-                    if _panel_idx == 2 or image_titles[_panel_idx] == "MF significance":
+                    if _panel_idx == 2:
                         continue
                     for ax_x, ax_y in _additional_locs:
                         ax.add_patch(
@@ -498,7 +470,7 @@ class Plot:
                     # Draw all matched sources, even out-of-bounds, so the
                     # full matching result stays visible.
                     for panel_idx, ax in enumerate(axes):
-                        if panel_idx == 2 or image_titles[panel_idx] == "MF significance":
+                        if panel_idx == 2:
                             continue
                         rects = [
                             patches.Rectangle(
@@ -624,7 +596,7 @@ class Plot:
                             )
                         ]
                         for _panel_idx, ax in enumerate(axes):
-                            if _panel_idx == 2 or image_titles[_panel_idx] == "MF significance":
+                            if _panel_idx == 2:
                                 continue
                             ax.add_collection(
                                 LineCollection(
@@ -694,11 +666,7 @@ class Plot:
 
                     inset_pct = float(np.clip(30.0 * zoom_half / inset_size, 30.0, 55.0))
                     ax_inset = inset_axes(ax, width=f"{inset_pct:.0f}%", height=f"{inset_pct:.0f}%", loc=inset_loc)
-                    cmap = plt.get_cmap(
-                        "RdBu_r"
-                        if title == "MF significance"
-                        else PLOT_COLORS.get('image_cmap', 'gray')
-                    ).copy()
+                    cmap = plt.get_cmap(PLOT_COLORS.get('image_cmap', 'gray')).copy()
                     cmap = cmap.with_extremes(bad="none")
                     ax_inset.imshow(
                         img_data,
@@ -708,7 +676,7 @@ class Plot:
                         vmin=vmins[title],
                         vmax=vmaxs[title],
                     )
-                    if i != 2 and title != "MF significance":
+                    if i != 2:
                         overlay_mask_hatch(
                             ax_inset, ~np.isfinite(np.asarray(img_data))
                         )
@@ -790,13 +758,12 @@ class Plot:
                             )
                         )
 
-            # Optional mask overlay. The Difference and MF-significance
-            # panels (and their insets) stay clean; the decorrelated
-            # panel only carries it in the inset.
+            # Optional mask overlay. The Difference panel and its inset stay
+            # clean; the decorrelated panel only carries it in the inset.
             if mask is not None:
                 for i, ax in enumerate(axes):
                     _t = image_titles[i]
-                    if _t in ("Difference", "MF significance"):
+                    if _t == "Difference":
                         continue
                     ax_inset = panel_to_inset.get(i)
                     if ax_inset is not None:
