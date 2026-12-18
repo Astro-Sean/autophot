@@ -379,6 +379,7 @@ class AlignmentVerifier:
         
         try:
             from ..core.plotting_utils import apply_autophot_mplstyle, get_plot_color, get_plot_ext
+            from ..core.functions import fit_to_pagewidth
             apply_autophot_mplstyle()
         except Exception:
             pass
@@ -401,6 +402,7 @@ class AlignmentVerifier:
         wspace, hspace = 0.05, 0.30
         fig_w = 2 * ax_h * aspect * cbar_overhead * (1 + wspace / 2) / (right - left)
         fig_h = 2 * ax_h * (1 + hspace / 2) / (top - bottom)
+        fig_w, fig_h = fit_to_pagewidth(fig_w, fig_h)
         fig, axes = plt.subplots(2, 2, figsize=(fig_w, fig_h))
         fig.subplots_adjust(
             left=left, right=right, top=top, bottom=bottom,
