@@ -9597,6 +9597,8 @@ class ImageDistortionCorrector:
             ):
                 sci_data = sci_hdul[0].data.astype(np.float32)
                 ref_data = ref_hdul[0].data.astype(np.float32)
+                sci_header = sci_hdul[0].header.copy()
+                ref_header = ref_hdul[0].header.copy()
             rebin_scale = 1.0
             if sci_data.size > 5e6:
                 from astropy.nddata import block_reduce
@@ -9637,6 +9639,8 @@ class ImageDistortionCorrector:
             left, right, bottom, top = 0.05, 0.98, 0.10, 0.80
             wspace = 0.05
             if figsize is None:
+                from ..core.functions import fit_to_pagewidth
+
                 fig_w = (
                     (aspect1 + aspect2)
                     * ax_h
@@ -9645,7 +9649,7 @@ class ImageDistortionCorrector:
                     / (right - left)
                 )
                 fig_h = ax_h / (top - bottom)
-                figsize = (fig_w, fig_h)
+                figsize = fit_to_pagewidth(fig_w, fig_h)
             fig, (ax1, ax2) = plt.subplots(
                 1,
                 2,
@@ -9702,6 +9706,23 @@ class ImageDistortionCorrector:
             # Panels share the same field y extent; repeat labels add clutter.
             ax2.set_ylabel("")
             ax2.tick_params(axis="y", labelleft=False)
+
+            try:
+                from ..analysis.match_footprint import draw_wcs_footprints
+
+                draw_wcs_footprints(
+                    ax1,
+                    ax2,
+                    sci_data.shape,
+                    ref_data.shape,
+                    sci_header,
+                    ref_header,
+                    display_scale=rebin_scale,
+                )
+            except Exception as _fp_err:
+                logging.warning(
+                    "Overlap footprint overlay skipped: %s", _fp_err
+                )
 
             def int_to_label(i):
                 if i < 26:
