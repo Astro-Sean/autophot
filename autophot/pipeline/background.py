@@ -89,6 +89,7 @@ from ..core.functions import (
     log_warning_from_exception,
     photutils_n_threads,
     set_size,
+    fit_to_pagewidth,
 )
 from ..core.plotting_utils import (
     apply_autophot_mplstyle,
@@ -3641,7 +3642,7 @@ class BackgroundSubtractor:
         aspect = img_w / img_h
         ax_h = 4.6
         fig, ax = plt.subplots(
-            figsize=(ax_h * aspect * 1.12, ax_h),
+            figsize=fit_to_pagewidth(ax_h * aspect * 1.12, ax_h),
             constrained_layout=True,
         )
 
@@ -3736,6 +3737,7 @@ class BackgroundSubtractor:
         wspace = 0.14 if aspect < 0.8 else 0.10
         fig_w = n * ax_h * aspect * (1 + wspace) / (right - left)
         fig_h = ax_h * cbar_overhead / (top - bottom)
+        fig_w, fig_h = fit_to_pagewidth(fig_w, fig_h)
 
         fig, axes = plt.subplots(1, n, figsize=(fig_w, fig_h))
         fig.subplots_adjust(
