@@ -106,7 +106,7 @@ import yaml
 from astropy import units as u
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
-from astropy.nddata.utils import Cutout2D
+from astropy.nddata.utils import Cutout2D, NoOverlapError, overlap_slices
 from astropy.stats import sigma_clipped_stats
 from astropy.time import Time
 from astropy.utils.exceptions import AstropyWarning
@@ -233,6 +233,10 @@ silence_noisy_loggers()
 from .fwhm import Find_FWHM
 from ..analysis.limits import BETA_APERTURE_SIGMA_N, Limits, _analytic_psf_for_injection
 from ..analysis.plot import Plot
+from ..analysis.target_verification import (
+    RESULT_FIELDS as _VERIFY_RESULT_FIELDS,
+    run_target_verification,
+)
 from ..photometry.psf import PSF, _psf_mask_distances
 from ..subtraction.templates import Templates
 from ..subtraction import run_IDC
@@ -1034,16 +1038,15 @@ def _analytic_star_cutouts(image, sources, cutout_n, mask=None):
     """
     from types import SimpleNamespace
 
-    from astropy.nddata.utils import extract_array
-
     stars = []
     if sources is None or len(sources) == 0:
         return stars
-    img = np.asarray(image, dtype=float)
+    img = np.asarray(image)
     cutout_n = int(cutout_n)
     half = cutout_n // 2
+    shape = (cutout_n, cutout_n)
     mask_arr = (
-        np.asarray(mask, dtype=bool)
+        np.asarray(mask)
         if mask is not None and np.shape(mask) == np.shape(img)
         else None
     )
@@ -1056,24 +1059,23 @@ def _analytic_star_cutouts(image, sources, cutout_n, mask=None):
         # to (iy, ix), so the source's cutout centre is its offset from
         # that anchor.
         ix, iy = int(np.rint(cx)), int(np.rint(cy))
-        cut = extract_array(
-            img,
-            (cutout_n, cutout_n),
-            (iy, ix),
-            mode="partial",
-            fill_value=np.nan,
-        )
+        try:
+            src, dst = overlap_slices(
+                img.shape, shape, (iy, ix), mode="partial"
+            )
+        except NoOverlapError:
+            logging.debug(
+                "Skipping off-frame analytic PSF source at (%s, %s)", cx, cy
+            )
+            continue
+        cut = np.full(shape, np.nan, dtype=float)
+        cut[dst] = img[src]
         mcut = None
         if mask_arr is not None:
             # Masked-region cutouts carry interpolated values that are
             # not stellar signal; the composite fit must not see them.
-            mcut = extract_array(
-                mask_arr.astype(float),
-                (cutout_n, cutout_n),
-                (iy, ix),
-                mode="partial",
-                fill_value=1.0,
-            ).astype(bool)
+            mcut = np.ones(shape, dtype=bool)
+            mcut[dst] = mask_arr[src]
         ok = np.isfinite(cut)
         if mcut is not None:
             ok &= ~mcut
@@ -7449,7 +7451,12 @@ def run_photometry():
                                 "on %d pool stars (FWHM=%.2f px); empirical "
                                 "ePSF unavailable - PSF photometry is "
                                 "low-confidence.",
-                                _an_n,
+                                len(
+                                    getattr(
+                                        epsf_model, "_autophot_star_fits", None
+                                    )
+                                    or []
+                                ),
                                 _an_fwhm,
                             )
                         else:
@@ -8086,6 +8093,13 @@ def run_photometry():
         MatchingSources = None
         PreformSubtraction = False
         ConsistentSources = None
+        # Matched reference handed off by Templates.subtract() for the
+        # matched-filter map's astrometric term (None on paths without a
+        # subtraction, e.g. LUTRA).
+        _matched_reference = None
+        # Propagated V_D from the same handoff - the Scorr denominator,
+        # used to weight the difference-image photometry error model.
+        _diff_variance = None
 
         _sub_method = (
             str(input_yaml["template_subtraction"].get("method", "sfft") or "sfft")
@@ -11986,8 +12000,9 @@ def run_photometry():
                     fpath = science_path_original
                     PreformSubtraction = False
                 else:
+                    _subtractor = Templates(input_yaml=input_yaml)
                     fpath, subtraction_mask, masked_centers, kernel_half_width = (
-                        Templates(input_yaml=input_yaml).subtract(
+                        _subtractor.subtract(
                             scienceFpath=fpath,
                             templateFpath=templateFpath,
                             method=input_yaml["template_subtraction"]["method"],
@@ -12012,6 +12027,15 @@ def run_photometry():
                             template_psf=_zogy_tpl_psf,
                         )
                     )
+                    # The matched reference rides out on the engine - keep
+                    # the array, drop the subtractor.
+                    _matched_reference = getattr(
+                        _subtractor, "matched_reference", None
+                    )
+                    _diff_variance = getattr(
+                        _subtractor, "diff_variance", None
+                    )
+                    _subtractor = None
                 if fpath is None:
                     logging.warning(
                         "Template subtraction failed or produced invalid difference image; "
@@ -14461,6 +14485,93 @@ def run_photometry():
             cutout_y0 = 0
             cutout_target_x = float(bg_target_x_pix)
             cutout_target_y = float(bg_target_y_pix)
+
+        # Scorr-variance photometry weights (subtraction epochs only).
+        # The delivered diff carries a propagated per-pixel variance V_D
+        # (the Scorr denominator): measured blank-sky noise + both inputs'
+        # source Poisson through the matching kernel + the misregistration
+        # gradient term.  background_rms only models the noise floor, so
+        # pixels sitting on reference light or gradients are overweighted
+        # and formal flux errors come out small.  photometric_bkg_error
+        # removes the positive-flux term calc_total_error re-adds, leaving
+        # the fitters' effective per-pixel sigma at sqrt(V_D).  Fallback to
+        # the background model keeps every non-subtraction/legacy path
+        # unchanged.
+        phot_rms_for_target = background_rms_for_target
+        _vd_corr = None
+        if (
+            PreformSubtraction
+            and _diff_variance is not None
+        ):
+            # Corrected V_D is kept for the MF-amplitude cross-check too,
+            # independent of whether it weights the fits.
+            _vd_try = np.asarray(_diff_variance, dtype=float)
+            if _vd_try.shape == np.shape(image):
+                _vd_corr = _vd_try
+                if (
+                    _sfft_flux_correction_applied
+                    and _sfft_flux_correction is not None
+                ):
+                    _vd_corr = _vd_corr * float(_sfft_flux_correction) ** 2
+        if (
+            PreformSubtraction
+            and _vd_corr is not None
+            and bool(phot_cfg.get("use_scorr_variance_weights", True))
+        ):
+            try:
+                from ..subtraction.significance import photometric_bkg_error
+
+                _vd = _vd_corr
+                _pe_full = photometric_bkg_error(
+                    _vd, image, resolve_gain_e_per_adu(None, input_yaml)
+                )
+                _pe_tgt = _pe_full
+                if target_cutout is not None:
+                    _pe_tgt = None
+                    _pe_res = getDetectionLimits.get_cutout(image=_pe_full)
+                    if _pe_res is not None:
+                        _pe_c = np.abs(np.asarray(_pe_res[0], dtype=float))
+                        if np.shape(_pe_c) == np.shape(target_cutout):
+                            _pe_tgt = _pe_c
+                    if _pe_tgt is None and local_cutout_box is not None:
+                        # Cutout may have come from the direct-slice
+                        # fallback (get_cutout geometry differs).
+                        _y0v, _y1v, _x0v, _x1v = [
+                            int(v) for v in local_cutout_box
+                        ]
+                        _pe_c = np.abs(
+                            np.asarray(
+                                _pe_full[_y0v:_y1v, _x0v:_x1v], dtype=float
+                            )
+                        )
+                        if np.shape(_pe_c) == np.shape(target_cutout):
+                            _pe_tgt = _pe_c
+                if _pe_tgt is None or np.shape(_pe_tgt) != np.shape(
+                    image_for_target
+                ):
+                    logging.warning(
+                        "Scorr-variance photometry weights: error map %s "
+                        "incompatible with target image %s; using "
+                        "background_rms.",
+                        np.shape(_pe_tgt)
+                        if _pe_tgt is not None
+                        else None,
+                        np.shape(image_for_target),
+                    )
+                else:
+                    phot_rms_for_target = _pe_tgt
+                    logging.info(
+                        "Photometry error model: propagated V_D "
+                        "(Scorr denominator) weighting the target fits."
+                    )
+            except Exception as _pe_e:
+                logging.warning(
+                    "Scorr-variance photometry weights failed (%s); "
+                    "using background_rms.",
+                    _pe_e,
+                )
+                phot_rms_for_target = background_rms_for_target
+
         # Source footprints (host galaxy, neighbours) also belong in the
         # target mask: smooth residual light is not caught by the annulus
         # sigma-clip and would bias both the aperture background and the
@@ -15063,7 +15174,7 @@ def run_photometry():
                 sources=TargetPosition,
                 plot=True,
                 saveTarget=True,
-                background_rms=background_rms_for_target,
+                background_rms=phot_rms_for_target,
                 n_jobs=input_yaml.get("n_jobs", 1),
                 mask=mask_for_target,
             )
@@ -15230,11 +15341,13 @@ def run_photometry():
                 inverted_image = None
 
         # Initialised outside the aperture-only gate so the subtraction-check
-        # panel can reference it in either mode.
+        # panel and the limits calls can reference them in either mode.
         mf_snr_map = None
         mf_map_kernel = None
         mf_map_edge = 0
         mf_map_resel_area = 1.0
+        mf_map_factor = None
+        mf_map_mask = None
 
         if not do_aperture_ONLY:
             # The target fit runs in cutout-local coordinates when a cutout
@@ -15316,6 +15429,7 @@ def run_photometry():
                         matched_filter_snr_map,
                     )
                     from ..photometry.psf import epsf_at_position
+                    from ..subtraction.significance import _astrometric_noise_axis
 
                     _mf_fwhm = 0.0
                     for _hk in ("DIFFFWHM", "FWHM"):
@@ -15353,55 +15467,94 @@ def run_photometry():
                         ):
                             _sig = float(sigma_clipped_stats(image, sigma=3.0)[2])
                         # Registration-residual noise term (S_corr-style):
-                        # sigma_ast from the Scorr/alignment header cards,
-                        # gradient from the science image on the diff grid.
+                        # per-axis sigma_ast from the diff's ASTN_X/ASTN_Y
+                        # cards (explicit zeros honoured - both cards must
+                        # be present), else the radial ALIGRMS/sqrt(2)
+                        # floored at detection_mf_map_ast_floor_px.  The
+                        # gradient comes from the backend-matched reference
+                        # handed off by subtract() - the same convention
+                        # the written scorr products use - never the raw
+                        # science image (its transient would double-count).
                         _sa_xy = None
                         _gimg = None
+                        _mf_ast_out = None
                         if PreformSubtraction and bool(
                             _phot_cfg_mf.get("detection_mf_map_astrometric", True)
                         ):
                             try:
-                                _sx = float(header.get("ASTN_X", 0.0) or 0.0)
-                                _sy = float(header.get("ASTN_Y", 0.0) or 0.0)
-                                if not (_sx > 0 and _sy > 0):
-                                    _al = float(
-                                        header.get("ALIGRMS", 0.0) or 0.0
+                                if "ASTN_X" in header and "ASTN_Y" in header:
+                                    _sx = float(header.get("ASTN_X") or 0.0)
+                                    _sy = float(header.get("ASTN_Y") or 0.0)
+                                    if not (
+                                        np.isfinite(_sx) and np.isfinite(_sy)
+                                    ):
+                                        _sx = _sy = 0.0
+                                else:
+                                    # Shared radial fallback (ALIGRMS is a
+                                    # radial 2-D RMS): max(floor, /sqrt(2)).
+                                    # An explicit zero floor is honoured.
+                                    _sx = _sy = _astrometric_noise_axis(
+                                        header.get("ALIGRMS", 0.0),
+                                        floor=_phot_cfg_mf.get(
+                                            "detection_mf_map_ast_floor_px",
+                                            0.02,
+                                        ),
                                     )
-                                    if _al > 0:
-                                        _sx = _sy = _al
-                                _fl = float(
-                                    _phot_cfg_mf.get(
-                                        "detection_mf_map_ast_floor_px", 0.02
-                                    )
-                                    or 0.02
-                                )
-                                _sx = max(_sx, _fl)
-                                _sy = max(_sy, _fl)
-                                if science_path_original and os.path.exists(
-                                    science_path_original
-                                ):
+                                if _matched_reference is not None:
                                     _g = np.asarray(
-                                        get_image(science_path_original),
-                                        dtype=float,
+                                        _matched_reference, dtype=float
                                     )
                                     if _g.shape == image.shape:
+                                        # The reference is in the
+                                        # difference's pre-correction
+                                        # units; the working image carries
+                                        # the photometric flux correction,
+                                        # so apply the same factor to the
+                                        # gradient image.
+                                        if (
+                                            _sfft_flux_correction_applied
+                                            and _sfft_flux_correction
+                                            is not None
+                                        ):
+                                            _g = _g * float(
+                                                _sfft_flux_correction
+                                            )
                                         _sa_xy = (_sx, _sy)
                                         _gimg = _g
+                                        _mf_ast_out = {}
                             except Exception as _ast_e:
                                 logging.debug(
                                     "MF map astrometric term skipped: %s",
                                     _ast_e,
                                 )
+                        # Release the full-frame handoff array as soon as
+                        # the gradient image is staged.
+                        _matched_reference = None
+                        # The map's bad-pixel support is exactly the
+                        # frame's invalid pixels plus the hardware defect
+                        # mask; the same mask is handed to the injection
+                        # trials so stamp contributions share it.
+                        mf_map_mask = ~np.isfinite(image)
+                        if hardware_defects_mask is not None:
+                            mf_map_mask |= np.asarray(
+                                hardware_defects_mask, dtype=bool
+                            )
                         mf_snr_map, _mf_amp_map, mf_map_edge = (
                             matched_filter_snr_map(
                                 image,
                                 _sig,
                                 _pk,
-                                mask=hardware_defects_mask,
+                                mask=mf_map_mask,
                                 sigma_ast_xy=_sa_xy,
                                 gradient_image=_gimg,
+                                astrometric_out=_mf_ast_out,
                             )
                         )
+                        if _mf_ast_out is not None:
+                            mf_map_factor = _mf_ast_out.get("factor")
+                        # Release the full-frame gradient arrays; the map
+                        # and factor are the only products needed below.
+                        _gimg = _g = None
                         _mf_resel = kernel_resel_area(_pk)
                         mf_map_resel_area = (
                             float(_mf_resel)
@@ -15452,6 +15605,7 @@ def run_photometry():
                 mf_map_kernel = None
                 mf_map_edge = 0
                 mf_map_resel_area = 1.0
+                mf_map_factor = None
 
             TargetPosition = PSF(
                 image=image_for_target,
@@ -15463,7 +15617,7 @@ def run_photometry():
                 plotTarget=True,
                 forcePhotometry=perform_ForcePhotometry,
                 is_target_fit=True,
-                background_rms=background_rms_for_target,
+                background_rms=phot_rms_for_target,
                 inverted_image=inverted_image,
                 mask=mask_for_target,
                 null_image=image,
@@ -15528,6 +15682,51 @@ def run_photometry():
 
                     if issues:
                         logging.info("Target fitting issues: %s", issues)
+
+        # Matched-filter amplitude at the fitted position: the fixed-
+        # centroid weighted-LS flux under the propagated V_D (the Scorr
+        # denominator) when handed off, else the detection map's noise
+        # model.  Evaluated on a local stamp with the annulus median
+        # subtracted so a host/subtraction floor cannot bias the
+        # amplitude; the delivered flux_mf therefore cross-checks flux_psf
+        # with the statistic that claimed the detection.  Sign-corrected
+        # for inverted fits to match the delivered photometry convention.
+        if mf_map_kernel is not None and len(TargetPosition) > 0:
+            try:
+                from ..photometry.mf_map import mf_amplitude_at
+
+                _fx = float(TargetPosition["x_fit"].iloc[0])
+                _fy = float(TargetPosition["y_fit"].iloc[0])
+                if not (np.isfinite(_fx) and np.isfinite(_fy)):
+                    _fx = float(TargetPosition["x_pix"].iloc[0])
+                    _fy = float(TargetPosition["y_pix"].iloc[0])
+                _sig_loc = (
+                    np.sqrt(_vd_corr)
+                    if _vd_corr is not None
+                    else background_rms
+                )
+                if _sig_loc is not None:
+                    _amp, _amp_err = mf_amplitude_at(
+                        image,
+                        _sig_loc,
+                        mf_map_kernel,
+                        _fx,
+                        _fy,
+                        mask=mf_map_mask,
+                    )
+                    _sgn = -1.0 if inverted_image is not None else 1.0
+                    # amp is in diff-image units (ADU); the delivered
+                    # flux_psf/flux_ap columns are rates in e-/s
+                    # (image * gain / exposure_time) - match them.
+                    _mf_rate = (
+                        _sgn
+                        * float(resolve_gain_e_per_adu(None, input_yaml))
+                        / float(input_yaml.get("exposure_time", 30.0) or 30.0)
+                    )
+                    TargetPosition["flux_MF"] = _mf_rate * _amp
+                    TargetPosition["flux_MF_err"] = abs(_mf_rate) * _amp_err
+            except Exception as _mff_e:
+                logging.debug("MF amplitude extraction failed: %s", _mff_e)
 
         # -------------------------------------------------------------------------
         # Flag targets whose photometric footprint overlaps masked defects.
@@ -15874,7 +16073,6 @@ def run_photometry():
                 masked_source_centers=masked_centers,
                 kernel_half_width=kernel_half_width,
                 diff_decorrelated=diff_decorrelated,
-                mf_snr_map=mf_snr_map,
                 additional_locations=[
                     (_a.get("x_pix", np.nan), _a.get("y_pix", np.nan))
                     for _a in (_additional_targets_for_fit or [])
@@ -17563,6 +17761,8 @@ def run_photometry():
                                         mf_map_kernel=mf_map_kernel,
                                         mf_map_resel_area=mf_map_resel_area,
                                         mf_map_edge=mf_map_edge,
+                                        mf_map_factor=mf_map_factor,
+                                        mf_map_mask=mf_map_mask,
                                     )
                                 )
 
@@ -17634,6 +17834,8 @@ def run_photometry():
                                     mf_map_kernel=mf_map_kernel,
                                     mf_map_resel_area=mf_map_resel_area,
                                     mf_map_edge=mf_map_edge,
+                                    mf_map_factor=mf_map_factor,
+                                    mf_map_mask=mf_map_mask,
                                 )
                                 if isinstance(_lim_details, dict):
                                     InjectedLimit = float(
@@ -18068,6 +18270,14 @@ def run_photometry():
                 output["flux_psf"] = float(TargetPosition.at[idx, "flux_PSF"])
             if "flux_PSF_err" in TargetPosition.columns:
                 output["flux_psf_err"] = float(TargetPosition.at[idx, "flux_PSF_err"])
+            # Matched-filter amplitude cross-check (subtraction epochs):
+            # same V_D-weighted flux estimator the detection map uses.
+            if "flux_MF" in TargetPosition.columns:
+                output["flux_mf"] = float(TargetPosition.at[idx, "flux_MF"])
+            if "flux_MF_err" in TargetPosition.columns:
+                output["flux_mf_err"] = float(
+                    TargetPosition.at[idx, "flux_MF_err"]
+                )
             # Pre-systematic statistical ledgers the calibration scales:
             # flux_*_err = hypot(flux_*_err_stat, unexercised systematics).
             if "flux_AP_err_stat" in TargetPosition.columns:
@@ -18881,6 +19091,40 @@ def run_photometry():
             output["epoch_verdict"] = "unknown"
             output["degradation_count"] = np.nan
 
+        # Advisory primary-target verification on subtraction products:
+        # the calibrated MF map is re-sampled at the *requested* position
+        # (not the fitted one) and the PSF/aperture magnitudes are
+        # cross-checked.  Appends advisory columns plus an optional
+        # diagnostic figure; never changes photometry, detection flags,
+        # limits, quality_flags or epoch_verdict.  LUTRA's written diff is
+        # a reconstruction render, not a pixel difference, so it is
+        # excluded.  Failures are logged inside and degrade to
+        # 'unavailable' columns only.
+        if (
+            PreformSubtraction
+            and str(header.get("SUBALGO", "") or "").lower() != "lutra"
+            and bool(
+                (input_yaml.get("photometry") or {}).get(
+                    "verify_subtraction_target", True
+                )
+            )
+        ):
+            output.update(
+                run_target_verification(
+                    {str(k).strip().lower(): v for k, v in output.items()},
+                    diff_image_for_plot,
+                    mf_snr_map,
+                    (
+                        float(target_x_pix_expected) - wcs_origin,
+                        float(target_y_pix_expected) - wcs_origin,
+                    ),
+                    input_yaml,
+                    header,
+                    output_csv_path,
+                    mask=mf_map_mask,
+                )
+            )
+
         # Normalise column headers to lowercase for consistent downstream use (lightcurve, etc.).
         output_normalised = {str(k).strip().lower(): v for k, v in output.items()}
 
@@ -18933,11 +19177,15 @@ def run_photometry():
             "psf_relaxed_cuts",
             "degradation_count",
             "epoch_verdict",
+            # advisory target verification (subtraction epochs only)
+            *_VERIFY_RESULT_FIELDS,
             # fluxes
             "flux_psf",
             "flux_psf_err",
             "flux_ap",
             "flux_ap_err",
+            "flux_mf",
+            "flux_mf_err",
             # calibration
             "zp_psf",
             "zp_psf_err",
