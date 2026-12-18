@@ -1639,7 +1639,7 @@ class TestMultiSnrCalibrationPreservation:
             to_dict=lambda: {"calibration_factor": k},
         )
 
-    def _run_multi(self, monkeypatch, k_fake=1.3):
+    def _run_multi(self, monkeypatch, k_fake=1.3, scorr=False):
         import autophot.analysis.uncertainty_calibration as uc
 
         monkeypatch.setattr(
@@ -1656,6 +1656,7 @@ class TestMultiSnrCalibrationPreservation:
             }
         )
         lim = Limits(yaml)
+        lim.target_uses_scorr_variance = scorr
         img = _noise_image()
         res = lim.get_injected_limits_multi_snr(
             full_image=img,
@@ -1725,3 +1726,10 @@ class TestMultiSnrCalibrationPreservation:
         assert float(lim.last_uncal["result"].calibration_factor) == pytest.approx(
             3.5
         )
+
+    @pytest.mark.parametrize('scorr, factor, expected', [(True, 0.9, 1.0), (False, 0.9, 0.9), (True, 1.3, 1.3)])
+    def test_scorr_target_calibration(self, monkeypatch, scorr, factor, expected):
+        lim, res = self._run_multi(monkeypatch, factor, scorr=scorr)
+        assert lim.last_uncal['result'].calibration_factor == pytest.approx(factor)
+        for key in ('snr_3.0', 'snr_5.0'):
+            assert res[key]['snr_gate_factor'] == pytest.approx(expected)
