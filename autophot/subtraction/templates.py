@@ -4191,7 +4191,10 @@ def _resolve_alignment_target_positions(
             {
                 "x": float(primary_xy[0]),
                 "y": float(primary_xy[1]),
-                "name": str((input_yaml or {}).get("target_name", "Target")),
+                "name": str(
+                    (input_yaml or {}).get("target_name_display")
+                    or (input_yaml or {}).get("target_name", "Target")
+                ),
             }
         )
     if not input_yaml:
@@ -7896,6 +7899,12 @@ class Templates:
         # Scorr denominator V_D), handed off with matched_reference for
         # the V_D-weighted photometry error model; None when unavailable.
         self.diff_variance = None
+        # Attempt ledger for the failure path: subtract() records the
+        # backend actually tried and the difference-image QC verdict, so
+        # a rejected product reports "attempted, failed" in the epoch row
+        # instead of reading identically to subtraction never having run.
+        # None until subtract() is called.
+        self.subtraction_attempt = None
 
     # -----------------------------------------------------------------
     # Masking utilities
@@ -8984,7 +8993,10 @@ class Templates:
                         {
                             "x": _txf,
                             "y": _tyf,
-                            "name": str(self.input_yaml.get("target_name", "Target")),
+                            "name": str(
+                                self.input_yaml.get("target_name_display")
+                                or self.input_yaml.get("target_name", "Target")
+                            ),
                         },
                     )
             _target_points = np.asarray(
@@ -12454,6 +12466,11 @@ class Templates:
                                 sci_target_xy=_target_points,
                                 tpl_target_xy=_tpl_target_points,
                                 target_names=_target_names,
+                                # Affine-only footprint: the spline residual
+                                # is sub-pixel to ~1 px on these fields, so
+                                # the outline stays a diagnostic box, not a
+                                # re-derived boundary.
+                                tpl_transform=sp.affine_transform,
                             )
                     except Exception as _plot_err:
                         logger.debug("Match sources plot skipped: %s", _plot_err)
@@ -16039,6 +16056,17 @@ class Templates:
         # matched-filter map.
         self.matched_reference = None
         self.diff_variance = None
+        # Attempt ledger for the failure path (read by main.py when the
+        # return is None): the requested backend now, the backend actually
+        # used and the QC verdict once known.  "fail" means "no usable
+        # difference image delivered"; it is refined below as the run
+        # proceeds and is never read when a product survives.
+        self.subtraction_attempt = {
+            "subalgo": method,
+            "diffqual": "fail",
+            "fscalsrc": "",
+            "aligvsrc": "",
+        }
 
         if method == "lutra":
             return self.subtract_lutra(
@@ -17881,6 +17909,8 @@ class Templates:
                 diff_header["SUBALGO"] = backend_used
                 diff_header["SUBREQ"] = requested_method
                 diff_header["SUBFALL"] = int(_nfallback)
+                if self.subtraction_attempt is not None:
+                    self.subtraction_attempt["subalgo"] = str(backend_used)
 
             # ------------------------------------------------------------------
             # Preserve "no data" regions through subtraction backends.
@@ -18278,6 +18308,24 @@ class Templates:
                     round(float(_dq_metrics.quality_score), 4),
                     "Difference-image quality score",
                 )
+                if self.subtraction_attempt is not None:
+                    self.subtraction_attempt.update(
+                        {
+                            "subalgo": str(
+                                diff_header.get("SUBALGO")
+                                or self.subtraction_attempt["subalgo"]
+                            ),
+                            "diffqual": str(_dq_metrics.quality_class),
+                            "fscalsrc": str(
+                                diff_header.get("FSCALSRC") or ""
+                            ),
+                            "aligvsrc": str(
+                                diff_header.get("ALIGVSRC")
+                                or templateHeader.get("ALIGVSRC")
+                                or ""
+                            ),
+                        }
+                    )
                 if _dq_metrics.quality_class == "fail":
                     logger.error(
                         "Difference-image quality assessment FAILED "
@@ -18306,6 +18354,8 @@ class Templates:
                     )
                 except Exception:
                     pass
+                if self.subtraction_attempt is not None:
+                    self.subtraction_attempt["diffqual"] = "unknown"
 
             # =============================================================
             # 6c. Target-local subtraction-quality statistic
