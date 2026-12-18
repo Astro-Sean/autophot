@@ -469,3 +469,108 @@ class TestDecideDetectionMapStats:
             mf_map_nvalid=4000,
         )
         assert not _decide_detection(out, {}, 3.0, False, False)
+
+
+class TestDecideDetectionCorroboration:
+    """Criterion 6b: a marginal primary-SNR claim needs positive
+    scan-map corroboration -- the image's measured null tail must be
+    bounded under the FAP cap.
+
+    The SN2024pba 2024-07-16 r-band epoch (SNR 3.14 on a PSF fit
+    collapsed to FWHM 1.3 px on a noise peak) survived every veto
+    because its tail interval only straddled the cap
+    (lo=0.065 < 0.10 < hi=0.150): the veto needs the lower bound over
+    the cap, so the claim was emitted as a real detection while
+    verification independently reported pfalse_hi_above_cap.  For a
+    marginal claim the burden is the rescue leg's standard -- the
+    upper credible bound must sit under the cap.
+    """
+
+    def _july16(self, **kw):
+        """Column values of the false-detection epoch, overridable."""
+        out = _out(
+            snr=3.135966,
+            snr_ap=1.633652,
+            flux_psf=25.57,
+            flux_ap=12.0,
+            mf_snr=3.781671,
+            mf_z_eff=3.781671,
+            prob_detect=0.999922,
+            mf_map_snr=2.327242,
+            mf_map_zcal=2.210327,
+            mf_map_nvalid=4000,
+            mf_map_pfalse=0.092593,
+            mf_map_pfalse_lo=0.065306,
+            mf_map_pfalse_hi=0.150079,
+            empirical_p_false=0.045455,
+            empirical_n_sites=21,
+            reduced_chi2=0.93,
+        )
+        out.update(kw)
+        return out
+
+    def test_sn2024pba_july16_false_positive_vetoed(self):
+        reason = {}
+        out = self._july16()
+        assert not _decide_detection(out, {}, 3.0, False, False, reason)
+        assert reason["detection_reason"] == "mf_map_corroboration_veto"
+
+    def test_genuine_marginal_detection_kept(self):
+        # 2025-01-11 r-band, SNR 3.45: the null tail's upper bound sits
+        # firmly under the cap, so the marginal claim is corroborated.
+        reason = {}
+        out = self._july16(
+            snr=3.453873,
+            mf_map_pfalse=0.000470,
+            mf_map_pfalse_lo=0.003096,
+            mf_map_pfalse_hi=0.032069,
+        )
+        assert _decide_detection(out, {}, 3.0, False, False, reason)
+        assert reason["detection_reason"] == "primary_snr"
+
+    def test_corroboration_scoped_to_marginal_claims(self):
+        # Above the ceiling a straddling tail interval stays a
+        # criterion-6 question; this leg is only for marginal claims.
+        out = self._july16(snr=6.0)
+        assert _decide_detection(out, {}, 3.0, False, False)
+
+    def test_missing_bound_fails_open(self):
+        # No scan map (direct image, LUTRA, trial without map fields):
+        # the leg cannot fire.
+        out = self._july16(mf_map_pfalse_hi=np.nan)
+        assert _decide_detection(out, {}, 3.0, False, False)
+
+    def test_corroboration_configurable(self):
+        out = self._july16()
+        assert not _decide_detection(
+            out,
+            {"detection_mf_corroborate_snr_max": 5.0},
+            3.0,
+            False,
+            False,
+        )
+        # A ceiling at/below the detection threshold disables the leg.
+        assert _decide_detection(
+            out,
+            {"detection_mf_corroborate_snr_max": 2.0},
+            3.0,
+            False,
+            False,
+        )
+
+    def test_rescue_not_recorroborated(self):
+        # A matched-filter rescue already met its own corroboration
+        # standard; the marginal-primary leg must not re-gate it even
+        # when the straddling bound is present.
+        reason = {}
+        out = _out(
+            snr=1.4,
+            flux_psf=90.0,
+            flux_ap=90.0,
+            mf_snr=12.0,
+            prob_detect=1.0,
+            mf_map_pfalse=0.02,
+            mf_map_pfalse_hi=0.20,
+        )
+        assert _decide_detection(out, {}, 3.0, False, False, reason)
+        assert reason["detection_reason"] == "matched_filter_rescue"
