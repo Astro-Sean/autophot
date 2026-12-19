@@ -2342,6 +2342,96 @@ def _compact_core_dipole_mask(
     return artifact_mask, diagnostics
 
 
+def _target_residual_line_band(
+    diff,
+    x0,
+    y0,
+    *,
+    r_core_px,
+    r_out_px,
+    ann_med,
+    ann_std,
+    nsigma=3.0,
+    min_aspect=3.0,
+    min_len_fwhm=3.0,
+    fwhm_px=None,
+):
+    """Detect a linear residual band crossing the target fit region.
+
+    A satellite trail, bleed column or subtraction streak through the
+    fit region is a band: thresholded a few sigma above the local annulus
+    it forms a long thin connected component, while a point-source
+    residual stays compact.  Returns ``(flagged, length_px, aspect,
+    n_px)`` for the longest candidate component overlapping the fit
+    region (r_core_px around the target); ``flagged`` is True when it is
+    both long (>= ``min_len_fwhm`` * ``fwhm_px``) and thin (>=
+    ``min_aspect``).
+    """
+    out = (False, 0.0, 0.0, 0)
+    d = np.asarray(diff, dtype=float)
+    if d.ndim != 2 or not np.isfinite(ann_std) or ann_std <= 0:
+        return out
+    ny, nx = d.shape
+    B = int(np.ceil(max(r_out_px, 1.0)))
+    x0i, y0i = int(round(x0)), int(round(y0))
+    x1, x2 = max(0, x0i - B), min(nx, x0i + B + 1)
+    y1, y2 = max(0, y0i - B), min(ny, y0i + B + 1)
+    if x2 - x1 < 3 or y2 - y1 < 3:
+        return out
+    cut = d[y1:y2, x1:x2]
+    thr = (ann_med if np.isfinite(ann_med) else 0.0) + nsigma * ann_std
+    hot = np.isfinite(cut) & (cut > thr)
+    if not np.any(hot):
+        return out
+    from scipy.ndimage import find_objects as _find_objects
+    from scipy.ndimage import label as _ndi_label
+
+    lab, _ = _ndi_label(hot, structure=np.ones((3, 3), int))
+    tx, ty = x0 - x1, y0 - y1
+    # Candidate components: any hot pixel inside the fit region.  A band
+    # crossing anywhere inside r_core contaminates the measurement, not
+    # just one that covers the central pixel.
+    _rc = max(1, int(round(r_core_px)))
+    j0, j1 = max(0, int(ty) - _rc), min(lab.shape[0], int(ty) + _rc + 1)
+    i0, i1 = max(0, int(tx) - _rc), min(lab.shape[1], int(tx) + _rc + 1)
+    cand = np.unique(lab[j0:j1, i0:i1])
+    cand = cand[cand > 0]
+    if not cand.size:
+        return out
+    fw = fwhm_px if fwhm_px and np.isfinite(fwhm_px) and fwhm_px > 0 else 3.0
+    min_len = min_len_fwhm * fw
+    best_len, best_asp, best_n = 0.0, 0.0, 0
+    for lbl in cand:
+        sl = _find_objects(lab, int(lbl))[int(lbl) - 1]
+        if sl is None:
+            continue
+        blob = lab[sl] == lbl
+        n_pix = int(blob.sum())
+        if n_pix < 3:
+            continue
+        rr, cc = np.nonzero(blob)
+        rr = rr + sl[0].start
+        cc = cc + sl[1].start
+        cy, cx = rr.mean(), cc.mean()
+        dr, dc = rr - cy, cc - cx
+        mrr, mcc, mrc = (dr * dr).mean(), (dc * dc).mean(), (dr * dc).mean()
+        # Principal-axis convention of the trail masker: axis measured
+        # from the column axis so axis-aligned ridges keep aspect > 1.
+        if np.abs(mrc) > 1e-12:
+            ang = 0.5 * np.arctan2(2 * mrc, mcc - mrr)
+        else:
+            ang = np.pi / 2 if mrr >= mcc else 0.0
+        ca, sa = np.cos(ang), np.sin(ang)
+        proj_major = dc * ca + dr * sa
+        proj_minor = -dc * sa + dr * ca
+        length = 2.0 * (float(np.max(np.abs(proj_major))) + 0.5)
+        width = max(2.0 * (float(np.max(np.abs(proj_minor))) + 0.5), 1.0)
+        if length > best_len:
+            best_len, best_asp, best_n = length, length / width, n_pix
+    flagged = best_len >= min_len and best_asp >= min_aspect
+    return flagged, best_len, best_asp, best_n
+
+
 def _pack_lsq_kernel(kernel, shape):
     """Pack a centred (nk, nk) LSQ kernel into the FFT convolution layout.
 
@@ -18514,6 +18604,43 @@ class Templates:
                             if _ann_max > 8.0 * _field_std:
                                 _sub_tgt_flags.append(
                                     "target_subtraction_resid_peak"
+                                )
+                            # A line band through the target (satellite
+                            # trail, bleed, subtraction streak) is a long
+                            # thin residual component - morphologically
+                            # distinct from a point source, which the
+                            # peak/asym tests cannot separate.
+                            _lin_flag, _lin_len, _lin_asp, _lin_n = (
+                                _target_residual_line_band(
+                                    diff_data,
+                                    _tpos[0],
+                                    _tpos[1],
+                                    r_core_px=_r_core,
+                                    r_out_px=_r_out,
+                                    ann_med=_ann_med,
+                                    ann_std=_ann_std,
+                                    fwhm_px=_fwhm_diff,
+                                )
+                            )
+                            diff_header["TLINLEN"] = (
+                                round(_lin_len, 1),
+                                "longest linear residual component at target (px)",
+                            )
+                            diff_header["TLINASP"] = (
+                                round(_lin_asp, 2),
+                                "aspect of linear residual component at target",
+                            )
+                            if _lin_flag:
+                                _sub_tgt_flags.append(
+                                    "target_subtraction_resid_line"
+                                )
+                                logger.warning(
+                                    "Linear residual band through target: "
+                                    "L=%.0f px, aspect=%.1f (%d px) - trail/"
+                                    "streak contamination at the target.",
+                                    _lin_len,
+                                    _lin_asp,
+                                    _lin_n,
                                 )
                             logger.info(
                                 "Target-local residual: annulus "
