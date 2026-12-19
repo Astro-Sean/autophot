@@ -35,6 +35,7 @@ from autophot.subtraction.significance import (
     _load_sfft_matching_kernel,
     photometric_bkg_error,
     residual_reweighted_error,
+    scorr_variance_bkg_map,
 )
 from autophot.subtraction.templates import Templates
 from autophot.photometry.mf_map import mf_amplitude_at, matched_filter_snr_map
@@ -1028,3 +1029,220 @@ class TestPhotometricErrorEdges:
         assert np.isfinite(zmax)
         # Noise-scale residuals must not be deweighted.
         assert n_dew == 0 and bkg is None
+
+
+class TestScorrVarianceBkgMap:
+    """scorr_variance_bkg_map: the background-only RMS map handed to
+    injection trials when the delivered fits use Scorr weighting.
+
+    The trial variance model is ``rms^2 + clip(observed,0)/gain`` -
+    the same ``calc_total_error`` convention the fits use, evaluated
+    on the realized stamp (control + injected model) - so the map must
+    carry ``V_D - clip(data,0)/gain`` where the propagated variance is
+    valid and a finite positive fallback everywhere else.
+    """
+
+    def test_recovers_vd_under_calc_total_error_convention(self):
+        rng = np.random.default_rng(19)
+        v = rng.uniform(4.0, 100.0, (32, 32))
+        d = rng.normal(0.0, 5.0, (32, 32))
+        gain = 6.5
+        model = np.full((32, 32), 2.0)  # model far below V_D
+        out = scorr_variance_bkg_map(v, d, model, gain)
+        # Effective sigma under the shared convention: sqrt(rms^2 + d/g)
+        # == sqrt(V_D) on every valid pixel.
+        eff = np.sqrt(out**2 + np.clip(d, 0.0, None) / gain)
+        np.testing.assert_allclose(eff, np.sqrt(v), rtol=1e-10)
+        # The propagated map, not the smooth model, supplies the term.
+        assert np.all(out > model)
+
+    def test_prefers_propagated_over_model_where_model_underestimates(self):
+        # The improvement this exists for: V_D exceeds the smooth model
+        # near the host / subtraction floor, and the trial must see it.
+        v = np.full((16, 16), 4.0)
+        v[8, 8] = 900.0  # structured residual spike
+        d = np.zeros((16, 16))
+        model = np.full((16, 16), 2.0)
+        out = scorr_variance_bkg_map(v, d, model, 5.0)
+        assert out[8, 8] == pytest.approx(30.0, rel=1e-10)
+        assert out[8, 8] > 10.0 * model[8, 8]
+        assert out[0, 0] == pytest.approx(2.0, rel=1e-10)
+
+    def test_invalid_vd_falls_back_to_model_pixel(self):
+        v = np.full((8, 8), 25.0)
+        v[2, 2] = np.nan
+        v[3, 3] = -1.0
+        v[4, 4] = 0.0
+        model = np.full((8, 8), 3.0)
+        out = scorr_variance_bkg_map(v, np.zeros((8, 8)), model, 5.0)
+        np.testing.assert_allclose(
+            out[[2, 3, 4], [2, 3, 4]], 3.0, rtol=1e-12
+        )
+        assert out[0, 0] == pytest.approx(5.0, rel=1e-10)
+        assert np.all(np.isfinite(out)) and np.all(out > 0)
+
+    def test_all_invalid_vd_returns_model(self):
+        v = np.full((8, 8), np.nan)
+        model = np.full((8, 8), 4.0)
+        out = scorr_variance_bkg_map(v, np.zeros((8, 8)), model, 5.0)
+        np.testing.assert_allclose(out, model, rtol=1e-12)
+
+    def test_model_nan_pixels_fill_from_median(self):
+        v = np.full((8, 8), np.nan)
+        model = np.full((8, 8), 3.0)
+        model[2, 2] = np.nan
+        model[5, 5] = -1.0  # treated as invalid by the <= 0 floor
+        out = scorr_variance_bkg_map(v, np.zeros((8, 8)), model, 5.0)
+        assert np.all(np.isfinite(out)) and np.all(out > 0)
+        assert out[2, 2] == pytest.approx(3.0, rel=1e-12)
+        assert out[5, 5] == pytest.approx(3.0, rel=1e-12)
+
+    def test_none_model_still_returns_finite(self):
+        v = np.full((8, 8), np.nan)
+        out = scorr_variance_bkg_map(
+            v, np.zeros((8, 8)), None, 5.0
+        )
+        assert np.all(np.isfinite(out)) and np.all(out > 0)
+
+    def test_poisson_floor_pixels_fall_back_to_model(self):
+        # Where V_D < data/gain the equivalent-bkg term floors at zero;
+        # a zero would strip the real pixel noise out of the trial
+        # variance, so the smooth model supplies it instead.
+        v = np.full((8, 8), 4.0)
+        d = np.zeros((8, 8))
+        d[3, 3] = 500.0  # d/gain = 100 > V_D -> b2 floors at 0
+        model = np.full((8, 8), 6.0)
+        out = scorr_variance_bkg_map(v, d, model, 5.0)
+        assert out[3, 3] == pytest.approx(6.0, rel=1e-12)
+        assert np.all(out > 0)
+
+    def test_negative_data_pixels_keep_full_vd(self):
+        v = np.full((8, 8), 16.0)
+        d = np.zeros((8, 8))
+        d[2, 2] = -50.0
+        d[3, 3] = 50.0  # positive: subtracts 50/gain
+        out = scorr_variance_bkg_map(
+            v, d, np.zeros((8, 8)), 5.0
+        )
+        assert out[2, 2] == pytest.approx(4.0, rel=1e-10)
+        assert out[3, 3] == pytest.approx(
+            np.sqrt(16.0 - 10.0), rel=1e-10
+        )
+
+    def test_trial_variance_model_inflates_where_vd_exceeds_model(self):
+        # End-to-end convention check on the limits.py trial formula:
+        # var = rms^2 + clip(stamp_data + model, 0)/gain, evaluated on
+        # the realized stamp (the calc_total_error convention the
+        # delivered fits use).  At a structured-residual site the Scorr
+        # map must produce a larger trial variance than the smooth
+        # model would have.
+        v = np.full((16, 16), 4.0)
+        v[8, 8] = 400.0
+        d = np.zeros((16, 16))
+        d[8, 8] = 20.0  # real residual flux at the injection site
+        model = np.full((16, 16), 2.0)
+        gain = 5.0
+        out = scorr_variance_bkg_map(v, d, model, gain)
+        injected = 40.0  # model_adu added by the injection on the pixel
+        var_scorr = out[8, 8] ** 2 + max(d[8, 8] + injected, 0.0) / gain
+        var_model = model[8, 8] ** 2 + max(d[8, 8] + injected, 0.0) / gain
+        assert var_scorr == pytest.approx(
+            400.0 - 20.0 / gain + (20.0 + injected) / gain, rel=1e-10
+        )
+        assert var_scorr > 10.0 * var_model
+
+    def test_trial_variance_matches_delivered_fit_variance(self):
+        # The delivered fit computes bkg^2 + clip(observed,0)/gain on
+        # the realized image (calc_total_error), landing on V_D: the
+        # Poisson term added back is the same one bkg subtracted.  A
+        # real star at the site would also carry its own counts inside
+        # V_D's propagated source-Poisson term, so the honest target
+        # for a trial on the control data is V_D + injected/gain.
+        # var = rms^2 + clip(stamp + model,0)/gain recovers exactly
+        # that; the old model-only term lost clip(d,0)/gain of real
+        # pixel noise and made trials easier than fits.
+        rng = np.random.default_rng(31)
+        gain = 4.0
+        d = rng.normal(0.0, 3.0, (24, 24))  # control stamp (noise + residuals)
+        d[10, 10] = 30.0  # positive residual / host flux at the site
+        v = 9.0 + np.clip(d, 0.0, None) / gain  # V_D carries the Poisson term
+        v[10, 10] += 100.0  # structured residual
+        model = np.full((24, 24), 3.0)
+        out = scorr_variance_bkg_map(v, d, model, gain)
+        injected = 25.0  # injected PSF model on the pixel
+        var_trial = out**2 + np.clip(d + injected, 0.0, None) / gain
+        diff = var_trial - v
+        # Positive-control pixels recover the full injected Poisson term.
+        pos = d > 0
+        np.testing.assert_allclose(
+            diff[pos], injected / gain, rtol=1e-10
+        )
+        # Non-positive pixels add back at most the clipped term.
+        assert np.all(diff[~pos] >= 0.0)
+        assert np.all(diff[~pos] <= injected / gain + 1e-12)
+        # The old model-only convention under-counted by clip(d,0)/gain.
+        var_old = out**2 + injected / gain
+        np.testing.assert_allclose(
+            (var_trial - var_old)[pos],
+            np.clip(d, 0.0, None)[pos] / gain,
+            rtol=1e-10,
+        )
+
+    def test_aperture_measure_delivers_vd_weighted_errors(self):
+        # Integration: Aperture.measure consumes the map through
+        # calc_total_error.  With V_D = model^2 + source Poisson the
+        # delivered errors match the model convention; inside a disc of
+        # inflated propagated variance (structured residual) the error
+        # must grow by ~sqrt(V_D/model^2).
+        from autophot.photometry.aperture import Aperture
+        from tests.test_aperture_ee_selection import (
+            _gauss_field,
+            _yaml,
+        )
+
+        img, sources, fwhm = _gauss_field()
+        gain = 1.0
+        sky_var = 4.0  # sky_rms^2 of the fixture
+        model = np.full_like(img, np.sqrt(sky_var))
+        # Physically consistent propagated variance: sky term plus the
+        # observed counts' Poisson (V_D carries both), then an inflated
+        # disc around the first source standing in for a residual.
+        v = sky_var + np.clip(img, 0.0, None) / gain
+        yy, xx = np.mgrid[0 : img.shape[0], 0 : img.shape[1]]
+        x0, y0 = (
+            float(sources.at[0, "x_pix"]),
+            float(sources.at[0, "y_pix"]),
+        )
+        disc = (xx - x0) ** 2 + (yy - y0) ** 2 < 12.0**2
+        v = np.where(disc, v + 36.0, v)
+        bkg_map = scorr_variance_bkg_map(v, img, model, gain)
+        cfg = _yaml(fwhm, aperture_radius=8.0)
+        cfg["gain"] = gain
+        cfg["imageFilter"] = "r"
+        res_scorr = Aperture(cfg, img).measure(
+            sources=sources.copy(),
+            plot=False,
+            n_jobs=1,
+            verbose=0,
+            background_rms=bkg_map,
+        )
+        res_model = Aperture(cfg, img).measure(
+            sources=sources.copy(),
+            plot=False,
+            n_jobs=1,
+            verbose=0,
+            background_rms=model,
+        )
+        e_s = np.asarray(res_scorr["flux_AP_err"], dtype=float)
+        e_m = np.asarray(res_model["flux_AP_err"], dtype=float)
+        assert np.all(np.isfinite(e_s)) and np.all(e_s > 0)
+        # Inside the inflated disc the delivered error is larger.
+        assert e_s[0] > e_m[0]
+        # Far from the disc the two conventions agree within a few %.
+        far = ~disc[
+            sources["y_pix"].to_numpy().astype(int),
+            sources["x_pix"].to_numpy().astype(int),
+        ]
+        np.testing.assert_allclose(
+            e_s[far], e_m[far], rtol=0.10
+        )
