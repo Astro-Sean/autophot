@@ -34,6 +34,7 @@ SECTION_TITLES = {
     "host_model": "Host-galaxy modelling",
     "alignment": "Image reprojection",
     "template_subtraction": "Template subtraction",
+    "stacking": "Science-image stacking",
     "background": "Background estimation",
     "postprocessing": "Post-processing",
 }
@@ -43,6 +44,12 @@ SECTION_TITLES = {
 PHOTOMETRY_GROUPS = [
     ("detection", "Detection and forced-photometry decision"),
     ("force_photometry", "Detection and forced-photometry decision"),
+    ("verify_subtraction", "Detection and forced-photometry decision"),
+    ("verification_", "Detection and forced-photometry decision"),
+    ("plot_target_verification", "Detection and forced-photometry decision"),
+    ("max_epoch", "Detection and forced-photometry decision"),
+    ("use_scorr", "PSF fit and fitters"),
+    ("scorr_", "PSF fit and fitters"),
     ("fitting_xy_bounds", "Centroid window of the PSF fit"),
     ("psf_group_separation", "Centroid window of the PSF fit"),
     ("centroid_max_wander", "Centroid window of the PSF fit"),
@@ -283,7 +290,7 @@ SECTION_INTROS = {
     "template_subtraction": (
         (
             r"Reference-template discovery, the alignment cascade, flux "
-            r"matching, and the three subtraction backends with their "
+            r"matching, and the four subtraction backends with their "
             r"vetoes and quality gates. Disabled by default; enabling the "
             r"stage is one flag, the rest is tuning."
         ),
@@ -291,10 +298,25 @@ SECTION_INTROS = {
             'autophot_input["template_subtraction"]["do_subtraction"] = True',
             (
                 'autophot_input["template_subtraction"]["method"] = "sfft"'
-                "  # sfft | hotpants | zogy | auto"
+                "  # sfft | hotpants | zogy | lutra | auto"
             ),
             'autophot_input["template_subtraction"]["alignment_method"] = "reproject"',
             'autophot_input["template_subtraction"]["forceconv"] = "REF"',
+        ],
+    ),
+    "stacking": (
+        (
+            r"Optional co-addition of same-night frames before photometry: "
+            r"frames are grouped by (band, instrument) and a maximum MJD "
+            r"window, and each group is stacked with SWarp, a "
+            r"SExtractor+SCAMP+SWarp chain, or LUTRA (super-resolution, "
+            r"same-grid frames only). Stacked products replace (or join) "
+            r"the member frames in the file list."
+        ),
+        [
+            'autophot_input["stacking"]["enabled"] = True',
+            'autophot_input["stacking"]["method"] = "swarp"  # swarp | scamp_swarp | lutra',
+            'autophot_input["stacking"]["time_window_hours"] = 12',
         ],
     ),
     "background": (
@@ -331,8 +353,11 @@ GROUP_INTROS = {
         (
             r"Whether the measured target flux counts as a detection: the "
             r"S/N threshold, fit-quality and sign-consistency vetoes, the "
-            r"empirical false-alarm annulus test, the matched-filter and "
-            r"aperture-fallback rescue channels, and the SNU upper limit "
+            r"empirical false-alarm annulus test and its scan-map "
+            r"(mfsig) equivalent, the matched-filter and "
+            r"aperture-fallback rescue channels, the advisory "
+            r"verification columns, the epoch-verdict trip wire, and the "
+            r"SNU upper limit "
             r"reported for non-detections."
         ),
         [
@@ -509,9 +534,11 @@ GROUP_INTROS = {
     "PSF fit and fitters": (
         (
             r"The fit itself: box sizes and shape priors, the "
-            r"non-negativity bound, and which of the three fitters runs "
+            r"non-negativity bound, which of the three fitters runs "
             r"-- least-squares, Poisson likelihood, or MCMC below a "
-            r"chosen S/N."
+            r"chosen S/N -- and, on subtraction epochs, the Scorr "
+            r"propagated-variance weights and residual deweighting "
+            r"applied to the target fit."
         ),
         [
             'autophot_input["photometry"]["use_poisson_likelihood_fitter"] = True',
