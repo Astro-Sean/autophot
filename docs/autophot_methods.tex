@@ -95,7 +95,7 @@ empirical limiting magnitudes. This document describes the processing chain
 implemented in the current codebase, stage by stage, including the noise
 model, the quality-control gates applied at each step, and the detection
 and limiting-magnitude statistics, and provides a complete reference to the
-pipeline's configuration space (approximately 500 parameters, all defined in
+pipeline's configuration space (approximately 1000 parameters, all defined in
 the single-source configuration file \code{autophot/data/default\_input.yml}).
 It is intended both as a methods reference for publications that use
 AutoPhOT reductions and as the authoritative map of what the code does and
@@ -140,9 +140,11 @@ Poisson / MCMC family of PSF fitters with adaptive forced-photometry
 centroid windows, MCMC or robust zero-point fits with colour terms and
 optional spatial corrections, template subtraction
 through SFFT \citep{russell2022sfft,hu2022sfft}, HOTPANTS
-\citep{becker2015hotpants}, or a self-contained ZOGY implementation
-\citep{zackay2016proper}, a matched-filter detection statistic with an
-empirical false-alarm veto, multi-threshold injection-recovery limiting
+\citep{becker2015hotpants}, a self-contained ZOGY implementation
+\citep{zackay2016proper}, or LUTRA \citep{schlanger2026lutra},
+matched-filter detection statistics -- a per-box probability and a
+full-frame significance scan -- gated by measured
+empirical false-alarm rates, multi-threshold injection-recovery limiting
 magnitudes with logistic completeness fits, and optional host-galaxy
 surface-photometry subtraction. This document describes that
 implementation. The pipeline is written in Python on Astropy
@@ -247,8 +249,13 @@ under \code{wdir} so that per-image workers do not repeat network queries.
 \item \textbf{Dispatch.} With \code{nCPU}$>1$ each image runs in its own
 subprocess (round-robin GPU pinning across \code{nGPU} devices), the
 console shows an \code{[i/N]} counter plus failures, and a per-image
-\code{LOG\_<base>.log} records the full DEBUG stream. With \code{nCPU=1}
-the same function runs serially in-process.
+\code{LOG\_<base>.log} records the run (INFO-level by default, the full
+DEBUG detail at \code{global\_verbose\_level}\,=\,3; bulky coordinate and
+column dumps go to a sibling \code{LOG\_*\_debug\_dump.log}). With
+\code{nCPU=1} the same function runs serially in-process. An optional
+\code{stacking} stage groups frames by (band, instrument) and
+\code{time\_window\_hours} and feeds SWarp/SCAMP or LUTRA co-adds back
+into the file list before dispatch.
 \item \textbf{Aggregation.} After all images complete, per-image CSVs are
 merged into a light curve per band and plotted; optional post-processing
 (transient colour correction, RGB composite, Lomb-Scargle periodogram)
@@ -295,7 +302,7 @@ difference-image measurements are reported.
 18 & Zero-point \& colour terms & \code{zeropoint.py::Zeropoint} & \code{zeropoint} \\
 19 & Difference image & \code{templates.py::subtract}, \code{run\_sfft.py} & \code{template\_subtraction} \\
 20 & Target AP$+$PSF photometry & \code{aperture.py}, \code{psf.py} & \code{photometry} \\
-21 & Detection decision & \code{main.py::\_decide\_detection} & \code{photometry} \\
+21 & Detection decision & \code{detection.py::decide\_detection} & \code{photometry} \\
 22 & Calibrated magnitudes & \code{main.py} & \code{zeropoint} \\
 23 & Limiting magnitudes & \code{limits.py::Limits} & \code{limiting\_magnitude} \\
 24 & Outputs \& quality flags & \code{functions.py}, \code{quality\_flags.py} & --- \\
@@ -320,7 +327,7 @@ difference-image measurements are reported.
 \node[stage, below=0.14cm of s6] (s7) {reference catalogue; detect sequence stars; optimum radius; AP photometry};
 \node[stage, below=0.14cm of s7] (s8) {ePSF build (vetted stars) $+$ PSF photometry on calibrators};
 \node[stage, below=0.14cm of s8] (s9) {zero-point fit: AP and PSF, colour terms, spatial/magnitude checks};
-\node[stage, below=0.14cm of s9, fill=orange!12] (s10) {template subtraction (SFFT / HOTPANTS / ZOGY) + diff-image quality};
+\node[stage, below=0.14cm of s9, fill=orange!12] (s10) {template subtraction (SFFT / HOTPANTS / ZOGY / LUTRA) + diff-image quality};
 \node[stage, below=0.14cm of s10] (s11) {target AP$+$PSF fit (grouped w/ additional targets); detection decision};
 \node[stage, below=0.14cm of s11] (s12) {calibrated magnitudes; limiting magnitudes; per-image CSV, FITS, logs};
 \node[stage, below=0.14cm of s12, fill=gray!12] (s13) {\textbf{Driver}: light-curve aggregation; colour corr.; RGB image; periodogram};
@@ -361,8 +368,8 @@ settings (\eg \code{forceconv: AUTO} with SFFT) produce warnings, and
 schema so that every \code{.get()} falls back to a declared type.
 
 CLI flags \code{-v}, \code{-q}, and \code{-{}-verbose-level} override
-\code{global\_verbose\_level} at runtime; the per-image log file always
-records DEBUG. Environment overrides include \code{AUTOPHOT\_NCPU},
+\code{global\_verbose\_level} at runtime; the per-image log file records
+INFO-level events by default and the full DEBUG stream at level 3. Environment overrides include \code{AUTOPHOT\_NCPU},
 \code{AUTOPHOT\_NGPU}, and the TNS credentials, which may also live in the
 YAML (\code{wcs.TNS\_BOT\_*}) or in \code{autophot\_tokens.py}.
 
@@ -404,8 +411,9 @@ output_csv = AutomatedPhotometry.run_photometry(default_input=config)
 
 The call returns the path of the aggregated light-curve CSV. Products
 land under \code{<fits\_dir>\_<outdir\_name>} (default suffix
-\code{REDUCED}), one directory per image, each carrying a DEBUG-level
-log (\code{LOG\_<base>.log}) and the configuration that image was
+\code{REDUCED}), one directory per image, each carrying a log
+(\code{LOG\_<base>.log}, written regardless of console verbosity) and the
+configuration that image was
 processed with (\code{input.yaml}); \code{wdir} (default: the current
 directory) holds the telescope database and the catalogue caches. A
 first run needs only three further decisions: the catalogue
@@ -493,7 +501,8 @@ The historical scripts \code{autophot-main}, \code{autophot-batch},
 \code{autophot-inspect-telescope}, and \code{autophot-gaia-curves} take
 the same arguments. Console verbosity follows
 \code{-v}\slash\code{-q}\slash\code{-{}-verbose-level} over the YAML
-value; the per-image log always records DEBUG.
+value; the per-image log writes INFO-level events at every verbosity and
+the full DEBUG stream at level 3.
 
 \subsection{Template subtraction}
 \label{sec:running-sub}
@@ -510,7 +519,7 @@ ts = config["template_subtraction"]
 ts["do_subtraction"]     = True
 ts["download_templates"] = "panstarrs"  # "legacy" | "sdss"; omit when
                                         # supplying your own templates
-ts["method"]             = "auto"       # sfft | hotpants | zogy | auto
+ts["method"]             = "auto"       # sfft | hotpants | zogy | lutra | auto
 ts["alignment_method"]   = "spalipy"    # cascade falls through on failure
 \end{lstlisting}
 
@@ -580,7 +589,15 @@ validated by matching detected sources to a Gaia DR3 cone search
 \citep{gaia2023dr3} under configurable tolerances
 (\code{verify\_max\_median\_arcsec}, \code{verify\_max\_p95\_arcsec},
 \code{verify\_min\_matches}, \code{verify\_match\_radius\_arcsec},
-\code{verify\_gmag\_limit}); a passing input WCS is kept unchanged.
+\code{verify\_gmag\_limit}); a passing input WCS is kept unchanged. With
+\code{catalog.gaia\_epoch\_propagation} (default on) the comparison
+catalogue is propagated from the Gaia reference epoch J2016.0 to the
+observation epoch using pmra/pmdec/parallax, so high-proper-motion stars
+do not inflate the match scatter. Two reference-epoch floors remain
+outside the pipeline's control: SCAMP and the astrometry.net index
+positions (Gaia DR2, epoch 2015.5) carry their catalogue epoch with them,
+so a field of fast movers keeps a small systematic match floor through
+those paths, and non-Gaia catalogues publish no proper motions at all.
 
 When a solve is required (\code{redo\_wcs} or failed verification), the
 pipeline shells out to \code{astrometry.net}'s \code{solve-field}
@@ -773,9 +790,15 @@ where $R$ is the read noise, $\sigma_{\rm ann}$ the MAD-scaled scatter of
 the clipped annulus, and $N_{\rm ann}$ the usable annulus pixel count.
 Resampling and template processing correlate pixel noise, so the
 propagated variance is multiplied by an empirical noise factor $\eta$
-(\code{empirical\_noise\_factor}): the ratio of measured empty-sky
-aperture-sum scatter to the propagated prediction, measured on
-$\sim$100 random sky apertures per image. It only inflates
+(\code{empirical\_noise\_factor}). Up to $\sim$500 annulus-corrected
+apertures are placed at random empty-sky positions on the same image,
+each residual (measured sum minus its annulus sky) is standardised by
+its own predicted error -- pixel variance plus the annulus-median term
+of the equation above -- and $\eta$ is the robust MAD scatter of those
+standardised residuals after a $4\sigma$ clip. Standardising each
+residual by its own prediction keeps the factor unbiased when the noise
+varies across the frame; on a uniform-noise image it reduces to
+measured scatter over median prediction. It only inflates
 ($\eta\ge1$); $\eta>1.5$ additionally warns of confusion noise, and
 per-image $\eta$ values are ledgered and summarised at driver level.
 Magnitude errors use the linear approximation
@@ -784,14 +807,25 @@ Magnitude errors use the linear approximation
 \end{equation}
 consistent between AP and PSF outputs.
 
-\textbf{Optimum radius.} \code{measure\_optimum\_radius} selects the
+\textbf{Optimum radius.} \code{measure\_optimum\_radius} derives the
 aperture from the curve of growth (CoG; \citealp{stetson1990growth}) of
-isolated stars: per-source SNR-optimal radii \citep{howell1989snr} are
-combined into a sigma-clipped median after a
-concentration gate on the enclosed-flux fraction inside
-$1.7\times$FWHM and a tail-stability screen
-(\code{optimum\_radius\_*}), with a minimum kept-source count before the
-estimate is trusted (\code{optimum\_radius\_min\_keep\_*}).
+isolated stars. Per-source radii are measured only as vetting and
+scatter statistics (a concentration gate on the enclosed flux inside
+$1.7\times$FWHM, a tail-stability screen, and
+\code{optimum\_radius\_min\_keep\_*} minimum kept counts); the delivered
+radius comes from the sigma-clipped \emph{median} CoG. The default
+convention, \code{aperture\_radius\_method: ee}, takes the radius at
+which the median profile reaches
+\code{optimum\_radius\_ee\_frac} (0.95) of its flux -- a stability
+convention that keeps the aperture correction small and well measured.
+The alternative \code{snr} maximises the point-source S/N
+$E(r)/\sigma(r)$ on the same profile, where $E(r)$ is the median CoG
+and $\sigma(r)$ is the measured scatter of annulus-corrected blank
+apertures across the frame (so resampling correlation and residual sky
+structure enter, not just per-pixel noise), floored at
+\code{aperture\_snr\_min\_ee\_frac} enclosed flux
+\citep{howell1989snr}. When the noise curve cannot be measured the
+selection falls back to the EE radius with a warning.
 
 \textbf{Aperture correction.} \code{compute\_aperture\_correction}
 measures the offset between the adopted aperture and the CoG total on
@@ -800,7 +834,15 @@ error). The correction is embedded in the zero-point rather than applied
 to individual fluxes: ZP$_{\rm AP}$ is fitted on raw \code{flux\_AP} and
 therefore already contains the aperture loss, while the measured
 correction is stored for the AP/PSF scale cross-check of
-Section~\ref{sec:zeropoint}.
+Section~\ref{sec:zeropoint}. On subtraction epochs the convention is
+maintained through a residual term: when the difference image carries a
+different PSF and the photometry aperture was rescaled to it
+(Section~\ref{sec:subtraction}), the enclosed fraction of the delivered
+diff-PSF model at the rescaled radius defines
+\code{aperture\_correction\_diff\_resid} (with a 0.003~mag model-error
+floor on its error), which shifts the AP inst$\to$calibrated conversion
+on those epochs so the difference-image aperture lands on the same
+total-flux scale the ZP was fitted on.
 
 The mechanism is small enough to fit in a snippet
 (Figure~\ref{fig:toy_aperture}): the net flux is the aperture sum minus
@@ -1004,16 +1046,44 @@ the seed so the reported flux cannot belong to a neighbour;
 \textbf{Fitters.} Three engines are available. The default is bounded
 Levenberg-Marquardt least squares. \code{use\_poisson\_likelihood\_fitter}
 selects a Poisson maximum-likelihood fit (step-projected to honour the
-positive-flux bound, \code{poisson\_*}). Above
-\code{perform\_emcee\_fitting\_s2n} (S/N$>10$ by default) the LSQ solution
-is refined by an affine-invariant MCMC \citep{foreman2013emcee} that
+positive-flux bound, \code{poisson\_*}). Below
+\code{perform\_emcee\_fitting\_s2n} (S/N$<10$ by default) the LSQ solution
+is refined by an affine-invariant MCMC \citep{foreman2013emcee} --
+faint sources are where the covariance approximation is least
+trustworthy -- that
 samples position, flux, and local sky with proper uncertainty
 propagation, using \code{emcee\_nwalkers}, adaptive length
 (\code{emcee\_adaptive\_tau\_target}, \code{emcee\_early\_stop}), burn-in
 fraction, thinning, and convergence diagnostics that feed the quality
-flags. Reported flux errors carry the fit covariance inflated by
-$\sqrt{\chi^2_{\rm red}}$ where appropriate, plus the SFFT kernel-model
-term of Section~\ref{sec:subtraction}.
+flags.
+
+\textbf{Flux-error chain.} \code{flux\_PSF\_err} is assembled in stages.
+The fit covariance is first inflated per source by
+$\mathrm{clip}(\sqrt{\chi^2_{\rm red}},1,10)$ -- residuals larger than
+the noise model predict inflate the error, but never deflate it -- and
+then by the empirical noise factor $\eta$, measured on the same image at
+the matched-filter tophat scale ($0.6\times$FWHM, the noise-equivalent
+radius of a PSF-weighted sum): the $\chi^2$ term sees only per-pixel
+residual scatter, which resampling correlation leaves unchanged, so the
+empty-aperture test carries that correction instead. Next added in
+quadrature is the local-background subtraction term
+$\sigma_B\,|\mathrm{d}A/\mathrm{d}B|$, where $\sigma_B$ is the standard
+error of the annulus median each fit actually used and
+$|\mathrm{d}A/\mathrm{d}B|$ the fitted amplitude's sensitivity to that
+constant -- coherent across the fit window, so invisible to both
+rescalers. Finally a fractional model-error floor,
+$\max(\code{psf\_flux\_err\_model\_frac},\,$held-out scatter$)\times|F|$,
+covers a smoothly wrong ePSF (ensemble bias, spatial or brightness-regime
+mismatch): the held-out validation of Section~\ref{sec:epsf} rebuilds
+the model on a 70\% subset and measures the median fractional flux
+scatter on the stars it never saw (\code{psf\_holdout\_*}, reported in
+\code{PSFHO*} header cards). The statistical component
+(\code{flux\_err\_stat}) is kept separately for the injection-recovery
+uncertainty calibration of Section~\ref{sec:limits}; position errors
+carry the same $\chi^2\times\eta$ scale. On subtraction epochs the SFFT
+kernel-model and flux-scale-discrepancy terms of
+Section~\ref{sec:subtraction} join in quadrature downstream, as do the
+Scorr variance weights described there.
 
 \textbf{Detection statistic.} Alongside photometry, the code evaluates a
 matched-filter probability \citep{zackay2016proper}: for the
@@ -1022,16 +1092,51 @@ the fitted position,
 \begin{equation}
 a=\frac{\sum_i w_i p_i d_i}{\sum_i w_i p_i^2},\qquad
 z=a\sqrt{\sum_i w_i p_i^2},\qquad
-\mathrm{prob\_detect}=\Phi\!\left(\frac{z}{\kappa}\right),
+\mathrm{prob\_detect}=\Phi\!\left(\frac{z}{\kappa}\right)\,w_{\rm shape},
 \end{equation}
 with $w_i=1/\sigma_i^2$, $p_i$ the unit-flux ePSF, and
-$\kappa=\mathrm{clip}(\sqrt{\chi^2_{\rm red}},1,10)$. The statistic is
-signed (oversubtraction dips drive prob$\to0$) and is suppressed when a
-narrower, broader, or dipole-shaped template fits the box better than the
-PSF. It feeds both the detection rescue of
-Section~\ref{sec:detection} and the empirical false-alarm veto, which
-evaluates the same statistic at $\sim$60 blank annulus sites
-(3--8$\times$FWHM) around the target.
+$\kappa=\mathrm{clip}(\sqrt{\chi^2_{\rm red}},1,10)$ -- the same
+inflation applied to the flux errors, so noise-inconsistent residuals
+pull the score toward 0.5. The statistic is signed by the best
+amplitude (oversubtraction dips drive prob$\to0$ rather than reporting
+a high unsigned significance), $z$ is reported as \code{mf\_snr} and
+$z^2$ as the $\chi^2$ improvement \code{delta\_chi2} over $H_0$, and
+the chi2-deflated significance $z/\kappa$ is kept as \code{mf\_z\_eff}
+for the detection gate. The shape factor $w_{\rm shape}$ suppresses
+the probability when a narrower (cosmic-ray-like) or broader
+(extended-source) Gaussian, or a PSF dipole at any of four
+orientations (the misregistration-residual morphology), explains the
+box better than the PSF does; because it is a model comparison, real
+sources are not penalised when the noise model is merely
+underestimated across the board. Forced photometry supplies the
+position a priori, so no look-elsewhere trials factor applies.
+\code{prob\_detect} is a heuristic score, not a calibrated FAP -- it
+feeds the detection rescue of Section~\ref{sec:detection}, while the
+empirical false-alarm veto measures the actual null by evaluating the
+same statistic at $\sim$60 blank annulus sites (3--8$\times$FWHM)
+around the target.
+
+\textbf{Scan map.} With \code{detection\_mf\_map} the same statistic is
+evaluated once per frame over every pixel -- the working image,
+weighted by the propagated per-pixel noise, convolved with the local
+difference-image PSF and normalised by the matched-filter norm
+(a backend-agnostic $S_{\rm corr}$-equivalent; the optional
+\code{detection\_mf\_map\_astrometric} folds the misregistration term
+$\sigma_{\rm ast}^2|\nabla I|^2$ into the propagated map variance so
+bright sources de-weight coherently). The map is written as
+\code{mfsig\_<image>.fits} and sampled at the target into the
+\code{mf\_map\_*} columns: \code{mf\_map\_snr} the raw scan
+significance, \code{mf\_map\_zcal} the same divided by the local null
+width (``sigma of this annulus'' rather than a universal $5\sigma$),
+and \code{mf\_map\_pfalse} with its Beta 16/84\% bounds
+\code{mf\_map\_pfalse\_lo/hi} -- the tail fraction of a
+position-scanned (max-filtered over
+\code{detection\_mf\_map\_scan\_radius\_px}) annulus null, symmetric by
+construction with the fitted-position statistic it gates. These feed
+the scan-map rescue leg, the map-derived FAP veto, and the
+marginal-claim corroboration of Section~\ref{sec:detgates}; the map is
+skipped for LUTRA, whose written product is a reconstruction render,
+not a pixel difference.
 
 %======================================================================
 \section{Reference catalogues and photometric systems}
@@ -1052,11 +1157,22 @@ GaiaXPy \citep{weiler2023gaiaxpy} and SVO filter transmission curves
 \citep{henden2016apass}, \code{2mass} \citep{skrutskie2006twomass},
 \code{legacy} (DESI Legacy Imaging Surveys; \citealp{dey2019legacy}),
 \code{skymapper} \citep{wolf2018skymapper}, \code{tic} (TESS Input
-Catalog; currently excluded from the \code{auto} scan as untested), and
-\code{custom} (user CSV; \code{catalog\_custom\_fpath}). Query geometry
+Catalog; currently excluded from the \code{auto} scan as untested),
+\code{custom} (user CSV; \code{catalog\_custom\_fpath}), and
+\code{gaia\_custom} -- a curve-map custom catalogue built by convolving
+Gaia XP spectra with user-supplied band transmission curves
+(\code{catalog.transmission\_curve\_map}), which synthesises calibrator
+magnitudes through the measured instrumental bandpass and removes the
+bandpass-mismatch term for non-stellar SEDs (superseding
+\code{apply\_colorterms}, and requiring Gaia XP coverage of the field).
+Query geometry
 follows the image footprint rather than a blind cone around the target
 (\code{region\_*}), with coverage-aware recentering when the catalogue
-does not fill the frame (\code{coverage\_recenter\_min}).
+does not fill the frame (\code{coverage\_recenter\_min}). Gaia-based
+backends propagate proper motions to the observation epoch under
+\code{catalog.gaia\_epoch\_propagation} (default on); non-Gaia
+catalogues publish no proper motions, so their mean-epoch positions are
+an irreducible cross-match uncertainty absorbed by the match radius.
 
 Catalogue rows are cleaned before calibration: magnitude range
 (\code{zeropoint.faint\_mag\_limit}, \code{bright\_mag\_limit}),
@@ -1095,11 +1211,11 @@ calibrators to optical fits.
 aperture and the PSF measurements of each matched calibrator,
 \begin{equation}
 \Delta m_i \;=\; m_{{\rm cat},i}-m_{{\rm inst},i}
-\;=\; \mathrm{ZP}+\sum_{k=1}^{n} c_k\,(C_{1,i}-C_{2,i})^{k}
+\;=\; \mathrm{ZP}+c_1\,(C_{1,i}-C_{2,i})
 \end{equation}
-(polynomial orders $n=1,2$ via \code{color\_term\_poly\_order}, or a
-piecewise-linear form with \code{color\_term\_n\_segments}$>1$ segments
-and a fitted break), where $C_{1}-C_{2}$ is the default colour for the
+(a linear colour term; \code{color\_term\_n\_segments}$=2$ switches to a
+continuous two-segment piecewise line with a grid-searched breakpoint),
+where $C_{1}-C_{2}$ is the default colour for the
 band from \code{filters.yml}. Zero-points are fitted on raw instrumental
 magnitudes, so the aperture ZP embeds the aperture correction; a pure
 intercept (no colour term) is fitted when
@@ -1111,10 +1227,23 @@ coordinates, \code{mcmc\_n\_walkers/burn/steps} with an autocorrelation
 stop at \code{mcmc\_tau\_factor}) and \code{odr} (orthogonal distance
 regression; \citealp{boggs1987odr}). \code{ransac} is a deprecated
 alias for \code{odr}: it always dispatched to the same clipped ODR
-engine, never a separate RANSAC implementation. Calibrator
-outliers are rejected by iterative sigma clipping capped at
-\code{sigma\_clip\_max} seeded at a robust mode; a fast path accepts a
-clean fit early (\code{fast\_path\_max\_mad}).
+engine, never a separate RANSAC implementation. Both engines anchor on
+the densest $\Delta m$ locus (a binned mode, not the median) so a
+contaminating population near 50\% cannot drag the start point between
+loci, and a calibrator must first pass
+\code{min\_calibrator\_snr} (default 10) -- nearer the detection floor,
+calibrators enter preferentially on positive noise fluctuations and the
+recovered ZP is biased low by a selection effect no fit can see.
+Outliers are rejected by iterative clipping seeded at the mode and
+capped at \code{sigma\_clip\_max}, but the gate is a per-point pull,
+$|\delta_i|<3\sqrt{\mathrm{MAD}_{\rm clip}^2+\sigma_i^2}$, so a
+discrepant low-error source faces a tight gate instead of hiding inside
+the locus scatter; a fast path accepts a
+clean fit early (\code{fast\_path\_max\_mad}). When the rejected points
+themselves cluster on a second $\Delta m$ locus, a warning is logged --
+every internal diagnostic measures dispersion \emph{within} the
+retained locus, and a majority contaminant locus still wins the
+anchor.
 
 \textbf{Extensions.} An optional spatial ZP surface
 (\code{spatial\_zp\_surface}: low-order polynomial in detector
@@ -1122,25 +1251,36 @@ coordinates adopted only on a significant F-test improvement and bounded
 by \code{max\_correction\_mag}) models vignetting/illumination
 residuals.
 
-\textbf{Zero-point error model.} The reported
-\code{zeropoint\_error} combines in quadrature the statistical error on
-the mean (formal weighted error inflated by $\chi^2/\mathrm{dof}$ when
-residuals exceed claimed errors, floored at the standard error of the
-inlier median) and \code{zeropoint.systematic\_err} (default $0.02$~mag)
-for field-correlated calibration systematics;
+\textbf{Zero-point error model.} Before the mean is taken, each
+calibrator's claimed variance is floored at the converged inlier
+locus's MAD$^2$ -- a low-error point inside a broad locus may be
+down-weighted but may not dominate the mean through an over-optimistic
+error bar -- and no single source may carry more than 50\% of the total
+weight. The reported
+\code{zeropoint\_error} then accumulates, in order: the formal weighted
+error $1/\sqrt{\sum_i w_i}$, inflated by $\sqrt{\chi^2/\mathrm{dof}}$
+when residuals exceed claimed errors; a small-sample floor
+($0.02\cdot(5-N)/5$~mag for $N<5$, never below 0.001~mag); a scatter
+floor at the standard error of the inlier median,
+$1.858\,\mathrm{MAD}/\sqrt{N}$; a bootstrap floor
+(\code{bootstrap\_resamples}: the SE of resampled inlier medians);
+and a spatial block-bootstrap floor that estimates the effective number
+of independent calibrators (\code{zp\_*\_neff}) and engages when
+residuals correlate across the detector (block SE $>1.5\times$ the iid
+value). With a colour term fitted, the slope uncertainty enters as
+$|c_{\rm err}\cdot\bar{C}|$. Finally \code{zeropoint.systematic\_err}
+(default $0.02$~mag) is added in quadrature for field-correlated
+calibration systematics (catalogue ties, bandpass mismatch, flat-field
+residuals) that do not average down with $N$;
 \code{zeropoint\_scatter} reports the robust dispersion
 $\mathrm{MAD}\times1.4826$ of the inlier locus and
-\code{zeropoint\_error\_stat} the pre-systematic component. Bootstrap
-resampling (\code{bootstrap\_resamples}) provides the sampling
-distribution. A spatial block-bootstrap estimates the effective number
-of independent calibrators (\code{n\_eff}) and inflates the error when
-residuals correlate across the detector.
+\code{zeropoint\_error\_stat} the pre-systematic component.
 
 \textbf{Target magnitudes.} For each photometry channel,
 $m_{\rm cal}=m_{\rm inst}+\mathrm{ZP}+c\,(C_{\rm target})$. When the
-target has catalogue colours (a known variable) the actual colour term
-applies; for a transient with unknown colour the median calibrator colour
-is adopted and both $|c|\,\sigma_{\rm colour}$ and
+target has catalogue colours (a known variable) its own colour applies;
+for a transient with unknown colour the median calibrator colour $\bar{C}$
+is adopted and both $|c|\,\sigma_C$ (the calibrator colour scatter) and
 $|c_{\rm err}|\,|\bar{C}|$ are added as systematics
 (Section~\ref{sec:errors}).
 
@@ -1220,9 +1360,11 @@ is propagated as a flux-scale systematic
 
 \subsection{Subtraction backends}
 
-\code{Templates.subtract} runs one of three backends
-(\code{template\_subtraction.method}, with \code{auto} choosing by FWHM
-match):
+\code{Templates.subtract} runs one of four backends
+(\code{template\_subtraction.method}; \code{auto} selects ZOGY for
+well-sampled, PSF-matched frames and whenever SFFT's kernel would be
+under-constrained by the matched-source count, else SFFT, and the
+in-subtract cascade still falls through on failure):
 
 \begin{itemize}[leftmargin=1.6em,itemsep=1pt]
 \item \textbf{SFFT} \citep{hu2022sfft,russell2022sfft} (default,
@@ -1261,21 +1403,87 @@ match):
   astrometric noise floor (\code{zogy\_astrometric\_noise\_floor\_px}),
   adaptive Wiener filtering, score-image output
   (\code{zogy\_write\_score\_images}), and NaN filling.
+\item \textbf{LUTRA} (\code{lutra}, experimental;
+  \citealp{schlanger2026lutra}): a super-resolution subtraction that
+  treats the band template folder as a set of undersampled,
+  same-grid reference frames rather than a single stacked template
+  (\code{lutra\_reference\_dir} can point at earlier same-camera
+  epochs). Frames off the science pixel grid are skipped with warnings,
+  never silently resampled; the products are a flux-conserving
+  difference on the science grid plus a super-resolution map. Because
+  its written product is a reconstruction render rather than a pixel
+  difference, the Scorr significance map and matched-filter scan map of
+  Section~\ref{sec:psfphot} are skipped for LUTRA epochs.
 \end{itemize}
 
 \subsection{Difference-image quality}
 
-Post-subtraction checks include the flux-scale discrepancy
-(\code{sfft\_fscal\_phot\_sanity\_frac}, aperture-level cross-checks),
+Post-subtraction checks include the flux-scale discrepancy (below),
 static-source residual statistics, and a residual-artifact masker that
 locates PSF-mismatch dipoles (positive/negative lobe pairs) and masks
 them for subsequent photometry (\code{residual\_artifact\_*}). The
 difference header records \code{CONVD}\slash\code{FORCECON} so downstream code
 knows which frame was convolved (this matters for the correct PSF to fit
-on the difference image). The SFFT kernel's spatial model contributes a
-fractional flux error folded into PSF photometry
-(\code{psf\_kernel\_model\_err\_frac}), and the difference image carries
-$\mathrm{Var}\approx\sigma_{\rm sci}^2+\sigma_{\rm tpl}^2$ noise.
+on the difference image).
+
+\textbf{Flux-scale discrepancy.} SFFT's kernel solve returns a flux
+scale (\code{FSCAL\_CONV}) that can disagree with the aperture-level
+photometric ratio (\code{FSCAL\_PHOT}, sanity-guarded by
+\code{sfft\_fscal\_phot\_sanity\_frac}) by several percent. For
+CONVD=SCI the residual is a multiplicative error shared by the
+transient and every source, so the difference image is corrected by
+FSCAL\_PHOT/FSCAL\_CONV within a guarded range; for CONVD=REF the
+transient stays in native science units and no correction applies.
+Where a discrepancy above $\sim$3\% remains uncorrected, it is folded
+into the photometric error budget as a fractional flux term
+(\code{flux\_scale\_discrep\_frac}), and the percentage itself is
+reported as the \code{flux\_scale\_discrep\_pct} column. ZOGY bypasses
+all of this -- its kernel is unit-sum, so a transient is already in
+science units -- and the empirically measured aperture-noise inflation
+(\code{DIFFAINF}) likewise stays a header diagnostic: the
+injection-based uncertainty calibration of Section~\ref{sec:limits} is
+the mechanism that corrects correlated noise, and a parallel
+multiplicative scaling would double-correct it.
+
+\textbf{Propagated difference variance.} Rather than quoting
+$\mathrm{Var}\approx\sigma_{\rm sci}^2+\sigma_{\rm tpl}^2$, the pipeline
+propagates a per-pixel variance
+\begin{equation}
+V_D \;=\; \sigma_{\rm diff}^2
+\;+\; V_{\rm Poisson}(\mathrm{SCI}) + V_{\rm Poisson}(\mathrm{REF})
+\;+\; \sigma_{\rm ast}^2\,|\nabla R_{\rm matched}|^2
+\end{equation}
+(\code{subtraction/significance.py}), where $\sigma_{\rm diff}$ is the
+\emph{measured} blank-sky difference noise -- folding the matching
+kernel's net noise amplification (its $L^2$ gain plus the resampling
+correlation a first-principles model cannot see) into one scalar floor
+-- the source-Poisson terms of both inputs are propagated through the
+squared realised kernel when the SFFT solution supplies one (else an
+empirical factor recovered from the same blank-sky budget, labelled
+\code{empirical}/\code{empirical-fallback}), and the last term is the
+misregistration variance of the matched reference with per-axis
+$\sigma_{\rm ast}$ from the alignment residual RMS. The product
+$S_{\rm corr}=D/\sqrt{V_D}$ is the difference-image significance map
+fed to the matched-filter scan of Section~\ref{sec:psfphot}, and
+$V_D$ itself feeds photometry: with
+\code{use\_scorr\_variance\_weights} (default on) the target PSF and
+aperture fits weight pixels by an equivalent-background map
+(\code{photometric\_bkg\_error}) chosen so the fitter's
+\code{calc\_total\_error} lands exactly on $\sqrt{V_D}$ -- pixels on
+bright reference or steep gradients are down-weighted and the reported
+flux error reflects local variance rather than the blank-sky floor.
+\code{scorr\_residual\_reweight\_iters} then reruns the target fit
+with corrupted pixels (PSF-model residuals inconsistent with $V_D$)
+quadratically deweighted from
+$|z|>\,$\code{scorr\_residual\_reweight\_zsoft}$=3$, capped at
+\code{scorr\_residual\_reweight\_cap}$=64$ past
+\code{scorr\_residual\_reweight\_zhard}$=9$; \code{photometry\_flags} records
+\code{scorr\_resid\_reweighted}\slash\code{scorr\_variance\_failed} and
+the limiting-magnitude trials share the same $\sqrt{V_D}$ convention
+(\code{scorr\_variance\_bkg\_map}) so trial and delivered errors agree.
+The SFFT kernel's spatial model separately contributes a fractional
+flux error folded into PSF photometry
+(\code{psf\_kernel\_model\_err\_frac}).
 
 The end result is the familiar three-panel picture of
 Figure~\ref{fig:toy_subtraction}: once the template is aligned,
@@ -1314,9 +1522,13 @@ surrounding sky, tolerating structured host-galaxy backgrounds.
 \subsection{Detection decision}
 \label{sec:detgates}
 
-\code{main.py::\_decide\_detection} combines independent gates; a
-measurement is reported as a detection only when it survives all
-applicable ones:
+\code{core/detection.py::decide\_detection} is the pipeline's selection
+function: the same routine gates the real photometry and the
+injection/recovery trials of Section~\ref{sec:limits}, so the
+completeness estimate answers the question the light curve is subject
+to. A measurement is reported as a detection only when it survives all
+applicable gates; the provenance is recorded in
+\code{detection\_reason}:
 
 \begin{enumerate}[leftmargin=2em,itemsep=0.5pt]
 \item \textbf{S/N} $\ge$ \code{detection\_limit} (default 3; the
@@ -1328,29 +1540,60 @@ oversubtraction dips; inverted fits reverse the sign convention).
 \item \textbf{AP/PSF sign consistency}
 (\code{detection\_flux\_consistency}): opposite signs flag a
 subtraction artifact.
-\item \textbf{Centroid veto}: the fitted position must lie within
-\code{detection\_max\_offset\_arcsec} of the target (larger offsets mean
-the fit locked onto a neighbour or artifact).
+\item \textbf{AP-fallback rescue}: a sub-threshold PSF S/N is promoted
+when the aperture S/N clears
+\code{detection\_ap\_fallback\_ratio}$\times$ the threshold (AP being
+less sensitive to PSF-model mismatch on faint sources) -- under the
+same flux-sign and fit-quality vetoes, so the fallback cannot undo an
+artifact rejection.
+\item[\textit{5b.}] \textbf{Matched-filter rescue}: the photometric S/N
+carries every error-budget term (kernel model, flux-scale discrepancy),
+so a real signal can fail the gate purely because its reported error is
+inflated; the matched-filter statistic of Section~\ref{sec:psfphot} is
+insensitive to multiplicative scale systematics and can promote the
+point back. Two legs, under the same quality gates: the analytic box
+statistic (\code{mf\_z\_eff}, or raw \code{mf\_snr}) reaching
+\code{detection\_mf\_snr\_min} with
+\code{prob\_detect}$\ge$\code{detection\_mf\_prob\_min}, or the scan-map
+statistic (\code{mf\_map\_zcal}, else \code{mf\_map\_snr}) reaching
+\code{detection\_mf\_map\_snr\_min} corroborated by measured evidence
+that the image's own null rarely reproduces it --
+\code{mf\_map\_pfalse\_hi}$\le$\code{detection\_empirical\_max\_pfalse}.
+A rescue promoted without a finite empirical FAP is marked
+\code{detection\_unvalidated} (the \code{DETECTION\_UNVALIDATED}
+quality-flag bit).
 \item \textbf{Empirical FAP veto}: \code{prob\_detect} is evaluated at
 \code{detection\_empirical\_trials} blank annulus sites (3--8$\times$FWHM)
 on the same image; if the fraction reaching the target's value exceeds
 \code{detection\_empirical\_max\_pfalse} (and S/N $<$
 \code{detection\_empirical\_snr\_max}), the point is rejected as a
-correlated-noise fluctuation.
+correlated-noise fluctuation. When the scan map exists the veto can
+equally fire on its fully sampled null: the lower credible bound
+\code{mf\_map\_pfalse\_lo} must exceed the cap, so binomial noise in the
+tail estimate alone never demotes a point.
+\item[\textit{6b.}] \textbf{Marginal-claim corroboration}: a primary-S/N
+detection below \code{detection\_mf\_corroborate\_snr\_max} must
+additionally carry positive evidence -- the same
+\code{mf\_map\_pfalse\_hi}$\le$ cap the map rescue meets. A claim whose
+tail interval merely straddles the cap would otherwise slip through the
+FAP veto on an uninformative bound. The check fails open when the bound
+is absent (no scan map, LUTRA, unpopulated trials).
+\item \textbf{Centroid veto}: the fitted position must lie within
+\code{detection\_max\_offset\_arcsec} of the target (larger offsets mean
+the fit locked onto a neighbour or artifact).
 \end{enumerate}
 
-Two rescue channels counter false rejections: an aperture-SNR fallback
-(\code{detection\_ap\_fallback\_ratio}$\times$ threshold, AP being less
-sensitive to PSF-model mismatch on faint sources) and a matched-filter
-rescue (\code{detection\_mf\_snr\_min} with
-\code{prob\_detect}$\ge$\code{detection\_mf\_prob\_min} and positive flux;
-the empirical-FAP and centroid vetoes still apply). Non-detections report
-an upper limit at the second entry of
+Non-detections report an upper limit at the second entry of
 \code{limiting\_magnitude.snr\_thresholds} (SNU convention, default 5):
 the multi-threshold limiting magnitude machinery of
 Section~\ref{sec:limits} when available, else the 50\%-completeness
-limit. Every epoch also carries the \code{quality\_flags} bitmask
-(Section~\ref{sec:outputs}).
+limit. On subtraction epochs an advisory target check
+(\code{verify\_subtraction\_target}) compares the locally calibrated
+matched filter at the requested and fitted positions and writes
+\code{detection\_check}\slash\code{magnitude\_check} columns without
+changing the verdict. Every epoch also carries the \code{quality\_flags}
+bitmask and the \code{epoch\_verdict} of
+Section~\ref{sec:outputs}.
 
 %======================================================================
 \section{Limiting magnitudes}
@@ -1387,6 +1630,24 @@ their measured scatter and rescales the reported errors when they
 systematically under- or over-estimate the true noise
 (\code{uncal\_apply}, clipped to \code{uncal\_factor\_clip}).
 
+On subtraction epochs the trial noise model matches the delivered fit's
+convention: where the target fit used Scorr weighting, the per-pixel
+RMS seen by the trials is \code{scorr\_variance\_bkg\_map} -- the
+equivalent-background map whose \code{calc\_total\_error} output is
+$\sqrt{V_D}$ -- so the trial S/N and the uncertainty-calibration factor
+measure the same propagated variance the reported error does (and the
+\code{uncal\_factor\_clip} applies symmetrically in both directions).
+Trials exercise the detection gates of Section~\ref{sec:detgates}
+nearly identically: the $\chi^2$ veto, the sign-consistency check, the
+AP fallback, and -- when the scan map exists -- the map rescue leg and
+map-FAP veto all fire as in production (scan-statistic linearity lets a
+trial populate the map fields from $z_{\rm frame}+z_{\rm stamp}$). The
+analytic matched-filter rescue leg, the blank-site empirical-FAP veto,
+and the centroid veto structurally cannot fire in trials; the former
+makes reported limits slightly shallower (conservative), the vetoes
+slightly deeper, and which wins is unmeasured -- the limit is a bound
+with an unquantified gap, not a guaranteed conservative number.
+
 The recipe in miniature is Figure~\ref{fig:toy_limits}: injected
 sources fade through the detection threshold, the recovered fraction
 as a function of magnitude is the completeness curve, and its 50\%
@@ -1412,8 +1673,8 @@ curve; the limit is the 50\% point, $m_{50}$.}
 An optional host-surface-photometry stage
 (\code{host\_model.enabled}) subtracts a smooth galaxy model before
 photometry: SExtractor seeds feed a GALFIT run
-\citep{peng2002galfit} (\code{engine: galfit},
-\code{galfit\_path}) fitting \code{n\_sersic} S\'ersic components plus an
+\citep{peng2002galfit} (\code{galfit\_path})
+fitting \code{n\_sersic} S\'ersic components plus an
 optional nuclear point source within \code{fit\_radius\_fwhm}, the target
 position being held fixed or excluded from the model seeds
 (\code{hold\_target\_position}, \code{seed\_exclude\_target\_fwhm}). The
@@ -1437,16 +1698,23 @@ Per-image products land next to the science frame under
 difference image;
 \item a per-image CSV with the target row: positions (catalogue seed and
 fitted centroid), \code{flux\_ap/flux\_AP}, \code{flux\_psf/flux\_PSF} and
-errors, S/N per channel, instrumental and calibrated magnitudes in the
+errors (plus the statistical components \code{flux\_*\_err\_stat}), S/N per
+channel, instrumental and calibrated magnitudes in the
 image band, \code{reduced\_chi2}, \code{prob\_detect}, \code{mf\_snr},
-empirical \code{p\_false}, detection flag, limiting magnitudes at each
-threshold, the \code{psf\_model} used, and the \code{quality\_flags}
-bitmask;
+\code{mf\_z\_eff}, the scan-map \code{mf\_map\_*} fields,
+\code{empirical\_p\_false}, detection flag plus its
+\code{detection\_reason} provenance and \code{detection\_unvalidated}
+mark, limiting magnitudes at each
+threshold, subtraction diagnostics (\code{flux\_scale\_discrep\_pct},
+the \code{sub\_tgt\_*} target-local cards), the \code{psf\_model} used,
+and the \code{quality\_flags} bitmask with its
+\code{epoch\_verdict}\slash\code{degradation\_count}\slash%
+\code{psf\_relaxed\_cuts} summary;
 \item diagnostic plots (aperture curve of growth, ePSF build residuals,
 ZP locus, alignment vector maps, injection-recovery completeness),
 written as \code{plot\_format};
-\item the per-image \code{LOG\_<base>.log} (full DEBUG) and
-\code{Alignment\_<base>.json} metrics.
+\item the per-image \code{LOG\_<base>.log} (INFO-level, DEBUG at
+verbosity 3) and \code{Alignment\_<base>.json} metrics.
 \end{itemize}
 
 The \code{quality\_flags} integer combines per-epoch conditions
@@ -1455,7 +1723,7 @@ classify unusable versus cautionary measurements for light-curve
 consumers. It is aggregated from the per-channel diagnostics already in
 the row: the photometric fitter's own flags, mask and annulus fractions,
 the zeropoint availability, and the difference-image quality
-class, plus - for rows claimed as detections - the S/N,
+class, plus -- for rows claimed as detections -- the S/N,
 reduced-$\chi^2$, and flux-sign gates. Claimed-measurement gates apply
 only to claimed detections, so a routine upper limit is never counted
 fatal; calibration and subtraction verdicts apply to every row because
@@ -1466,8 +1734,9 @@ Flags travel with the values they qualify rather than masking them:
 calibrated magnitudes and fluxes stay populated even for flagged epochs
 (the ZTF forced-photometry convention), so consumers must select on the
 flag columns and not infer quality from NaNs. The columns a light-curve
-consumer should consult are \code{quality\_flags} (the combined
-verdict), \code{photometry\_flags} (pipeline veto tokens such as
+consumer should consult are \code{epoch\_verdict} (the one-word summary:
+\code{ok}, \code{degraded}, or \code{no\_result}), \code{quality\_flags}
+(the bitmask behind it), \code{photometry\_flags} (pipeline veto tokens such as
 \code{target\_mask\_gt90}),
 \code{zp\_*\_neff} and \code{zp\_*\_nsrc} (effective and raw calibrator
 counts behind the zeropoint),
@@ -1475,6 +1744,23 @@ counts behind the zeropoint),
 subtracted epoch), and \code{limit\_consistent} (agreement between the
 injection-based and analytic depth estimates). The photometry table's
 \code{Flags} column joins the per-epoch tokens for each row.
+
+The \code{epoch\_verdict} is a compound-degradation accounting rather
+than a per-gate verdict: the per-epoch load is the number of set
+\code{quality\_flags} bits plus \code{psf\_relaxed\_cuts} (ePSF vetting
+cuts keep-floor relaxed to retain the pool, \code{PSFNCUTR} in the PSF
+FITS header -- relaxations that never enter the bitmask). At or above
+\code{max\_epoch\_degradations} (default 8) the epoch is
+\code{no\_result} -- an explicit non-result, because correlated
+relaxations triggered by the same field difficulty defeat the per-gate
+flags; a fatal flag on a claimed detection also yields
+\code{no\_result}, while a fatal flag on a non-detection stays
+\code{degraded} (the delivered product there is the upper limit, which
+the failed fit does not produce). \code{degraded} means usable with
+caution; \code{unknown} means the bitmask itself was missing, so a CSV
+truncation can never read as a clean epoch. The \code{Output\_*.csv} is
+the \code{restart: false} done-marker, written atomically after every
+per-image artifact completes.
 
 \begin{table}[ht]
 \centering\small
@@ -1488,7 +1774,8 @@ Bit range & Flags \\
 8--12 & PSF: few stars, poor fit, spatial variation, undersampled, model mismatch \\
 16--25 & fitting: low S/N, non-convergence (LSQ/MCMC), low ESS, at bound, \\
        & \hspace{1em} suspicious residuals, crowded, negative flux, MCMC fallback, degeneracy \\
-26--30 & pipeline: no/few-star zero-point, poor alignment \\
+26--30 & pipeline: no/few-star zero-point, unvalidated detection rescue, \\
+       & \hspace{1em} subtraction risk local to the target, poor alignment \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -1527,11 +1814,33 @@ differential_photometry(output_csv, method="PSF")      # vs reference ensemble
 %======================================================================
 
 The reported magnitude error on a target epoch combines, in quadrature,
-the terms in Table~\ref{tab:errors}. The convention
+the terms in Table~\ref{tab:errors}: the instrumental-magnitude error
+(\code{inst\_*\_err}, which already carries the whole per-channel flux chain)
+plus the calibration terms applied when the zero-point is attached.
+The convention
 $\sigma_m=1.0857/(\mathrm{S/N})$ is uniform across aperture, PSF, and
 limiting-magnitude outputs, and every term is quality-gated rather than
-silently dropped: missing terms are absent only when the corresponding
-stage did not run.
+silently dropped: a term is absent only when the corresponding stage did
+not run, and a non-finite term dropped while the magnitude itself is
+finite raises a warning and the \code{mag\_err\_terms\_missing} flag --
+the reported error is then a lower bound on the intended budget. A
+non-finite magnitude and its error are nulled together so a finite
+error can never decorate a failed fit.
+
+Two structural conventions matter for interpreting the numbers. First,
+the statistical component of each flux error is kept separately
+(\code{flux\_PSF\_err\_stat}\slash\code{flux\_AP\_err\_stat}): the terms
+injection trials can exercise --
+fit covariance, $\chi^2$ and $\eta$ scaling, local-background
+subtraction noise -- live there, while the model-error floor lives only
+in \code{flux\_PSF\_err}, so the uncertainty calibration of
+Section~\ref{sec:limits} rescales exactly the component the trials
+measured and not systematics they never saw. Second, on subtraction
+epochs the per-pixel noise input to the fits is the propagated
+difference variance $V_D$ of Section~\ref{sec:subtraction}, not the
+rescaled background RMS, so the reported error reflects the local
+variance at the target -- brighter reference, steeper gradients, or
+residual-deweighted pixels all move it accordingly.
 
 \begin{table}[ht]
 \centering\small
@@ -1544,16 +1853,47 @@ Term & Origin & Configuration \\
 source Poisson $+$ sky $+$ read noise & aperture/PSF fit & header \code{GAIN}, \code{RDNOISE} \\
 annulus estimator noise & local-sky subtraction & annulus sizing \\
 resampling/noise correlation & empirical factor $\eta$ & \code{empirical\_noise\_factor} \\
-PSF fit covariance & LSQ/MCMC posterior & fitter, $\chi^2$ inflation \\
+PSF fit covariance & LSQ/MCMC posterior & fitter, $\mathrm{clip}(\sqrt{\chi^2_{\rm red}},1,10)$ \\
+local-background subtraction & $\sigma_B\,|\mathrm{d}A/\mathrm{d}B|$ & per-source annulus radii \\
+ePSF model error & held-out validation & \code{psf\_holdout\_*}, \code{psf\_flux\_err\_model\_frac} \\
+difference variance weights & propagated $V_D$ (Scorr) & \code{use\_scorr\_variance\_weights}, \code{scorr\_residual\_reweight\_*} \\
 SFFT kernel model & spatial kernel systematics & \code{psf\_kernel\_model\_err\_frac} \\
+flux-scale discrepancy & uncorrected FSCAL residual & $>3\%$ residual $\to$ \code{flux\_scale\_discrep\_frac} \\
+LPI background infill & regression scatter & \code{lpi\_*} \\
 zero-point & stat $\oplus$ \code{systematic\_err} & \code{zeropoint.*} \\
-colour term (transient) & median-colour assumption & \code{color\_scatter}, slope error \\
-aperture correction & CoG total-vs-aperture & stored \code{aperture\_correction\_err} \\
+spatial ZP surface & correction covariance at target & \code{spatial\_zp\_surface} \\
+colour term (transient) & median-colour assumption & fitted slope and its error \\
+diff-aperture residual & EE-fraction bridge & \code{aperture\_correction\_diff\_resid\_err} \\
 systematic floor & flat-fielding, model error & \code{systematic\_error\_floor\_mag} \\
 uncal rescaling & injection-derived calibration & \code{limiting\_magnitude.uncal\_*} \\
 \bottomrule
 \end{tabular}
 \end{table}
+
+\textbf{What the budget does not see.} Several known systematics are
+bounded or flagged but not folded into \code{*\_err}, by design --
+they are properties of the calibration chain, not the per-epoch
+measurement, and no per-image diagnostic can measure them. The ZP is a
+natural-system \emph{stellar} calibration: a target whose SED differs
+from the field-star locus carries an unmodelled
+$c\,(C_{\rm target}-C_{\rm locus})$ term that evolves as its colour
+does (the standard S-correction problem;
+\code{catalog.transmission\_curve\_map} synthesises calibrator
+magnitudes through the measured bandpass when publication-critical
+absolute photometry needs it). A majority contaminant locus still
+captures the ZP anchor -- every error floor measures dispersion
+\emph{within} the retained locus, and the second-locus warning of
+Section~\ref{sec:zeropoint} is the only alarm. The ePSF ensemble is
+brightness-selected, typically 1--4~mag brighter than the target, so
+brighter-fatter-type broadening is validated at a different flux regime
+than the fit uses; with \code{psf\_spatial\_grid} off the model is also
+field-averaged, and residual PSF variation becomes a position-dependent
+flux offset the AP/PSF bridge cannot absorb. On undersampled frames
+aperture photometry carries an irreducible pixel-phase jitter
+($\pm4\%$ at FWHM$\,1.5$, falling to $\pm0.3\%$ at $2.5$), and the
+header gain and read noise are trusted throughout -- a wrong gain
+rescales every error bar silently. Each has a mitigation path in the
+configuration; none enters the reported error.
 
 %======================================================================
 \section{Reproducibility and performance}
@@ -1585,7 +1925,8 @@ fails (a diagnostic plot, a secondary catalogue, a cosmetic stage) the
 exception is caught and the run continues, with most such events
 recorded in the per-image log and the consequential ones surfaced as
 warnings or quality flags. Every stage writes to the per-image log
-regardless of console verbosity.
+regardless of console verbosity (INFO-level by default, DEBUG detail at
+verbosity 3).
 
 %======================================================================
 \appendix
@@ -1615,13 +1956,13 @@ Every leaf key in \code{default\_input.yml} was traced to a code
 reference: \code{scripts/audit\_config\_usage.py} searches the package
 source for each key name, and misses are checked by hand against dynamic
 key construction (formatted names, \code{startswith} iteration, whole-dict
-pass-through to external tools). The audit found twelve keys that were
+pass-through to external tools). The audit found thirteen keys that were
 either never read or read only as compatibility shims with no effect on
 the result (Table~\ref{tab:dead-params}); they have been removed from the
 schema and registered in
 \code{functions.py::\_CONFIG\_REMOVED\_KEYS}, so user configs that still
 carry them print a ``no longer used'' warning rather than an unknown-key
-error. All 900 remaining leaf parameters are consumed directly.
+error. All $\sim$1000 remaining leaf parameters are consumed directly.
 
 \begin{table}[ht]
 \centering\small
@@ -1631,6 +1972,7 @@ Key & Finding \\
 \midrule
 \code{wcs.code\_tolerance} & never read; no solver backend consumes it \\
 \code{host\_model.engine} & no engine dispatch; only galfit exists \\
+\code{template\_subtraction.zogy\_update} & never read \\
 \code{template\_subtraction.alignment\_clustered\_span\_frac} &
   coherent-cluster gate hardcodes a 0.25 span \\
 \code{template\_subtraction.alignment\_clustered\_quadrant\_frac} &
