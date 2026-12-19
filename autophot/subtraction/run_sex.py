@@ -672,6 +672,54 @@ class SExtractorWrapper:
             if len(high_snr) >= 5:
                 fwhm_subset = high_snr
 
+        # Bright-end preference: compact round galaxies are
+        # morphologically identical to slightly broader stars at fixed
+        # S/N, so no shape cut separates them - but they are rare at the
+        # bright end, where Galactic foreground stars dominate sparse
+        # fields.  When the pool is large enough, further restrict the
+        # width measurement to the brightest half by flux (same
+        # convention as the Step-4 estimate in filter_sextractor_sources).
+        if _ap_col is not None and len(fwhm_subset) >= 12:
+            _fl = pd.to_numeric(fwhm_subset[_ap_col], errors="coerce")
+            _fl_fin = _fl[np.isfinite(_fl)]
+            if len(_fl_fin) > 0:
+                _fl_med = float(np.nanmedian(_fl_fin))
+                _bright = fwhm_subset[_fl >= _fl_med]
+                if len(_bright) >= 5:
+                    # Mixed-population diagnostic: if the bright subset
+                    # and the full pool disagree on width, the pool is
+                    # not a single population and the bright end is the
+                    # more trustworthy stellar sample.
+                    _med_full = float(
+                        np.nanmedian(
+                            pd.to_numeric(
+                                fwhm_subset[fwhm_col], errors="coerce"
+                            )
+                        )
+                    )
+                    _med_bright = float(
+                        np.nanmedian(
+                            pd.to_numeric(_bright[fwhm_col], errors="coerce")
+                        )
+                    )
+                    if (
+                        np.isfinite(_med_full)
+                        and np.isfinite(_med_bright)
+                        and _med_bright > 0
+                        and abs(_med_full - _med_bright) / _med_bright > 0.1
+                    ):
+                        logger.warning(
+                            "FWHM pool is width-inconsistent: full-pool "
+                            "median %.2f px vs brightest-half %.2f px "
+                            "(%.0f%% off) - compact-galaxy or blend "
+                            "contamination likely; using the bright "
+                            "subset.",
+                            _med_full,
+                            _med_bright,
+                            100 * abs(_med_full - _med_bright) / _med_bright,
+                        )
+                    fwhm_subset = _bright
+
         if len(fwhm_subset) > 0:
             return self.calculate_robust_fwhm(fwhm_subset[fwhm_col].values)
         else:
