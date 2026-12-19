@@ -187,3 +187,30 @@ class TestQualityFlagBit:
 
         qf = aggregate_epoch_flags({"is_detection": False}, photometry_flags=[])
         assert not (qf & QualityFlag.SUBTRACTION_TARGET_RISK)
+
+
+class TestSExParamFlagsShim:
+    """SFFT <=1.7.3 AutoCrowdedPrep.GenSatMask hardcodes a SExParam without
+    'FLAGS' while forwarding ONLY_FLAGS, killing every crowded-mode run that
+    sets a flag restriction.  run_sfft patches PY_SEx.PS to append 'FLAGS'
+    when one is requested but absent."""
+
+    def test_appends_flags_when_restriction_requested(self):
+        from autophot.subtraction.run_sfft import _ensure_flags_in_sexparam
+
+        out = _ensure_flags_in_sexparam(["X_IMAGE", "Y_IMAGE"], [0, 1])
+        assert out == ["X_IMAGE", "Y_IMAGE", "FLAGS"]
+
+    def test_noop_when_flags_present_or_unrestricted(self):
+        from autophot.subtraction.run_sfft import _ensure_flags_in_sexparam
+
+        sp = ["X_IMAGE", "FLAGS"]
+        assert _ensure_flags_in_sexparam(sp, [0, 1]) is sp
+        assert _ensure_flags_in_sexparam(["X_IMAGE"], None) == ["X_IMAGE"]
+        assert _ensure_flags_in_sexparam(None, [0, 1]) is None
+
+    def test_shim_installed_on_py_sex(self):
+        pytest.importorskip("sfft")
+        from sfft.utils.pyAstroMatic.PYSEx import PY_SEx
+
+        assert getattr(PY_SEx.PS, "_autophot_flags_patch", False)
