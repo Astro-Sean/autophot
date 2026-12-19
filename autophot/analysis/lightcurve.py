@@ -437,8 +437,31 @@ def _mask_implausible_limit(limiting_mag: pd.Series, col_label: str) -> pd.Serie
     return limiting_mag
 
 
+def _upper_limit_snr(input_yaml) -> float:
+    """S/N of the reported upper-limit (SNU) threshold.
+
+    The config contract is ``limiting_magnitude.snr_thresholds[1]`` (ZTF:
+    5.0).  A single-element list, missing config, or unparseable entries
+    fall back to 5.0.
+    """
+    try:
+        thresholds = (input_yaml or {}).get("limiting_magnitude", {}).get(
+            "snr_thresholds", None
+        )
+        if thresholds is None:
+            return 5.0
+        if not isinstance(thresholds, (list, tuple)):
+            thresholds = [thresholds]
+        vals = sorted(float(s) for s in thresholds)
+        if not vals:
+            return 5.0
+        return vals[1] if len(vals) > 1 else vals[0]
+    except (TypeError, ValueError):
+        return 5.0
+
+
 def _resolve_upper_limit(df: pd.DataFrame, upper_col: str) -> pd.Series:
-    """5-sigma upper limit, falling back to the 50% completeness limit.
+    """SNU upper limit, falling back to the 50% completeness limit.
 
     Finite values outside the (10, 30) mag window previously swapped to
     lmag silently; they are logged now, since the fallback changes which
@@ -493,24 +516,6 @@ def _verification_table_columns(df: pd.DataFrame) -> dict:
         else:
             out[name] = pd.to_numeric(df[src], errors="coerce").round(3)
     return out
-
-
-def _verification_review_mask(df: pd.DataFrame) -> pd.Series:
-    """Rows whose advisory scorr/MF verification did not pass.
-
-    A verdict counts whenever it is present and not a pass
-    ('supported'/'consistent'); empty and absent columns pass silently
-    so frames without a subtraction verification stay unflagged.
-    """
-    mask = pd.Series(False, index=df.index)
-    for col, ok in (
-        ("detection_check", "supported"),
-        ("magnitude_check", "consistent"),
-    ):
-        if col in df.columns:
-            v = df[col].fillna("").astype(str).str.strip().str.lower()
-            mask = mask | ((v != "") & (v != ok))
-    return mask
 
 
 def _epoch_flags(df: pd.DataFrame, method: str, zp_col: str) -> pd.Series:
@@ -1196,7 +1201,6 @@ def plot_lightcurve(
     plotted_inverted_hatch = False
     plotted_positive_flux_marker = False
     plotted_marginal_chi2_marker = False
-    plotted_verify_marker = False
     mid_idx = (
         len(bands_in_data) - 1
     ) // 2  # reference band (offset 0) is the middle one
@@ -1238,9 +1242,10 @@ def plot_lightcurve(
         # a detection threshold, not a plotted position.
         df["lmag"] = _lmag_to_apparent(df, zp_col)
 
-        # ZTF-style SNU upper limit: prefer the 5sigma limit, else the 50%
-        # completeness limit (matches the ZTF forced-photometry service).
-        upper_limit_snr = 5.0  # ZTF SNU default
+        # ZTF-style SNU upper limit: prefer the second configured S/N
+        # threshold (5sigma by default), else the 50% completeness limit
+        # (matches the ZTF forced-photometry service).
+        upper_limit_snr = _upper_limit_snr(input_yaml)
         upper_limit_col = f"limiting_mag_{upper_limit_snr:.0f}s2n"
         if upper_limit_col in df.columns:
             df["lmag_upper"] = _resolve_upper_limit(df, upper_limit_col)
@@ -1538,23 +1543,6 @@ def plot_lightcurve(
                     ax.scatter([], [], s=get_marker_size('medium') ** 2, c=c, marker='o', edgecolors='black',
                              linewidth=0.8, label=leg_label if leg_label else "")
 
-            # Advisory scorr/MF verification: ring detections whose
-            # position-consistent detection check or magnitude check did
-            # not pass, so a review verdict stays visible on the curve.
-            verify_pts = all_detects[_verification_review_mask(all_detects)]
-            if not verify_pts.empty:
-                plotted_verify_marker = True
-                ax.scatter(
-                    x_transform(verify_pts.mjd),
-                    verify_pts["plot_mag"],
-                    s=(get_marker_size('medium') * 1.8) ** 2,
-                    facecolors="none",
-                    edgecolors="red",
-                    linewidth=1.0,
-                    marker="o",
-                    zorder=4,
-                )
-
         if show_limits and not nondetects.empty:
             has_limits_plotted = True
             # Use ZTF-style SNU (5sigma) upper limit for non-detections where available
@@ -1693,22 +1681,6 @@ def plot_lightcurve(
         )
         handles.append(marginal_handle)
         labels.append(f"Marginal (high chi^2, >{chi2_marginal_threshold:g})")
-    if plotted_verify_marker and "Verification review" not in labels:
-        verify_handle = Line2D(
-            [0],
-            [0],
-            color="black",
-            marker="o",
-            markersize=get_marker_size('medium') * 1.4,
-            markerfacecolor="none",
-            markeredgecolor="red",
-            markeredgewidth=1.0,
-            ls="",
-            label="Verification review",
-        )
-        handles.append(verify_handle)
-        labels.append("Verification review")
-
     # Choose number of legend columns so that the legend is taller than wide.
     n_labels = len(labels)
     if n_labels <= 4:
@@ -1802,8 +1774,9 @@ def plot_lightcurve(
             d1["lmag"] = _lmag_to_apparent(d1, zp1)
             d2["lmag"] = _lmag_to_apparent(d2, zp2)
 
-            # ZTF-style SNU (upper limit): prefer 5sigma limit if available
-            upper_limit_snr = 5.0
+            # ZTF-style SNU (upper limit): prefer the second configured S/N
+            # threshold (5sigma by default) if available
+            upper_limit_snr = _upper_limit_snr(input_yaml)
             upper_limit_col = f"limiting_mag_{upper_limit_snr:.0f}s2n"
             if upper_limit_col in d1.columns:
                 d1["lmag_upper"] = _resolve_upper_limit(d1, upper_limit_col)
@@ -2306,9 +2279,9 @@ def generate_photometry_table(
         # Pipeline stores limiting mag in instrumental system; detection cut uses apparent mags.
         data["lmag"] = lmag_inst + zp_num
 
-        # ZTF-style SNU upper limit: prefer the 5sigma limit, else the 50%
-        # completeness limit.
-        upper_limit_snr = 5.0  # ZTF SNU default
+        # ZTF-style SNU upper limit: prefer the second configured S/N
+        # threshold (5sigma by default), else the 50% completeness limit.
+        upper_limit_snr = _upper_limit_snr(input_yaml)
         upper_limit_col = f"limiting_mag_{upper_limit_snr:.0f}s2n"
         if upper_limit_col in data.columns:
             data["lmag_upper"] = _resolve_upper_limit(data, upper_limit_col)
