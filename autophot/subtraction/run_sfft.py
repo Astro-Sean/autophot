@@ -878,7 +878,7 @@ def run_sfft() -> Optional[int]:
         if args:
             try:
                 msg = msg % args
-            except Exception:
+            except (TypeError, ValueError, KeyError):
                 pass
         return msg
 
