@@ -75,6 +75,8 @@ from scipy.ndimage import (
     distance_transform_edt,
     find_objects,
     gaussian_filter,
+    median_filter,
+    rotate as ndi_rotate,
 )
 from scipy.ndimage import label as ndi_label
 from scipy.ndimage import uniform_filter
@@ -1371,6 +1373,7 @@ class BackgroundSubtractor:
         dilate_iterations: int = 2,
         image_median: float | None = None,
         image_sigma: float | None = None,
+        directional_nsigma: float = 5.0,
     ) -> np.ndarray:
         """
         Mask satellite trails: long, thin linear features that need not be saturated.
@@ -1383,6 +1386,14 @@ class BackgroundSubtractor:
         - keeps only long, thin blobs (length >= min_length_px and
           length/width >= min_aspect_ratio),
         - finally applies a small morphological dilation to connect segments.
+
+        When at least one trail is found and the trail directions are
+        coherent, a second directional sweep masks faint trails parallel
+        to them: per-pixel thresholding fragments faint trails so they
+        never form a qualifying blob, but a line still raises the median
+        of every ~min_length_px row it fills along its direction, which
+        no point source does.  ``directional_nsigma`` <= 0 disables the
+        sweep.
         """
         img = np.asarray(image, dtype=float)
         ny, nx = img.shape
@@ -1419,9 +1430,14 @@ class BackgroundSubtractor:
         labels, n_comp = ndi_label(bright, structure=struct)
         trail_mask = np.zeros_like(img, dtype=bool)
         n_trails = 0
+        trail_axes = []
         min_area = max(3, min_area_px)
         blob_slices = find_objects(labels, int(n_comp))
-        # Performance guard: cap blobs processed (largest first).
+        # Performance guard: cap blobs processed (largest first).  Only the
+        # membership test is applied in the loop below - the slice list must
+        # stay unfiltered so enumerate indices still match label ids
+        # (find_objects returns index j <-> label j+1).
+        keep_idx = None
         if max_blobs > 0 and len(blob_slices) > max_blobs:
             sized = []
             for j, sl in enumerate(blob_slices):
@@ -1431,14 +1447,15 @@ class BackgroundSubtractor:
                 sized.append((int((sub_lbl == j + 1).sum()), j))
             sized.sort(reverse=True)
             keep_idx = {j for _, j in sized[:max_blobs]}
-            blob_slices = [sl for j, sl in enumerate(blob_slices) if j in keep_idx]
             self.logger.debug(
                 "Satellite trail mask: capping to %d of %d blobs (largest first).",
-                len(blob_slices),
+                len(keep_idx),
                 n_comp,
             )
         for idx, sl in enumerate(blob_slices, start=1):
             if sl is None:
+                continue
+            if keep_idx is not None and (idx - 1) not in keep_idx:
                 continue
             sub_lbl = labels[sl]
             blob = sub_lbl == idx
@@ -1472,6 +1489,16 @@ class BackgroundSubtractor:
                 sub_trail = trail_mask[sl]
                 sub_trail[blob] = True
                 n_trails += 1
+                trail_axes.append((angle, length))
+        if directional_nsigma > 0 and trail_axes:
+            trail_mask |= self._faint_parallel_trail_mask(
+                img,
+                med,
+                sig,
+                trail_axes,
+                min_length_px=min_length_px,
+                n_sigma=directional_nsigma,
+            )
         if np.any(trail_mask):
             trail_mask = binary_dilation(
                 trail_mask, structure=struct, iterations=dilate_iterations
@@ -1482,6 +1509,99 @@ class BackgroundSubtractor:
                 n_trails,
             )
         return trail_mask
+
+    def _faint_parallel_trail_mask(
+        self,
+        image: np.ndarray,
+        med: float,
+        sig: float,
+        trail_axes: list,
+        min_length_px: int = 40,
+        n_sigma: float = 5.0,
+        min_coherence: float = 0.7,
+    ) -> np.ndarray:
+        """Mask faint trails parallel to trails already detected.
+
+        The connected-component pass only sees the parts of a trail that
+        clear the per-pixel threshold; a faint trail - or a trail
+        fragmented by star crossings and brightness dips - never forms a
+        qualifying blob.  Once real trails establish a dominant direction
+        (a satellite train is strictly parallel), a faint parallel trail
+        still raises the median of every ~min_length_px window along its
+        rows, which no point source can do.
+
+        Returns the extra mask; empty when the detected trail directions
+        are incoherent (circular resultant below ``min_coherence``).
+        """
+        out = np.zeros_like(image, dtype=bool)
+        if sig <= 0:
+            return out
+        ang = np.asarray([a for a, _ in trail_axes], dtype=float)
+        wgt = np.asarray([w for _, w in trail_axes], dtype=float)
+        wgt = np.where(np.isfinite(wgt) & (wgt > 0), wgt, 0.0)
+        if wgt.sum() <= 0:
+            wgt = np.ones_like(ang)
+        # Axis direction is defined modulo pi: use the doubled-angle mean.
+        s = float(np.sum(wgt * np.sin(2.0 * ang)))
+        c = float(np.sum(wgt * np.cos(2.0 * ang)))
+        coherence = float(np.hypot(s, c) / np.sum(wgt))
+        if coherence < min_coherence:
+            return out
+        theta = 0.5 * np.arctan2(s, c)
+        # ndi.rotate(angle) turns content counter-clockwise; rotating by
+        # +theta maps a line at theta onto the x axis.
+        rot = ndi_rotate(
+            image,
+            float(np.degrees(theta)),
+            reshape=False,
+            order=1,
+            mode="constant",
+            cval=np.nan,
+        )
+        lw = max(8, int(min_length_px))
+        row_med = median_filter(rot, size=(1, lw), mode="nearest")
+        # Noise on the median of lw Gaussian pixels is ~1.253*sig/sqrt(lw).
+        line_sigma = 1.253 * float(sig) / np.sqrt(lw)
+        if line_sigma <= 0:
+            return out
+        flagged = np.isfinite(rot) & ((row_med - med) > n_sigma * line_sigma)
+        if not np.any(flagged):
+            return out
+        # Keep only contiguous horizontal runs - a sustained line, not
+        # scattered bright pixels.  Horizontal-only connectivity makes
+        # each component one row's run, so its x-extent is the run length.
+        lab, n_run = ndi_label(
+            flagged, structure=np.array([[0, 0, 0], [1, 1, 1], [0, 0, 0]], dtype=int)
+        )
+        min_run = max(4, lw // 3)
+        keep = np.zeros_like(flagged)
+        for j, sl in enumerate(find_objects(lab, n_run), start=1):
+            if sl is not None and (sl[1].stop - sl[1].start) >= min_run:
+                keep[sl][lab[sl] == j] = True
+        if not np.any(keep):
+            return out
+        back = (
+            ndi_rotate(
+                keep.astype(np.uint8),
+                -float(np.degrees(theta)),
+                reshape=False,
+                order=0,
+                mode="constant",
+                cval=0,
+            )
+            > 0
+        )
+        back &= np.isfinite(image)
+        if np.any(back):
+            self.logger.info(
+                "Directional trail sweep: %d px along PA %.1f deg "
+                "(coherence %.2f, %d seed trail(s)).",
+                int(back.sum()),
+                float(np.degrees(theta)),
+                coherence,
+                len(trail_axes),
+            )
+        return back
 
     # -------------------------------------------------------------------------
     # Defect column/row mask (short axis-aligned ridges below trail limits)
@@ -2678,6 +2798,9 @@ class BackgroundSubtractor:
                 dilate_iterations=2,
                 image_median=image_med,
                 image_sigma=image_sig,
+                directional_nsigma=float(
+                    self.config.get("satellite_trail_directional_nsigma", 5.0)
+                ),
             )
         elif skip_trail:
             self.logger.debug(
@@ -3784,13 +3907,15 @@ class BackgroundSubtractor:
         ):
             handles.append(mask_legend_patch(label="Masked / NaN"))
         if handles:
-            fig.legend(
+            # A figure-level legend at the top collides with the colorbar
+            # labels stacked above each panel; anchor it inside the first
+            # panel instead (same pattern as _plot_maximask).
+            axes[0].legend(
                 handles=handles,
-                loc="upper center",
-                bbox_to_anchor=(0.5, 1.0),
-                ncol=len(handles),
-                fontsize=8,
-                frameon=False,
+                loc="upper right",
+                fontsize=7,
+                framealpha=0.6,
+                frameon=True,
             )
 
         self._save_figure(fig, fpath, prefix)
