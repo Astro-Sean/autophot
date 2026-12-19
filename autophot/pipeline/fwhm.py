@@ -186,6 +186,7 @@ class Find_FWHM:
         saturate: float,
         ratio: float = 1.0,
         theta: float = 0.0,
+        peak_max_scale: float = 1.0,
     ):
         """Construct the configured point-source finder.
 
@@ -198,6 +199,15 @@ class Find_FWHM:
         ratio and major-axis position angle in degrees CCW from +x);
         they only matter for DAO - IRAFStarFinder has no kernel-shape
         parameters of its own.
+
+        ``peak_max_scale`` rescales the raw-ADU saturation limit into
+        the units of the image the finder actually measures peaks on:
+        IRAF's ``peak`` column is the max of the *smoothed* detection
+        image, where a matched Gaussian kernel suppresses a peak to
+        ~sig_psf^2/(sig_psf^2 + sig_k^2) of its raw amplitude, so an
+        unscaled raw-ADU ``peak_max`` cannot see saturated stars.
+        DAO's ``peak`` is the unconvolved central pixel, so it takes
+        the default scale of 1.
         """
         if finder_name == "dao":
             return DAOStarFinder(
@@ -221,7 +231,7 @@ class Find_FWHM:
             threshold=threshold,
             min_separation=fwhm_px,
             exclude_border=True,
-            peak_max=0.98 * saturate,
+            peak_max=0.98 * saturate * peak_max_scale,
             sharpness_range=(det_params["sharplo"], det_params["sharphi"]),
             roundness_range=(det_params["roundlo"], det_params["roundhi"]),
             min_n_pixels=2,
@@ -296,13 +306,19 @@ class Find_FWHM:
         _xcol = "x_centroid" if "x_centroid" in df.columns else "xcentroid"
         _ycol = "y_centroid" if "y_centroid" in df.columns else "ycentroid"
         peaks = df["peak"].values.astype(float)
-        peak_ok = np.isfinite(peaks) & (peaks < 0.98 * saturate)
-        order = np.argsort(np.where(peak_ok, peaks, -np.inf))[::-1]
-        order = order[peak_ok[order]][:n_max]
+        order = np.argsort(np.where(np.isfinite(peaks), peaks, -np.inf))[::-1]
         xs = df[_xcol].values.astype(float)
         ys = df[_ycol].values.astype(float)
         fwhm_maj, ratios, thetas = [], [], []
+        _sat_lim = 0.98 * saturate
+        # Bound the scan when saturated bright stars must be skipped:
+        # stop after n_max usable moments or after examining 3x that
+        # many candidates.
+        n_seen = 0
         for i in order:
+            if len(fwhm_maj) >= n_max or n_seen >= 3 * n_max:
+                break
+            n_seen += 1
             if not np.isfinite(xs[i]) or not np.isfinite(ys[i]):
                 continue
             cut = Cutout2D(
@@ -310,6 +326,13 @@ class Find_FWHM:
                 fill_value=np.nan,
             ).data
             if not np.isfinite(cut).any():
+                continue
+            # Saturation is judged on the raw image, not df["peak"]:
+            # on the IRAF path that column is the smoothed-image peak,
+            # which a matched kernel roughly halves, so genuinely
+            # saturated stars would slip into the bright sample and
+            # their bloom-dominated moments would bias the kernel.
+            if float(np.nanmax(cut)) >= _sat_lim:
                 continue
             w = np.clip(cut - np.nanmedian(cut), 0.0, None)
             w[~np.isfinite(w)] = 0.0
@@ -1290,7 +1313,10 @@ class Find_FWHM:
         Args:
             image (np.ndarray): Input image array.
             scale (int): Legacy cutout half-size in pixels.
-            fwhm (float, optional): If provided with `sigma`, perform a direct IRAFStarFinder run.
+            fwhm (float, optional): If provided with `sigma`, perform a direct finder run with
+                the caller's parameters. Post-detection cleaning (crowding, mask proximity,
+                roundness/sharpness, segment isolation, elongation, chi2, outlier-clip)
+                is bypassed on this path - vetting is the caller's responsibility.
             sigma (float, optional): Detection threshold in multiples of background std if `fwhm` also provided.
             fwhm_initial (float): Initial guess for FWHM when auto-estimating.
             mask_sources_XY_R (list): List of circular regions to mask.
@@ -1362,6 +1388,12 @@ class Find_FWHM:
 
             # --- Direct run with provided fwhm and sigma ---
             if (fwhm is not None) and (sigma is not None):
+                self.logger.info(
+                    "Direct detection run (fwhm=%.2f, sigma=%.2f): "
+                    "post-detection cleaning cuts are bypassed on this "
+                    "path; source vetting is the caller's responsibility",
+                    fwhm, sigma,
+                )
                 finder_name = self._source_finder_name(src_cfg)
                 _det_params = self._adaptive_detection_params(fwhm, finder_name)
                 thr = sigma * std
@@ -1556,9 +1588,23 @@ class Find_FWHM:
                 else:
                     thr_det = thr_img
                     det_input = smooth
+                # IRAF reports peaks on the smoothed detection image,
+                # where a matched kernel suppresses a Gaussian peak to
+                # ~sig_psf^2/(sig_psf^2+sig_k^2) of raw amplitude;
+                # rescale the raw-ADU saturation limit into those units
+                # so the finder-level peak_max still excludes saturated
+                # stars (the post-detection peak_raw cut below catches
+                # non-Gaussian saturated profiles this cannot).
+                _peak_max_scale = 1.0
+                if finder_name == "iraf":
+                    _s_psf = fwhm_fp / 2.354820045
+                    _peak_max_scale = _s_psf**2 / (
+                        _s_psf**2 + sigma_smooth**2
+                    )
                 finder = self._build_star_finder(
                     finder_name, fwhm_fp, thr_det, _det_params, saturate,
                     ratio=kernel_ratio, theta=kernel_theta,
+                    peak_max_scale=_peak_max_scale,
                 )
                 tbl = finder(det_input, mask=mask)
                 if tbl is None or len(tbl) == 0:
@@ -1596,7 +1642,29 @@ class Find_FWHM:
                     )
                     if _shape is not None:
                         _f_new, _r_new, _t_new = _shape
-                        if _f_new > 0 and not (
+                        # Bound the recalibration step: a moment estimate
+                        # driven by a junk bright list (all-galaxy or
+                        # merged-structure dominated) can land far off
+                        # the stellar locus, and the elite band below is
+                        # anchored on the kernel - a 10x jump would not
+                        # self-correct.
+                        _abs_lo = float(
+                            src_cfg.get("fwhm_abs_floor_px", 0.8)
+                        )
+                        _plausible = (
+                            np.isfinite(_f_new)
+                            and _f_new >= _abs_lo
+                            and 1.0 / 3.0 <= _f_new / fwhm_fp <= 3.0
+                        )
+                        if np.isfinite(_f_new) and _f_new > 0 and not _plausible:
+                            self.logger.warning(
+                                "Kernel recalibration estimate implausible "
+                                "(%.2f px vs kernel %.2f px); ignoring - "
+                                "the bright-detection sample may be "
+                                "junk-dominated.",
+                                _f_new, fwhm_fp,
+                            )
+                        elif _plausible and not (
                             0.75 <= _f_new / fwhm_fp <= 1.33
                         ):
                             self.logger.info(
@@ -1617,15 +1685,40 @@ class Find_FWHM:
                 return np.nan, pd.DataFrame(), float(max(scale, default_scale))
 
             # --- Cleaning: saturation and edge ---
-            df = df[df["peak"] < 0.98 * saturate]
+            # Saturation is a raw-detector limit, but the catalog "peak"
+            # is not in raw units for either finder: on the IRAF path it
+            # is the max of the smoothed detection image (a matched
+            # kernel roughly halves it, so saturated stars pass a raw-ADU
+            # cut), and on the DAO path it is the bkg-subtracted central
+            # pixel (reads low for off-centre peaks and by the bkg
+            # level).  Measure every detection's peak on the unsmoothed
+            # image and cut on that.
+            _xcol = "x_centroid" if "x_centroid" in df.columns else "xcentroid"
+            _ycol = "y_centroid" if "y_centroid" in df.columns else "ycentroid"
+            _pk_img = np.where(np.isfinite(image), image, -np.inf)
+            _pk_map = maximum_filter(_pk_img, size=5, mode="nearest")
+            _xi = np.clip(
+                np.rint(df[_xcol].values.astype(float)).astype(int), 0, nx - 1
+            )
+            _yi = np.clip(
+                np.rint(df[_ycol].values.astype(float)).astype(int), 0, ny - 1
+            )
+            _pk = _pk_map[_yi, _xi]
+            # An all-nonfinite neighbourhood cannot be verified
+            # unsaturated; +inf drops it like a NaN peak did.
+            df["peak_raw"] = np.where(np.isfinite(_pk), _pk, np.inf)
+            df = df[df["peak_raw"] < 0.98 * saturate]
             if len(df) == 0:
                 self.logger.warning("All detections saturated")
                 self.logger.info("Elapsed: %.3f s", time.time() - t0)
                 return np.nan, pd.DataFrame(), float(max(scale, default_scale))
 
             edge = int(np.ceil(3 * fwhm_fp))
-            _xcol = "x_centroid" if "x_centroid" in df.columns else "xcentroid"
-            _ycol = "y_centroid" if "y_centroid" in df.columns else "ycentroid"
+            # Positions of crowding-filter losers, kept so the per-source
+            # cutout masking can blank their cores inside survivors' fit
+            # windows.  None when cleaning is disabled or nothing was
+            # dropped.
+            _crowd_drop_xy = None
             df = df[
                 (df[_xcol] > edge)
                 & (df[_xcol] < nx - edge)
@@ -1667,7 +1760,31 @@ class Find_FWHM:
 
                 # --- Cleaning: crowding ---
                 min_sep_pix = max(5.0, 2.5 * fwhm_fp)
+                _df_pre_crowd = df
                 df = self._crowding_filter(df, min_sep_pix=min_sep_pix)
+                # The de-blend losers are gone from df but still sit
+                # inside the survivors' fit windows: keep their positions
+                # for the per-source cutout masking, and flag the
+                # survivors so a marginally blended star cannot anchor
+                # the high-significance FWHM estimate below.
+                if len(df) < len(_df_pre_crowd):
+                    _dropped = _df_pre_crowd.loc[
+                        ~_df_pre_crowd.index.isin(df.index)
+                    ]
+                    _crowd_drop_xy = _dropped[
+                        [_xcol, _ycol]
+                    ].to_numpy(dtype=float)
+                    _crowd_drop_xy = _crowd_drop_xy[
+                        np.isfinite(_crowd_drop_xy).all(axis=1)
+                    ]
+                if _crowd_drop_xy is not None and len(_crowd_drop_xy) > 0:
+                    _dtree = cKDTree(_crowd_drop_xy)
+                    _dd, _ = _dtree.query(
+                        df[[_xcol, _ycol]].to_numpy(dtype=float), k=1
+                    )
+                    df["crowded_pair"] = _dd <= min_sep_pix
+                else:
+                    df["crowded_pair"] = False
 
                 # --- Cleaning: clip on roundness and sharpness ---
                 for col in [c for c in ["roundness", "sharpness"] if c in df.columns]:
@@ -1789,31 +1906,52 @@ class Find_FWHM:
                 # The 30%-of-peak secondary veto in _fit_gaussian_2d only
                 # catches bright secondaries; fainter neighbors inside the
                 # fit window inflate the width by 5-20% without triggering
-                # it.  Blank a disk around every other detection.  The
-                # target is assumed at the cutout centre (+-1 px error,
-                # absorbed by the generous mask radius); heavily masked
-                # cutouts simply fail the fit, which is the correct
-                # outcome for unmeasurable blends.
+                # it.  Blank a disk around every other detection - including
+                # crowding-filter losers, which are absent from df but sit
+                # inside the survivor's fit window.  The target is assumed
+                # at the cutout centre (+-1 px error, absorbed by the
+                # generous mask radius); heavily masked cutouts simply fail
+                # the fit, which is the correct outcome for unmeasurable
+                # blends.
                 cut = cut.copy()
-                if len(df) > 1:
+                if len(df) > 1 or _crowd_drop_xy is not None:
                     _nyq, _nxq = cut.shape
                     _cxx = (_nxq - 1) / 2.0
                     _cyy = (_nyq - 1) / 2.0
-                    _dxs = _xs - _xs[i]
-                    _dys = _ys - _ys[i]
                     _rm = 1.2 * fwhm_fp
-                    _near = (
-                        (np.abs(_dxs) < half + _rm)
-                        & (np.abs(_dys) < half + _rm)
-                    )
-                    _near[i] = False
-                    if _near.any():
-                        _yyg, _xxg = np.indices(cut.shape)
+                    _mask_list = []
+                    if len(df) > 1:
+                        _dxs = _xs - _xs[i]
+                        _dys = _ys - _ys[i]
+                        _near = (
+                            (np.abs(_dxs) < half + _rm)
+                            & (np.abs(_dys) < half + _rm)
+                        )
+                        _near[i] = False
                         for _j in np.where(_near)[0]:
+                            _mask_list.append((_dxs[_j], _dys[_j], _rm))
+                    if _crowd_drop_xy is not None and len(_crowd_drop_xy):
+                        _ddx = _crowd_drop_xy[:, 0] - _xs[i]
+                        _ddy = _crowd_drop_xy[:, 1] - _ys[i]
+                        _dd = np.hypot(_ddx, _ddy)
+                        _dnear = (np.abs(_ddx) < half + _rm) & (
+                            np.abs(_ddy) < half + _rm
+                        )
+                        for _j in np.where(_dnear)[0]:
+                            # Cap the disk so it never reaches inside ~0.5
+                            # FWHM of the target centre: a tighter pair is
+                            # a merged object the shape cuts must judge,
+                            # and a full disk would eat the target's core.
+                            _rm_j = min(_rm, _dd[_j] - 0.5 * fwhm_fp)
+                            if _rm_j >= 0.35 * fwhm_fp:
+                                _mask_list.append((_ddx[_j], _ddy[_j], _rm_j))
+                    if _mask_list:
+                        _yyg, _xxg = np.indices(cut.shape)
+                        for _mx, _my, _mrm in _mask_list:
                             _disk = (
-                                (_xxg - (_cxx + _dxs[_j])) ** 2
-                                + (_yyg - (_cyy + _dys[_j])) ** 2
-                            ) <= _rm**2
+                                (_xxg - (_cxx + _mx)) ** 2
+                                + (_yyg - (_cyy + _my)) ** 2
+                            ) <= _mrm**2
                             cut[_disk] = np.nan
 
                 fit = self._fit_gaussian_2d(cut)
@@ -1972,10 +2110,19 @@ class Find_FWHM:
             _est_lo = float(src_cfg.get("fwhm_est_band_lo", 0.5))
             _est_hi = float(src_cfg.get("fwhm_est_band_hi", 2.0))
             _est_s2n = float(src_cfg.get("fwhm_est_s2n_min", 8.0))
+            # De-blend survivors carry a masked-but-not-erased companion;
+            # their widths are less trustworthy, so they cannot anchor the
+            # estimate (they remain in the returned catalog).
+            _uncrowded = (
+                ~df["crowded_pair"].astype(bool)
+                if "crowded_pair" in df.columns
+                else True
+            )
             _elite = df[
                 (df["s2n"] >= _est_s2n)
                 & (df["fwhm"] >= _est_lo * fwhm_fp)
                 & (df["fwhm"] <= _est_hi * fwhm_fp)
+                & _uncrowded
             ]
             _fwhm_src = _elite if len(_elite) >= 3 else df
             if len(_elite) >= 3 and len(_elite) < len(df):
@@ -1984,6 +2131,19 @@ class Find_FWHM:
                     "sources (s2n>=%.0f, fwhm within [%.1f, %.1f]x kernel) "
                     "out of %d detections",
                     len(_elite), _est_s2n, _est_lo, _est_hi, len(df),
+                )
+            elif len(_elite) < 3 and len(df) > 0:
+                # The band anchors on the detection kernel; if the kernel
+                # recalibration drifted off the stellar locus the band
+                # excludes the real stars and the fallback below silently
+                # widens the error budget - make it loud.
+                self.logger.warning(
+                    "Kernel-consistent FWHM subset empty: %d of %d "
+                    "detections match [%.1f, %.1f] x kernel FWHM %.1f px "
+                    "at s2n>=%.0f - the detection kernel may be off; "
+                    "FWHM falls back to the full-pool median.",
+                    len(_elite), len(df), _est_lo, _est_hi, fwhm_fp,
+                    _est_s2n,
                 )
             fwhm_global = float(np.nanmedian(_fwhm_src["fwhm"]))
             # FWHM uncertainty: standard error of the median,
