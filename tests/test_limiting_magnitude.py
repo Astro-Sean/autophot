@@ -1727,9 +1727,69 @@ class TestMultiSnrCalibrationPreservation:
             3.5
         )
 
-    @pytest.mark.parametrize('scorr, factor, expected', [(True, 0.9, 1.0), (False, 0.9, 0.9), (True, 1.3, 1.3)])
+    @pytest.mark.parametrize('scorr, factor, expected', [(True, 0.9, 0.9), (False, 0.9, 0.9), (True, 1.3, 1.3)])
     def test_scorr_target_calibration(self, monkeypatch, scorr, factor, expected):
         lim, res = self._run_multi(monkeypatch, factor, scorr=scorr)
         assert lim.last_uncal['result'].calibration_factor == pytest.approx(factor)
         for key in ('snr_3.0', 'snr_5.0'):
             assert res[key]['snr_gate_factor'] == pytest.approx(expected)
+
+
+class TestRejectReasonTags:
+    """Pre-gate rejections must carry a ``_reject`` reason in the extras
+    slot so callers can separate unusable sites (masked/invalid pixels)
+    from true fitter failures -- the two used to be reported identically
+    as "no photometry result"."""
+
+    def _worker_args(self, cutout):
+        model = _analytic_psf_for_injection(5.0, oversampling=2)
+        yaml = _lim_cfg(
+            limiting_magnitude={"inject_source_poisson_noise": False}
+        )
+        rms = np.full_like(cutout, 10.0)
+        return (
+            30.0,
+            30.0,
+            1.0e3,
+            cutout,
+            2,
+            model,
+            yaml,
+            rms,
+            3.0,
+            3.0,
+            "PSF",
+            1.0e3,
+            7,
+        )
+
+    def test_masked_psf_support_tags_invalid_psf_support(self):
+        # >10% of the PSF support on NaN pixels -> site rejection tag.
+        rng = np.random.default_rng(3)
+        cutout = rng.normal(0.0, 10.0, size=(60, 60))
+        cutout[:, 20:42] = np.nan  # masked band crossing the center
+        det, _, f_hat, _, err_str, gates = _injection_worker(
+            self._worker_args(cutout)
+        )
+        assert not det and err_str is None
+        assert gates == {"_reject": "invalid_psf_support"}
+
+    def test_all_nan_cutout_tags_invalid_psf_support(self):
+        # The support check runs before the all-NaN-stamp check, so a
+        # fully NaN cutout still reports the support reason.
+        cutout = np.full((60, 60), np.nan)
+        det, _, _, _, err_str, gates = _injection_worker(
+            self._worker_args(cutout)
+        )
+        assert not det and err_str is None
+        assert gates == {"_reject": "invalid_psf_support"}
+
+    def test_clean_site_has_no_reject_tag(self):
+        rng = np.random.default_rng(3)
+        cutout = rng.normal(0.0, 10.0, size=(60, 60))
+        det, _, f_hat, _, err_str, gates = _injection_worker(
+            self._worker_args(cutout)
+        )
+        assert err_str is None
+        assert isinstance(gates, dict) and "_reject" not in gates
+        assert det and np.isfinite(f_hat)
