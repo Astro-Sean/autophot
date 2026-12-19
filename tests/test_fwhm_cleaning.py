@@ -218,6 +218,54 @@ class TestDetectionCleaning:
         assert np.isfinite(fw)
         assert len(df) >= 6
 
+    def test_saturated_star_dropped_on_raw_peak(self):
+        # The finder "peak" column is not in raw units on either path
+        # (IRAF: smoothed image, where a matched kernel halves the
+        # amplitude; DAO: bkg-subtracted central pixel), so a raw-ADU
+        # saturation cut on it lets saturated stars through.  The
+        # saturation cut must measure the peak on the unsmoothed image.
+        img = _stellar_field(n_stars=8, fwhm=4.0)
+        yy, xx = np.mgrid[0:220, 0:220]
+        img += 90000.0 * np.exp(
+            -((xx - 30.0) ** 2 + (yy - 30.0) ** 2) / (2 * (4.0 / 2.355) ** 2)
+        )
+        img = np.clip(img, None, 60000.0)  # hard-saturate the brightest star
+        for finder in ("dao", "iraf"):
+            _, df, _ = _fwhm_obj(finder=finder).measure_image(
+                img, fwhm_initial=4.0
+            )
+            near = df[np.hypot(df["x_pix"] - 30.0, df["y_pix"] - 30.0) < 4]
+            assert len(near) == 0, f"{finder}: saturated star survived"
+
+    def test_deblend_survivor_flagged_not_elite(self):
+        # The crowding filter keeps the brighter member of a close pair;
+        # the dropped companion still sits inside the survivor's fit
+        # window.  Its core must be masked in the cutout, and the
+        # survivor must be flagged crowded_pair so it cannot anchor the
+        # high-significance FWHM estimate.
+        img = _stellar_field(n_stars=6, fwhm=4.0)
+        yy, xx = np.mgrid[0:220, 0:220]
+        sig = 4.0 / 2.355
+        # Bright star + fainter companion at 2xFWHM (8 px), inside the
+        # crowding radius (max(5, 2.5*4) = 10 px) and the fit window.
+        img += 5000.0 * np.exp(
+            -((xx - 60.0) ** 2 + (yy - 170.0) ** 2) / (2 * sig**2)
+        )
+        img += 1200.0 * np.exp(
+            -((xx - 68.0) ** 2 + (yy - 170.0) ** 2) / (2 * sig**2)
+        )
+        fw, df, _ = _fwhm_obj(segment_isolation=False).measure_image(
+            img, fwhm_initial=4.0
+        )
+        assert np.isfinite(fw)
+        surv = df[np.hypot(df["x_pix"] - 60.0, df["y_pix"] - 170.0) < 4]
+        comp = df[np.hypot(df["x_pix"] - 68.0, df["y_pix"] - 170.0) < 4]
+        assert len(surv) == 1, "de-blend survivor missing from catalog"
+        assert len(comp) == 0, "fainter blend member should be dropped"
+        assert bool(surv["crowded_pair"].iloc[0]) is True
+        # The masked companion must not inflate the survivor's width.
+        assert surv["fwhm"].iloc[0] == pytest.approx(4.0, rel=0.3)
+
 
 class TestCheckLinearityEllipticity:
     """The ellipticity quality cut in check_linearity must engage even
