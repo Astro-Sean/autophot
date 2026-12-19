@@ -33,6 +33,7 @@ from autophot.core.functions import (
     load_default_input_schema,
     strict_config_enabled,
     canonical_target_name,
+    display_target_name,
     ordered_vizier_servers,
     scamp_vizier_servers,
     vizier_query_region,
@@ -996,6 +997,34 @@ class TestCanonicalTargetName:
 
     def test_nothing_given_is_center_of_field(self):
         assert canonical_target_name({}) == "Center of Field"
+
+
+class TestDisplayTargetName:
+    """User-facing labels keep the transient prefix that
+    canonical_target_name strips from cache keys."""
+
+    def test_tns_prefix_and_objname_win(self):
+        cfg = {
+            "target_name": "2024pba",
+            "name_prefix": "SN",
+            "objname": "2024pba",
+        }
+        assert display_target_name(cfg) == "SN 2024pba"
+
+    def test_tns_prefix_with_at(self):
+        cfg = {"name_prefix": "AT", "objname": "2021qmf"}
+        assert display_target_name(cfg) == "AT 2021qmf"
+
+    def test_user_prefix_normalised_with_space(self):
+        assert display_target_name({"target_name": "SN2024pba"}) == "SN 2024pba"
+
+    def test_bare_iau_name_unchanged(self):
+        assert display_target_name({"target_name": "2024pba"}) == "2024pba"
+
+    def test_placeholder_fallbacks(self):
+        cfg = {"target_ra": 25.3, "target_dec": 49.0}
+        assert display_target_name(cfg) == "Transient"
+        assert display_target_name({}) == "Center of Field"
 
 
 class TestExternalWeightToRms:
