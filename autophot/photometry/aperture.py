@@ -743,7 +743,9 @@ def _measure_worker(args):
         # double-count the sky term (raw_max ~ source + sky).
         # Do NOT scale sky by aperture area (that would overestimate by
         # sqrt(area) and bias the m_peak_err weights in FWHM fitting).
-        max_flux_err = np.sqrt(np.abs(max_val) + empirical_std**2) * inv_exposure_time
+        # clip(max_val, 0), not abs(): a negative sky-subtracted peak has no
+        # source photons, matching the calc_total_error Poisson convention.
+        max_flux_err = np.sqrt(np.clip(max_val, 0, None) + empirical_std**2) * inv_exposure_time
 
         return {
             "idx": i,
@@ -1741,10 +1743,21 @@ class Aperture:
             # the median of finite values so calc_total_error doesn't break.
             _bkg_rms = np.asarray(background_rms, dtype=float)
             if np.any(np.isnan(_bkg_rms)):
+                _n_bad = int(np.count_nonzero(~np.isfinite(_bkg_rms)))
                 _finite_median = float(np.nanmedian(_bkg_rms))
-                if not np.isfinite(_finite_median) or _finite_median <= 0:
+                _had_finite = np.isfinite(_finite_median) and _finite_median > 0
+                if not _had_finite:
                     _finite_median = 1.0
                 _bkg_rms = np.where(np.isfinite(_bkg_rms), _bkg_rms, _finite_median)
+                _lvl = logging.WARNING if not _had_finite else logging.DEBUG
+                logging.getLogger(__name__.rsplit(".", 1)[-1]).log(
+                    _lvl,
+                    "background_rms: filled %d/%d non-finite pixels with %.6g ADU%s.",
+                    _n_bad,
+                    int(_bkg_rms.size),
+                    _finite_median,
+                    "" if _had_finite else " (no finite pixels; fallback floor)",
+                )
             _bkg_rms = np.abs(_bkg_rms)
             # calc_total_error already drops the Poisson term for negative
             # pixels (returns only bkg_error), which is physically correct for
@@ -2083,7 +2096,9 @@ class Aperture:
                         _nm = sources.at[i, "_additional_target_name"] if "_additional_target_name" in sources.columns else None
                         if not _nm or str(_nm) == "nan":
                             if i == 0:
-                                _nm = self.input_yaml.get("target_name", "Main target")
+                                _nm = self.input_yaml.get(
+                                    "target_name_display"
+                                ) or self.input_yaml.get("target_name", "Main target")
                                 # Use "Main target" for generic placeholder names
                                 if _nm in ("Transient", "Center of Field", "Primary", None, "nan"):
                                     _nm = "Main target"
@@ -2273,7 +2288,8 @@ class Aperture:
             ax_bottom.tick_params(axis="both", labelsize=8)
             ax_right.tick_params(axis="both", labelsize=8)
             ax_bottom.tick_params(axis="x", labelrotation=30)
-            ax_right.tick_params(axis="x", labelrotation=30)
+            # Vertical labels on the 20%-wide strip: tilted ones pile up.
+            ax_right.tick_params(axis="x", labelrotation=90)
 
             _title = (
                 target_names[row_idx]
@@ -2436,7 +2452,9 @@ class Aperture:
 
             ax_bottom.set_xlabel("X position (pixels)")
             ax_bottom.set_ylabel("Flux [e$^-$]")
-            ax_right.set_xlabel("Flux [e$^-$]")
+            # A horizontal xlabel under the narrow strip overflows it; the
+            # unit label runs vertically on the strip's right edge instead.
+            ax_right.set_ylabel("Flux [e$^-$]")
             ax_right.yaxis.set_label_position("right")
             ax_bottom.yaxis.set_major_locator(MaxNLocator(nbins=5, integer=False))
             ax_right.xaxis.set_major_locator(MaxNLocator(nbins=3, integer=False))
@@ -2560,7 +2578,8 @@ class Aperture:
         ax_bottom.tick_params(axis="both", labelsize=8)
         ax_right.tick_params(axis="both", labelsize=8)
         ax_bottom.tick_params(axis="x", labelrotation=30)
-        ax_right.tick_params(axis="x", labelrotation=30)
+        # Vertical labels on the 20%-wide strip: tilted ones pile up.
+        ax_right.tick_params(axis="x", labelrotation=90)
 
         # Guard: skip profiles for tiny regions
         if zoom_image.shape[0] < 5 or zoom_image.shape[1] < 5:
@@ -2768,7 +2787,9 @@ class Aperture:
         ax_main.set_ylabel("Y position (pixels)")
         ylabel = "Flux [e$^-$] + BIAS" if bias_applied else "Flux [e$^-$]"
         ax_bottom.set_ylabel(ylabel)
-        ax_right.set_xlabel(ylabel)
+        # A horizontal xlabel under the narrow strip overflows it; the unit
+        # label runs vertically on the strip's right edge instead.
+        ax_right.set_ylabel(ylabel)
         ax_right.yaxis.set_label_position("right")
         ax_bottom.yaxis.set_major_locator(MaxNLocator(nbins=5, integer=False))
         ax_right.xaxis.set_major_locator(MaxNLocator(nbins=3, integer=False))
@@ -3014,10 +3035,21 @@ class Aperture:
             # Replace NaN values (chip gaps) with median of finite values.
             _bkg_rms = np.asarray(background_rms, dtype=float)
             if np.any(np.isnan(_bkg_rms)):
+                _n_bad = int(np.count_nonzero(~np.isfinite(_bkg_rms)))
                 _finite_median = float(np.nanmedian(_bkg_rms))
-                if not np.isfinite(_finite_median) or _finite_median <= 0:
+                _had_finite = np.isfinite(_finite_median) and _finite_median > 0
+                if not _had_finite:
                     _finite_median = 1.0
                 _bkg_rms = np.where(np.isfinite(_bkg_rms), _bkg_rms, _finite_median)
+                _lvl = logging.WARNING if not _had_finite else logging.DEBUG
+                logging.getLogger(__name__.rsplit(".", 1)[-1]).log(
+                    _lvl,
+                    "background_rms: filled %d/%d non-finite pixels with %.6g ADU%s.",
+                    _n_bad,
+                    int(_bkg_rms.size),
+                    _finite_median,
+                    "" if _had_finite else " (no finite pixels; fallback floor)",
+                )
             _bkg_rms = np.abs(_bkg_rms)
             # Convert both data and bkg_error to electrons so total_error is in e-.
             # Matches the convention used in Aperture.measure() (image_e = image*gain,
@@ -3957,10 +3989,21 @@ class Aperture:
             # Replace NaN values (chip gaps) with median of finite values.
             _bkg_rms = np.asarray(background_rms, dtype=float)
             if np.any(np.isnan(_bkg_rms)):
+                _n_bad = int(np.count_nonzero(~np.isfinite(_bkg_rms)))
                 _finite_median = float(np.nanmedian(_bkg_rms))
-                if not np.isfinite(_finite_median) or _finite_median <= 0:
+                _had_finite = np.isfinite(_finite_median) and _finite_median > 0
+                if not _had_finite:
                     _finite_median = 1.0
                 _bkg_rms = np.where(np.isfinite(_bkg_rms), _bkg_rms, _finite_median)
+                _lvl = logging.WARNING if not _had_finite else logging.DEBUG
+                logging.getLogger(__name__.rsplit(".", 1)[-1]).log(
+                    _lvl,
+                    "background_rms: filled %d/%d non-finite pixels with %.6g ADU%s.",
+                    _n_bad,
+                    int(_bkg_rms.size),
+                    _finite_median,
+                    "" if _had_finite else " (no finite pixels; fallback floor)",
+                )
             _bkg_rms = np.abs(_bkg_rms)
             # Convert both data and bkg_error to electrons (matches Aperture.measure convention).
             _image_e_ac = np.where(
