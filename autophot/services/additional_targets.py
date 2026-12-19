@@ -85,7 +85,7 @@ def _resolve_one_name(
                 if np.isfinite(ra) and np.isfinite(dec):
                     prefix = str(tns_data.get("name_prefix", "") or "").strip()
                     objname = str(tns_data.get("objname", name))
-                    display = f"{prefix}{objname}" if prefix else objname
+                    display = f"{prefix} {objname}" if prefix else objname
                     logger.info(
                         "Additional target '%s' resolved via TNS: %s  RA=%.6f  Dec=%.6f",
                         name, display, ra, dec,
