@@ -779,20 +779,30 @@ def _analytic_depth_at_target(
         psf1 = _render_epsf_on_cutout(
             epsf_model, y2 - y1, x2 - x1, float(cx - x1), float(cy - y1), 1.0
         )
+        stamp_data = np.asarray(cutout[y1:y2, x1:x2], dtype=float)
         if background_rms is not None:
             rms = np.asarray(background_rms[y1:y2, x1:x2], dtype=float)
             var0 = np.maximum(rms * rms, 0.0)
         else:
-            stamp_data = np.asarray(cutout[y1:y2, x1:x2], dtype=float)
             sig = biweight_sky_sigma(stamp_data)
             if not np.isfinite(sig) or sig <= 0:
-                sig = float(np.nanstd(stamp_data))
+                sig = (
+                    float(np.nanstd(stamp_data))
+                    if np.isfinite(stamp_data).any()
+                    else np.nan
+                )
             var0 = np.full_like(psf1, max(sig * sig, 0.0), dtype=float)
 
         def _wls_sig(f):
             var = var0.copy()
             if np.isfinite(gain):
-                var = var + np.maximum(f * psf1, 0.0) / gain
+                # Poisson term on the would-be observed pixel (control +
+                # injected model), matching the fits' calc_total_error
+                # convention clip(observed, 0)/gain.  A model-only term
+                # under-counts at real-flux sites and, with the Scorr-bkg
+                # map (which has clip(control,0)/gain removed), would
+                # report a shallower sigma than the fits.
+                var = var + np.clip(stamp_data + f * psf1, 0.0, None) / gain
             ok = np.isfinite(var) & np.isfinite(psf1) & (var > 0)
             if int(np.count_nonzero(ok)) < 10:
                 return np.nan
@@ -959,6 +969,41 @@ def _trial_mf_stats(
     )
 
 
+# Rejection reasons a trial can return in the gate-extras slot as
+# ``{"_reject": <reason>}`` so consumers can separate "the site itself is
+# unusable" from "the photometry ran but produced nothing".  The site
+# reasons mean the position lies on masked/invalid pixels; "fit_failed"
+# means the method fit ran and returned a non-finite result.
+_INJ_REJECT_FLAG = "_reject"
+_INJ_SITE_REJECT_REASONS = frozenset(
+    {"invalid_psf_support", "invalid_stamp", "no_noise"}
+)
+
+
+def _psf_support_invalid_fraction(psf_img, invalid):
+    """Fraction of the ePSF's significant support on invalid pixels.
+
+    The support is where ``|psf_img|`` exceeds 1% of its peak, not the
+    whole cutout -- a cutout can have few invalid pixels overall but all
+    concentrated under the PSF.  ``invalid`` is the boolean invalid-pixel
+    map of the cutout the PSF was rendered on.
+    """
+    psf_abs = np.abs(psf_img)
+    psf_peak = (
+        float(np.nanmax(psf_abs)) if np.any(np.isfinite(psf_abs)) else 0.0
+    )
+    if psf_peak > 0:
+        psf_support = psf_abs > (0.01 * psf_peak)
+        psf_support &= np.isfinite(psf_abs)
+        n_support = int(np.count_nonzero(psf_support))
+        if n_support > 0:
+            return (
+                int(np.count_nonzero(psf_support & invalid)) / n_support
+            )
+        return 1.0
+    return float(np.sum(invalid)) / float(invalid.size)
+
+
 def _injection_worker(args):
     """
     Inject a scaled PSF at a jittered position and attempt recovery.
@@ -982,11 +1027,16 @@ def _injection_worker(args):
 
     Returns
     -------
-    (detection_flag, beta_p, recovered_flux, recovered_flux_err, error)
+    (detection_flag, beta_p, recovered_flux, recovered_flux_err, error,
+     gate_extras)
         ``error`` is None for normal outcomes (including legitimate site
         rejections) and a short ``"Type: message"`` string when an unexpected
         exception aborted the trial -- so systematic failures are visible to
-        the caller instead of masquerading as non-detections.
+        the caller instead of masquerading as non-detections.  Trials
+        rejected before the detection gate return ``gate_extras`` as
+        ``{_INJ_REJECT_FLAG: <reason>}`` instead of the usual gate fields:
+        site reasons in ``_INJ_SITE_REJECT_REASONS`` mark unusable
+        positions (masked/invalid pixels) rather than fitter failures.
     """
     (
         x_inj,
@@ -1021,28 +1071,18 @@ def _injection_worker(args):
         #   and avoids bias near chip gaps / bands).
         invalid = ~np.isfinite(cutout)
         if np.any(invalid):
-            # Check if the PSF footprint has significant overlap with invalid
-            # pixels.  We measure the invalid fraction within the PSF's
-            # significant support (where |psf_img| > 1% of peak), not over the
-            # entire cutout -- a cutout can have few invalid pixels overall but
-            # all concentrated under the PSF.
-            psf_abs = np.abs(psf_img)
-            psf_peak = float(np.nanmax(psf_abs)) if np.any(np.isfinite(psf_abs)) else 0.0
-            if psf_peak > 0:
-                psf_support = psf_abs > (0.01 * psf_peak)
-                psf_support &= np.isfinite(psf_abs)
-                n_support = int(np.count_nonzero(psf_support))
-                if n_support > 0:
-                    n_invalid_in_psf = int(np.count_nonzero(psf_support & invalid))
-                    invalid_fraction = n_invalid_in_psf / n_support
-                else:
-                    invalid_fraction = 1.0
-            else:
-                invalid_fraction = float(np.sum(invalid)) / float(invalid.size)
             # Reject site if >10% of the PSF's significant support falls on
             # invalid pixels -- recovery would be biased by missing flux.
+            invalid_fraction = _psf_support_invalid_fraction(psf_img, invalid)
             if invalid_fraction > 0.1:
-                return False, 0.0, np.nan, np.nan, None, None
+                return (
+                    False,
+                    0.0,
+                    np.nan,
+                    np.nan,
+                    None,
+                    {_INJ_REJECT_FLAG: "invalid_psf_support"},
+                )
             psf_img = np.asarray(psf_img, dtype=float)
             psf_img[invalid] = 0.0
 
@@ -1100,7 +1140,14 @@ def _injection_worker(args):
         # All-NaN image: nothing to measure.
         n_finite = int(np.count_nonzero(np.isfinite(new_img)))
         if n_finite == 0:
-            return False, 0.0, np.nan, np.nan, None, None
+            return (
+                False,
+                0.0,
+                np.nan,
+                np.nan,
+                None,
+                {_INJ_REJECT_FLAG: "invalid_stamp"},
+            )
 
         # Compute beta using the canonical aperture-based formalism (n=3) so
         # beta thresholds remain comparable across runs/methods.
@@ -1117,7 +1164,14 @@ def _injection_worker(args):
         area_px = float(mres["area"].iloc[0])
 
         if not (np.isfinite(noise_sky) and noise_sky > 0):
-            return False, 0.0, np.nan, np.nan, None, None
+            return (
+                False,
+                0.0,
+                np.nan,
+                np.nan,
+                None,
+                {_INJ_REJECT_FLAG: "no_noise"},
+            )
 
         beta_p = beta_aperture(
             n=beta_n,
@@ -1180,8 +1234,7 @@ def _injection_worker(args):
                 # absorbs the very noise it is being tested against,
                 # inflating the recovered S/N by ~5-25% near the gate and
                 # reporting a deeper-than-real limit.  A real PSF fit never
-                # gets to fit the photon lumps.  The same clean render also
-                # serves the variance model below (model_adu).
+                # gets to fit the photon lumps.
                 psf1 = _render_epsf_on_cutout(
                     epsf_model,
                     y2 - y1,
@@ -1202,7 +1255,11 @@ def _injection_worker(args):
                 else:
                     sig = biweight_sky_sigma(data)
                     if not np.isfinite(sig) or sig <= 0:
-                        sig = float(np.nanstd(data))
+                        sig = (
+                            float(np.nanstd(data))
+                            if np.isfinite(data).any()
+                            else np.nan
+                        )
                     var = np.full_like(data, max(sig * sig, 0.0), dtype=float)
 
                 # Optional Poisson + read-noise contributions (conservative defaults).
@@ -1214,10 +1271,15 @@ def _injection_worker(args):
                 gain_e_per_adu = gain_e_per_adu if np.isfinite(gain_e_per_adu) and gain_e_per_adu > 0 else np.nan
 
                 if include_poisson and np.isfinite(gain_e_per_adu) and gain_e_per_adu > 0:
-                    # Source model (ADU) for the stamp using the injected-normalised PSF.
-                    # Use injected flux as a first-order approximation in the weights.
-                    model_adu = np.maximum(float(F_amp) * np.asarray(psf1, dtype=float), 0.0)
-                    var = var + (model_adu / gain_e_per_adu)
+                    # Poisson term on the realized stamp (control + injected
+                    # star + realized shot noise), matching the fits'
+                    # calc_total_error convention clip(observed, 0)/gain --
+                    # the same term the MCMC path re-adds on the stamp via
+                    # _recompute_noise_variance.  A model-only term
+                    # under-counts at real-flux sites and, with the
+                    # Scorr-bkg map (which has clip(control,0)/gain removed),
+                    # makes trials systematically easier than delivered fits.
+                    var = var + np.clip(data, 0.0, None) / gain_e_per_adu
 
                 # Read noise is already included in background_rms (from
                 # the Background2D biweight-scale RMS) and in the fallback
@@ -1452,14 +1514,28 @@ def _injection_worker(args):
                 # site near a chip gap where the PSF stamp is bigger than the
                 # aperture disk used for site filtering). Conservative
                 # non-detection; ideally such sites are rejected upstream.
-                return False, beta_p, recovered_flux, recovered_flux_err, None, None
+                return (
+                    False,
+                    beta_p,
+                    recovered_flux,
+                    recovered_flux_err,
+                    None,
+                    {_INJ_REJECT_FLAG: "fit_failed"},
+                )
         else:
             # AP recovery: aperture S/N is the method-consistent detection statistic.
             if not np.isfinite(snr_val):
                 try:
                     snr_val = float(mres["SNR"].iloc[0])
                 except Exception:
-                    return False, beta_p, np.nan, np.nan, None, None
+                    return (
+                        False,
+                        beta_p,
+                        np.nan,
+                        np.nan,
+                        None,
+                        {_INJ_REJECT_FLAG: "fit_failed"},
+                    )
             recovered_flux = float(mres["flux_AP"].iloc[0])
             try:
                 recovered_flux_err = float(mres["flux_AP_err"].iloc[0])
@@ -1751,10 +1827,6 @@ class Limits:
         """Share the accepted factor range between trial gates and output errors."""
         cfg = self.input_yaml.get('limiting_magnitude') or {}
         low, high = map(float, cfg.get('uncal_factor_clip', [0.5, 2.0]))
-        # Background-RMS trials do not validate shrinking a target's
-        # propagated difference variance or residual-dependent weights.
-        if self.target_uses_scorr_variance:
-            low = max(1.0, low)
         return low, high
 
     # -----------------------------------------------------------------------
@@ -1893,6 +1965,7 @@ class Limits:
         mf_map_edge: int = 0,
         mf_map_factor=None,
         mf_map_mask=None,
+        mf_map_sigma=None,
     ) -> float:
         """
         Bracket-and-bisect search for the limiting magnitude by injecting
@@ -1997,6 +2070,15 @@ class Limits:
                           no source exclusions); the stamp map's support
                           is cut out of it so trials share production
                           support.  None leaves the stamp unmasked.
+        mf_map_sigma    : optional full-frame per-pixel noise map -- the
+                          exact ``sigma`` handed to
+                          ``matched_filter_snr_map`` for the frame map.
+                          The stamp's z contribution must be weighted by
+                          the same scale as z_frame for
+                          ``z_trial = z_frame + z_stamp`` to be
+                          meaningful; None falls back to the trial
+                          ``background_rms`` map (only correct when the
+                          frame map used that map too).
 
         Returns
         -------
@@ -3210,16 +3292,33 @@ class Limits:
                         _mf_map_cx = float(_mf_res[1])
                         _mf_map_cy = float(_mf_res[2])
                     _mf_rms_big = None
-                    if _mf_z is not None and _orig_background_rms is not None:
-                        _rm_res = self.get_cutout(
-                            image=_orig_background_rms,
-                            position=_orig_position,
-                            scale_override=_mf_scale,
-                        )
-                        if _rm_res is not None and _rm_res[0] is not None:
-                            _mf_rms_big = np.abs(
-                                np.asarray(_rm_res[0], dtype=np.float64)
+                    # The stamp z must be weighted by the same sigma map
+                    # the frame z was built on -- the delivered map sigma
+                    # (mf_map_sigma, e.g. sqrt(V_D) on Scorr epochs),
+                    # not the trial background_rms (the photometric
+                    # error map, which has the source term removed).
+                    _mf_sigma_src = (
+                        mf_map_sigma
+                        if mf_map_sigma is not None
+                        else _orig_background_rms
+                    )
+                    if _mf_z is not None and _mf_sigma_src is not None:
+                        if np.ndim(_mf_sigma_src) == 0:
+                            _mf_rms_big = (
+                                float(_mf_sigma_src)
+                                if np.isfinite(_mf_sigma_src)
+                                else None
                             )
+                        else:
+                            _rm_res = self.get_cutout(
+                                image=_mf_sigma_src,
+                                position=_orig_position,
+                                scale_override=_mf_scale,
+                            )
+                            if _rm_res is not None and _rm_res[0] is not None:
+                                _mf_rms_big = np.abs(
+                                    np.asarray(_rm_res[0], dtype=np.float64)
+                                )
                     _mf_msk_big = None
                     if _mf_z is not None and _orig_mask is not None:
                         _mm_res = self.get_cutout(
@@ -4054,8 +4153,16 @@ class Limits:
                     _res = (
                         det_rate,
                         np.nan,
-                        float(np.nanmedian(_fl)) if len(_fl) else np.nan,
-                        float(np.nanmedian(_fe)) if len(_fe) else np.nan,
+                        (
+                            float(np.nanmedian(_fl))
+                            if np.isfinite(_fl).any()
+                            else np.nan
+                        ),
+                        (
+                            float(np.nanmedian(_fe))
+                            if np.isfinite(_fe).any()
+                            else np.nan
+                        ),
                     )
                     _t_cache[cache_key] = _res
                     _f_cache[cache_key] = det_flags
@@ -4182,9 +4289,19 @@ class Limits:
                         _f_true = float(F)
                     else:
                         _f_true = float(10.0 ** (-0.4 * float(m)))
-                    for _rf, _rfe in zip(
-                        recovered_fluxes, recovered_flux_errs_stat
+                    for _rf, _rfe, _gx in zip(
+                        recovered_fluxes, recovered_flux_errs_stat, gate_extras
                     ):
+                        if (
+                            isinstance(_gx, dict)
+                            and _gx.get(_INJ_REJECT_FLAG)
+                            in _INJ_SITE_REJECT_REASONS
+                        ):
+                            # Rejected before photometry ran: the site is
+                            # unusable, not a fit that produced no usable
+                            # error -- do not count it against the
+                            # calibration sample.
+                            continue
                         _uncal_n_total += 1
                         if np.isfinite(_rf) and np.isfinite(_rfe) and _rfe > 0:
                             _uncal_rows.append((_f_true, float(_rf), float(_rfe)))
@@ -4200,34 +4317,89 @@ class Limits:
                         f" (+{len(unique_errors) - 1} more)" if len(unique_errors) > 1 else "",
                     )
 
-                # Trials that returned no gate extras either raised (logged
-                # above via trial_errors) or failed the method fit before the
-                # detection gate ran - the latter currently masquerade as
-                # clean non-detections.  Count them so a systematic fitter
-                # failure is visible instead of reading as a sharp
-                # completeness cutoff.
+                # Trials rejected before the detection gate carry the
+                # reason in their gate-extras marker dict: site rejections
+                # (unusable pixels) are bounds on what this image can
+                # measure at those positions, while post-fit failures keep
+                # the "fitter artifact" semantics.  A bare non-dict extras
+                # means the worker raised (already logged above).
+                _rej_counts: dict = {}
+                for g in gate_extras:
+                    if isinstance(g, dict):
+                        _rr = g.get(_INJ_REJECT_FLAG)
+                        if isinstance(_rr, str) and _rr:
+                            _rej_counts[_rr] = _rej_counts.get(_rr, 0) + 1
                 _n_no_fit = sum(
                     1 for g in gate_extras if not isinstance(g, dict)
                 )
-                _n_silent_fails = _n_no_fit - len(trial_errors)
-                if _n_silent_fails > 0:
+                _n_silent_fails = max(0, _n_no_fit - len(trial_errors))
+                _n_site_rej = sum(
+                    n
+                    for k, n in _rej_counts.items()
+                    if k in _INJ_SITE_REJECT_REASONS
+                )
+                _n_fitter_fails = (
+                    _rej_counts.get("fit_failed", 0) + _n_silent_fails
+                )
+                if _n_site_rej > 0:
+                    _rej_detail = ", ".join(
+                        "%s x%d" % (_rk, _rn)
+                        for _rk, _rn in sorted(_rej_counts.items())
+                        if _rk in _INJ_SITE_REJECT_REASONS
+                    )
+                    _rej_line = (
+                        "inject m=%+.3f: %d/%d %s trials rejected at "
+                        "masked/invalid site(s) before photometry (%s)%s"
+                        % (
+                            m,
+                            _n_site_rej,
+                            len(results),
+                            recovery_method,
+                            _rej_detail,
+                            "  [target]" if stream == "target" else "",
+                        )
+                    )
+                    if _n_site_rej >= max(1, 0.5 * len(results)):
+                        # Sites are fixed across magnitudes, so the same
+                        # rejections recur at every m - warn once per
+                        # stream, keep the rest at debug.
+                        _rej_sig = (
+                            stream,
+                            tuple(sorted(_rej_counts.items())),
+                        )
+                        if _rej_sig not in _site_reject_warned:
+                            _site_reject_warned.add(_rej_sig)
+                            logger.warning(
+                                "%s - site rejection, not a fitter "
+                                "artifact: the completeness drop at "
+                                "these positions is a site-usability "
+                                "bound, not a measured depth.  Identical "
+                                "rejections at later magnitudes are "
+                                "logged at debug.",
+                                _rej_line,
+                            )
+                        else:
+                            logger.debug("%s", _rej_line)
+                    else:
+                        logger.debug("%s", _rej_line)
+                if _n_fitter_fails > 0:
                     logger.debug(
                         "inject m=%+.3f: %d/%d trials produced no "
                         "photometry result (non-finite fit before the "
                         "detection gate)%s",
                         m,
-                        _n_silent_fails,
+                        _n_fitter_fails,
                         len(results),
                         "  [target]" if stream == "target" else "",
                     )
-                    if _n_silent_fails >= max(1, 0.5 * len(results)):
+                    if _n_fitter_fails >= max(1, 0.5 * len(results)):
                         logger.warning(
                             "inject m=%+.3f: %d/%d %s trials produced no "
                             "photometry result - if systematic rather than "
                             "Poisson-limited, the completeness drop is a "
                             "fitter artifact, not a depth limit.",
                             m,
-                            _n_silent_fails,
+                            _n_fitter_fails,
                             len(results),
                             recovery_method,
                         )
@@ -4253,8 +4425,16 @@ class Limits:
 
                 det_rate = float(det_flags.mean()) if len(det_flags) else 0.0
                 beta_med = float(np.nanmedian(betas)) if betas.size else np.nan
-                flux_med = float(np.nanmedian(recovered_fluxes)) if recovered_fluxes.size else np.nan
-                flux_err_med = float(np.nanmedian(recovered_flux_errs)) if recovered_flux_errs.size else np.nan
+                flux_med = (
+                    float(np.nanmedian(recovered_fluxes))
+                    if np.isfinite(recovered_fluxes).any()
+                    else np.nan
+                )
+                flux_err_med = (
+                    float(np.nanmedian(recovered_flux_errs))
+                    if np.isfinite(recovered_flux_errs).any()
+                    else np.nan
+                )
 
                 _t_cache[cache_key] = (det_rate, beta_med, flux_med, flux_err_med)
                 _f_cache[cache_key] = det_flags
@@ -4291,6 +4471,9 @@ class Limits:
             # Per-magnitude probe history for the INFO-level injection
             # table; the per-trial lines themselves stay at DEBUG.
             _inject_probe_rows: list[tuple] = []
+            # Site-rejection warnings are emitted once per (stream, reason)
+            # signature since the same unusable sites recur at every m.
+            _site_reject_warned: set = set()
             _trial_cache: dict[str, tuple] = {}
             _flag_cache: dict[str, np.ndarray] = {}
             # Per-magnitude raw trial results so the detection gate can be
@@ -4358,6 +4541,39 @@ class Limits:
                         "(%d reps/magnitude at %.1f, %.1f).",
                         _target_n_reps, cutout_cx, cutout_cy,
                     )
+                    # Pre-flight the worker's site-usability check at the
+                    # target pixel: when >10% of the PSF support falls on
+                    # invalid pixels every target trial rejects before
+                    # photometry, so the target depth can only be a bound.
+                    # The stream still runs -- the bound machinery consumes
+                    # its (all-miss) curve -- but say so once up front
+                    # rather than per magnitude.
+                    try:
+                        _tgt_psf1 = _render_epsf_on_cutout(
+                            epsf_model,
+                            int(cutout.shape[0]),
+                            int(cutout.shape[1]),
+                            float(cutout_cx),
+                            float(cutout_cy),
+                            1.0,
+                        )
+                        _tgt_inv_frac = _psf_support_invalid_fraction(
+                            _tgt_psf1, ~np.isfinite(cutout)
+                        )
+                    except Exception:
+                        _tgt_inv_frac = np.nan
+                    if np.isfinite(_tgt_inv_frac) and _tgt_inv_frac > 0.1:
+                        logger.warning(
+                            "Target-position injection at (%.1f, %.1f): "
+                            "%.0f%% of the PSF support falls on "
+                            "masked/invalid pixels, so every trial at "
+                            "this site will be rejected before "
+                            "photometry.  The target depth is reported "
+                            "as a bound, not a crossing.",
+                            cutout_cx,
+                            cutout_cy,
+                            100.0 * _tgt_inv_frac,
+                        )
 
             # Primed trial products from a previous call on the same
             # image/PSF/config (multi-S/N driver): seed the raw-product
@@ -4389,8 +4605,16 @@ class Limits:
                     _t_dst[_pk] = (
                         float(_nf.mean()) if len(_nf) else 0.0,
                         np.nan,
-                        float(np.nanmedian(_fl)) if len(_fl) else np.nan,
-                        float(np.nanmedian(_fe)) if len(_fe) else np.nan,
+                        (
+                            float(np.nanmedian(_fl))
+                            if np.isfinite(_fl).any()
+                            else np.nan
+                        ),
+                        (
+                            float(np.nanmedian(_fe))
+                            if np.isfinite(_fe).any()
+                            else np.nan
+                        ),
                     )
 
             if primed_trials:
@@ -4983,7 +5207,12 @@ class Limits:
                                     inject_lmag = float(
                                         lo_m2 + w2 * (hi_m2 - lo_m2)
                                     )
-                                    n2 = len(_flag_cache[f"{lo_m2:.12f}"])
+                                    # Same convention as the primary solve:
+                                    # binomial n is the site count, not
+                                    # sites x jitter reps -- same-site
+                                    # repetitions share the local
+                                    # environment and are not independent.
+                                    n2 = len(_x_inj_all)
                                     if n2 > 0:
                                         s_lo = np.sqrt(
                                             max(lo_c2 * (1 - lo_c2) / n2, 0)
@@ -5801,12 +6030,17 @@ class Limits:
                     )
 
             # ---- Analytic depth cross-check --------------------------------
-            # The zero-Monte-Carlo noise-model depth at the target pixel.
-            # The injection result should reproduce it when trials are
-            # faithful; a persistent offset means trial/production
-            # mismatch (matched template, missing vetoes, gate gaps), not
-            # real depth.
+            # The zero-Monte-Carlo noise-model depth, computed at the
+            # target pixel and (median) across the injection sites.  The
+            # adopted limit must be compared against the analytic value at
+            # the same kind of site: the target pixel's local noise can be
+            # much worse than the annulus sites' (masks, residuals), and
+            # comparing a field-adopted limit to the target-pixel model
+            # would fake a trial/production mismatch.  A persistent
+            # like-for-like offset means real mismatch (matched template,
+            # missing vetoes, gate gaps), not real depth.
             inject_lmag_analytic = np.nan
+            inject_lmag_analytic_field = np.nan
             if bool(lim_cfg.get("inject_analytic_depth_check", True)):
                 try:
                     inject_lmag_analytic = float(
@@ -5830,31 +6064,78 @@ class Limits:
                         "Analytic depth check failed: %s", _ad_exc
                     )
                     inject_lmag_analytic = np.nan
-                if np.isfinite(inject_lmag_analytic) and np.isfinite(
-                    inject_lmag
-                ):
-                    _d_an = inject_lmag - inject_lmag_analytic
-                    logger.info(
-                        "Analytic noise depth at target pixel: %.3f "
-                        "(injection limit %.3f, offset %+.3f mag).",
-                        inject_lmag_analytic,
-                        float(inject_lmag),
-                        _d_an,
+                try:
+                    _an_site_vals = np.asarray(
+                        [
+                            _analytic_depth_at_target(
+                                cutout,
+                                float(_sx),
+                                float(_sy),
+                                epsf_model,
+                                background_rms,
+                                local_input_yaml,
+                                effective_snr_limit,
+                                recovery_method,
+                                counts_ref,
+                                exposure_time,
+                                aperture_radius_pix=float(aperture_radius_local),
+                                err_scale=float(_gate_err_scale.get("k", 1.0)),
+                            )
+                            for _sx, _sy in list(
+                                zip(_x_inj_all, _y_inj_all)
+                            )[:12]
+                        ],
+                        dtype=float,
                     )
-                    _an_warn = float(
-                        lim_cfg.get("inject_analytic_warn_mag", 0.5) or 0.5
-                    )
-                    if abs(_d_an) > _an_warn:
-                        logger.warning(
-                            "Injection limit differs from the analytic "
-                            "noise depth by %+.2f mag (> %.2f): "
-                            "trial/production mismatch (matched template, "
-                            "missing vetoes, or gate gaps) is inflating "
-                            "the reported depth -- investigate before "
-                            "trusting this limit.",
-                            _d_an,
-                            _an_warn,
+                    if np.isfinite(_an_site_vals).any():
+                        inject_lmag_analytic_field = float(
+                            np.nanmedian(_an_site_vals)
                         )
+                except Exception as _adf_exc:
+                    logger.debug(
+                        "Analytic site-depth check failed: %s", _adf_exc
+                    )
+                    inject_lmag_analytic_field = np.nan
+                if np.isfinite(inject_lmag):
+                    # Like-for-like pairing: a target-adopted depth is
+                    # checked against the target-pixel model, a
+                    # field-adopted depth against the site median.
+                    if np.isfinite(inject_lmag_field):
+                        _an_cmp = inject_lmag_analytic
+                        _an_where = "target pixel"
+                    elif np.isfinite(inject_lmag_analytic_field):
+                        _an_cmp = inject_lmag_analytic_field
+                        _an_where = "injection-site median"
+                    else:
+                        _an_cmp = inject_lmag_analytic
+                        _an_where = "target pixel"
+                    if np.isfinite(_an_cmp):
+                        _d_an = inject_lmag - _an_cmp
+                        logger.info(
+                            "Analytic noise depth (%s): %.3f "
+                            "(injection limit %.3f, offset %+.3f mag).",
+                            _an_where,
+                            _an_cmp,
+                            float(inject_lmag),
+                            _d_an,
+                        )
+                        _an_warn = float(
+                            lim_cfg.get("inject_analytic_warn_mag", 0.5)
+                            or 0.5
+                        )
+                        if abs(_d_an) > _an_warn:
+                            logger.warning(
+                                "Injection limit differs from the analytic "
+                                "noise depth at the %s by %+.2f mag "
+                                "(> %.2f): "
+                                "trial/production mismatch (matched template, "
+                                "missing vetoes, or gate gaps) is inflating "
+                                "the reported depth -- investigate before "
+                                "trusting this limit.",
+                                _an_where,
+                                _d_an,
+                                _an_warn,
+                            )
 
             # The limiting magnitude is already exposure-time-normalized via flux_for_mag
             result_mag = float(inject_lmag)
@@ -5953,6 +6234,14 @@ class Limits:
                     "inject_lmag_analytic": (
                         float(inject_lmag_analytic)
                         if np.isfinite(inject_lmag_analytic)
+                        else np.nan
+                    ),
+                    # Median noise-model depth across the injection sites;
+                    # the like-for-like reference when inject_lmag came
+                    # from the field (annulus) stream.
+                    "inject_lmag_analytic_field": (
+                        float(inject_lmag_analytic_field)
+                        if np.isfinite(inject_lmag_analytic_field)
                         else np.nan
                     ),
                     # Raw per-magnitude trial products so a later call on
@@ -6826,6 +7115,11 @@ class Limits:
         # last evaluated step (which can be above/below 50%).
         adopted_mag = float(inject_lmag) if np.isfinite(inject_lmag) else np.nan
 
+        # Rotated on-line labels (m50 + adopted-bound) drawn at the axes top;
+        # after the axes is laid out their real extents are measured and any
+        # colliding labels cascade downward before saving.
+        _pending_top_labels = []
+
         # ---- Bracket/bisection search trajectories & adopted-limit lines ----
         # Color palette for multi-S/N thresholds (up to 6 distinct)
         # Light/dark pairs drawn from the RPTH palette + swatches
@@ -6945,20 +7239,21 @@ class Limits:
                     ax.scatter([d_field], [float(d_ctarget) * 100.0],
                                s=32, marker="D", c=c_brk,
                                edgecolors="white", linewidth=0.4, zorder=7)
-                    # On-line m50 label instead of 6 legend rows: stagger the
-                    # height so labels on close lines do not collide.
-                    _ly = 0.97 - 0.07 * (idx % 3)
+                    # On-line m50 label instead of 6 legend rows.
                     _lm_txt = f"{d_field:.2f}"
                     if np.isfinite(d_field_err):
                         _lm_txt += f"$\\pm${float(d_field_err):.2f}"
-                    ax.text(
-                        d_field, _ly, _lm_txt,
-                        transform=ax.get_xaxis_transform(),
-                        rotation=90, va="top", ha="right", fontsize=7,
-                        color=c_brk,
-                        bbox=dict(boxstyle="round,pad=0.2", facecolor="white",
-                                  alpha=0.75, edgecolor="none"),
-                        zorder=8,
+                    _pending_top_labels.append(
+                        ax.text(
+                            d_field, 0.97, _lm_txt,
+                            transform=ax.get_xaxis_transform(),
+                            rotation=90, va="top", ha="right", fontsize=7,
+                            color=c_brk,
+                            bbox=dict(boxstyle="round,pad=0.2",
+                                      facecolor="white", alpha=0.75,
+                                      edgecolor="none"),
+                            zorder=8,
+                        )
                     )
                 if d_foreign:
                     _foreign_adopted.append(
@@ -6997,14 +7292,16 @@ class Limits:
                 if np.isfinite(_ae):
                     _atxt += f"$\\pm${_ae:.2f}"
                 _atxt += " bound" if _bdir else " [target]"
-                ax.text(
-                    _av, 0.97 - 0.07 * (_ai % 3), _atxt,
-                    transform=ax.get_xaxis_transform(),
-                    rotation=90, va="top", ha="right", fontsize=7,
-                    color=_acol,
-                    bbox=dict(boxstyle="round,pad=0.2", facecolor="white",
-                              alpha=0.75, edgecolor="none"),
-                    zorder=8,
+                _pending_top_labels.append(
+                    ax.text(
+                        _av, 0.97, _atxt,
+                        transform=ax.get_xaxis_transform(),
+                        rotation=90, va="top", ha="right", fontsize=7,
+                        color=_acol,
+                        bbox=dict(boxstyle="round,pad=0.2", facecolor="white",
+                                  alpha=0.75, edgecolor="none"),
+                        zorder=8,
+                    )
                 )
         else:
             # --- Single-SNR: original behaviour ---
@@ -7313,6 +7610,32 @@ class Limits:
                 )
         
         safe_tight_layout(fig, pad=0.8, h_pad=0.6, w_pad=0.6)
+
+        # Cascade on-line labels that overlap after layout: coincident or
+        # near-coincident vlines would otherwise print their rotated labels
+        # on top of each other.  Shifting downward stays inside the axes so
+        # the saved bounding box does not grow.
+        if _pending_top_labels:
+            fig.canvas.draw()
+            _ren = fig.canvas.get_renderer()
+            _ax_h = max(ax.get_window_extent(renderer=_ren).height, 1.0)
+            _claimed = []
+            for _t in _pending_top_labels:
+                _bb = _t.get_window_extent(renderer=_ren)
+                _dy = 0.0
+                for _c in _claimed:
+                    if _bb.x0 - 2.0 < _c.x1 and _c.x0 - 2.0 < _bb.x1:
+                        _dy = max(_dy, _bb.y1 - _c.y0 + 4.0)
+                if _dy > 0.0:
+                    # Clamp so the label's bottom edge stays inside the axes
+                    # even when the vertical slots are exhausted.
+                    _old_top = _t.get_position()[1]
+                    _top_min = 0.02 + _bb.height / _ax_h
+                    _new_top = max(_top_min, _old_top - _dy / _ax_h)
+                    _t.set_y(_new_top)
+                    _bb = _bb.translated(0.0, -(_old_top - _new_top) * _ax_h)
+                _claimed.append(_bb)
+
         save_loc_png = os.path.join(
             write_dir, f"Completeness_{base}{get_plot_ext(getattr(self, 'input_yaml', None))}"
         )
@@ -7779,6 +8102,7 @@ class Limits:
         mf_map_edge: int = 0,
         mf_map_factor=None,
         mf_map_mask=None,
+        mf_map_sigma=None,
     ) -> dict:
         """
         Calculate limiting magnitudes for multiple S/N thresholds using injection/recovery.
@@ -7826,6 +8150,10 @@ class Limits:
                           forwarded to ``get_injected_limit``.
         mf_map_factor   : optional full-frame astrometric de-weight map,
                           forwarded to ``get_injected_limit``.
+        mf_map_sigma    : optional full-frame per-pixel noise map the
+                          frame map was built on, forwarded to
+                          ``get_injected_limit`` so stamp z shares the
+                          frame's noise convention.
 
         Returns
         -------
@@ -7912,6 +8240,7 @@ class Limits:
                     mf_map_edge=mf_map_edge,
                     mf_map_factor=mf_map_factor,
                     mf_map_mask=mf_map_mask,
+                    mf_map_sigma=mf_map_sigma,
                 )
                 if primed_field is None:
                     primed_field = detail.get("trial_products") or None
