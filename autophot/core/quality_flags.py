@@ -48,6 +48,9 @@ class QualityFlag(IntFlag):
     PSF_SPATIAL_VARIATION = 1 << 10   # Significant PSF variation across field
     PSF_UNDERSAMPLED = 1 << 11        # PSF built from undersampled data
     PSF_MODEL_MISMATCH = 1 << 12      # Residuals indicate PSF model mismatch
+    PSF_DEFECT_POOL = 1 << 13         # PSF-star pool appeared defect-dominated
+                                      # (hot-pixel/CR locus; ensemble-relative
+                                      # vetoes cannot see it)
 
     # ---- Fitting (0x10000 - 0xFFFFFF) ----
     LOW_SN = 1 << 16                  # S/N below detection threshold
@@ -94,6 +97,7 @@ class QualityFlag(IntFlag):
             | cls.PSF_SPATIAL_VARIATION
             | cls.PSF_UNDERSAMPLED
             | cls.PSF_MODEL_MISMATCH
+            | cls.PSF_DEFECT_POOL
             | cls.MCMC_LOW_ESS
             | cls.PARAMETER_AT_BOUND
             | cls.SUSPICIOUS_RESIDUALS
@@ -292,7 +296,7 @@ def aggregate_epoch_flags(
             thr = float(
                 out.get(
                     "detection_limit",
-                    out.get("detection_snr_limit", out.get("threshold", 3.0)),
+                    out.get("detection_snr_limit", 3.0),
                 )
             )
         except (TypeError, ValueError):
@@ -334,6 +338,13 @@ def aggregate_epoch_flags(
         qf |= QualityFlag.NO_ZEROPOINT
     if str(out.get("diff_quality") or "") in ("downgrade", "fail"):
         qf |= QualityFlag.ALIGNMENT_POOR
+    # The ePSF build's defect-dominance diagnostic is structural: a pool
+    # piled at the FWHM floor means the model may be fit to defect
+    # cutouts regardless of what the delivered fit residuals show.
+    # ``== True`` rather than bool(): a NaN/None column value must not
+    # read as defect-dominated (bool(nan) is True).
+    if out.get("psf_pool_defect_dominated") == True:
+        qf |= QualityFlag.PSF_DEFECT_POOL
     # Subtraction-stage target-local verdicts: elevated/structured annulus
     # residuals, a convolved-side defect inside the kernel footprint, or a
     # verifiably incomplete prior-ban at the target.
@@ -341,6 +352,7 @@ def aggregate_epoch_flags(
         "target_subtraction_resid_hot",
         "target_subtraction_resid_asym",
         "target_subtraction_resid_peak",
+        "target_subtraction_resid_line",
         "target_convd_defect_within_kernel",
         "target_exposed_in_kernel_solve",
         "subtraction_prior_ban_incomplete",
