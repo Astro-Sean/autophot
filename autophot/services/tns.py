@@ -50,8 +50,10 @@ def plot_transient_info(data):
         logger.info("No TNS data available to display.")
         return
 
+    _prefix = str(data.get("name_prefix") or "").strip()
+    _objname = str(data.get("objname") or "")
     pairs = [
-        ("Name", f"{data.get('name_prefix', '')}{data.get('objname', '')}"),
+        ("Name", f"{_prefix} {_objname}" if _prefix else _objname),
         ("Type", data.get("object_type", {}).get("name", "Unknown")),
         ("RA / Dec", f"{data.get('ra')} / {data.get('dec')}"),
         ("RA / Dec deg", f"{data.get('radeg')} / {data.get('decdeg')}"),
