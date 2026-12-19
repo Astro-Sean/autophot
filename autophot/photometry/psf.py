@@ -461,10 +461,12 @@ def local_bkg_flux_error(
         ann_inner, ann_outer = float(ann_inner), float(ann_outer)
     except (TypeError, ValueError):
         return np.nan
+    # ann_inner=0 is valid: the global-median fallback estimates the
+    # offset from every valid pixel, so the "annulus" is the whole frame.
     if not (
         np.isfinite(x)
         and np.isfinite(y)
-        and ann_outer > ann_inner > 0
+        and ann_outer > ann_inner >= 0
     ):
         return np.nan
     sig = np.asarray(sigma_map, dtype=float)
@@ -531,6 +533,14 @@ def _sanitize_error_array(err: np.ndarray, fallback: float) -> np.ndarray:
         finite = err[~bad]
         fill = float(np.median(finite)) if finite.size else float(fallback)
         err[bad] = fill
+        logging.getLogger(__name__.rsplit(".", 1)[-1]).debug(
+            "Filled %d/%d non-finite error-map pixels with %.6g e- "
+            "(%s).",
+            int(np.count_nonzero(bad)),
+            int(err.size),
+            fill,
+            "median of finite pixels" if finite.size else "fallback floor",
+        )
     np.maximum(err, 1e-12, out=err)
     return err
 
@@ -4102,8 +4112,12 @@ class MCMCFitter:
             total_error = np.sqrt(total_error**2 + psf_floor**2)
 
         if smooth_variance_sigma > 0:
-            total_error = gaussian_filter(
-                total_error, float(smooth_variance_sigma), mode="nearest"
+            # Smooth the variance, not sigma: gaussian-filtering sigma
+            # under-weights high-noise pixels (Jensen bias).
+            total_error = np.sqrt(
+                gaussian_filter(
+                    total_error**2, float(smooth_variance_sigma), mode="nearest"
+                )
             )
 
         return _sanitize_error_array(
@@ -5517,11 +5531,22 @@ class PSF:
             # Replace non-finite values (chip gaps, interpolation failures)
             # with the median of finite values so the error model doesn't break.
             if bkg_rms_arr.ndim == 2 and np.any(~np.isfinite(bkg_rms_arr)):
+                _n_bad = int(np.count_nonzero(~np.isfinite(bkg_rms_arr)))
                 _finite_median = float(np.nanmedian(bkg_rms_arr))
-                if not np.isfinite(_finite_median) or _finite_median <= 0:
+                _had_finite = np.isfinite(_finite_median) and _finite_median > 0
+                if not _had_finite:
                     _finite_median = float(read_noise) if read_noise > 0 else 1.0
                 bkg_rms_arr = np.where(
                     np.isfinite(bkg_rms_arr), bkg_rms_arr, _finite_median
+                )
+                _lvl = logging.WARNING if not _had_finite else logging.DEBUG
+                logging.getLogger(__name__.rsplit(".", 1)[-1]).log(
+                    _lvl,
+                    "background_rms: filled %d/%d non-finite pixels with %.6g ADU%s.",
+                    _n_bad,
+                    int(bkg_rms_arr.size),
+                    _finite_median,
+                    "" if _had_finite else " (no finite pixels; fallback floor)",
                 )
             if bkg_rms_arr.shape == image_e.shape:
                 bkg_rms_e = bkg_rms_arr * float(gain)
@@ -5551,8 +5576,12 @@ class PSF:
             total_error = np.sqrt(total_error**2 + psf_floor**2)
 
         if smooth_variance_sigma > 0:
-            total_error = gaussian_filter(
-                total_error, float(smooth_variance_sigma), mode="nearest"
+            # Smooth the variance, not sigma: gaussian-filtering sigma
+            # under-weights high-noise pixels (Jensen bias).
+            total_error = np.sqrt(
+                gaussian_filter(
+                    total_error**2, float(smooth_variance_sigma), mode="nearest"
+                )
             )
 
         _sanitize_error_array(
@@ -11362,6 +11391,10 @@ class PSF:
                     bool(self.psf_converged),
                     "Empirical ePSF build converged",
                 )
+            _psf_hdr["PSFDFCT"] = (
+                bool(self.psf_pool_defect_dominated),
+                "PSF-star pool appeared defect-dominated",
+            )
             _ho = getattr(self, "psf_holdout", None)
             if _ho:
                 _psf_hdr["PSFHON"] = (
@@ -14296,6 +14329,16 @@ class PSF:
                     bkg_estimator=MedianBackground(),
                     n_threads=photutils_n_threads(phot_cfg),
                 )
+            # Radii the estimator actually used (target fits may have
+            # shrunk the annulus; the global-median fallback used every
+            # valid pixel).  Recorded on res so local_bkg_flux_error
+            # budgets the estimator that ran, not the configured radii.
+            if _global_bkg is not None:
+                _lb_ann = (0.0, 1.5 * float(np.hypot(*np.shape(ndimage.data))))
+            elif is_target_fit:
+                _lb_ann = (float(_inner_r), float(_outer_r))
+            else:
+                _lb_ann = (float(inner_r), float(outer_r))
             if xy_bound is None:
                 xy_bounds_this = _effective_xy_bounds_for_shape(fit_shape)
             else:
@@ -14446,6 +14489,8 @@ class PSF:
                 if "__row" in sub_init.columns
                 else np.flatnonzero(mask)
             )
+            res["_lb_ann_in"] = float(_lb_ann[0])
+            res["_lb_ann_out"] = float(_lb_ann[1])
             if "flags" not in res.columns:
                 res["flags"] = 0
 
@@ -15486,6 +15531,20 @@ class PSF:
         )
         if _sig_map is not None:
             try:
+                # Budget the annulus each fit actually used: the target
+                # branch may have shrunk the radii or fallen back to the
+                # global median (recorded as ann=whole frame); older
+                # tables without the columns keep the configured radii.
+                _lb_in_arr = (
+                    np.asarray(combined["_lb_ann_in"], float)
+                    if "_lb_ann_in" in combined.columns
+                    else np.full(len(x_fit), float(bright_inner))
+                )
+                _lb_out_arr = (
+                    np.asarray(combined["_lb_ann_out"], float)
+                    if "_lb_ann_out" in combined.columns
+                    else np.full(len(x_fit), float(bright_outer))
+                )
                 for _li, (_lx, _ly) in enumerate(
                     zip(np.asarray(x_fit, float), np.asarray(y_fit, float))
                 ):
@@ -15495,8 +15554,8 @@ class PSF:
                         _ly,
                         _sig_map,
                         ndimage.data,
-                        bright_inner,
-                        bright_outer,
+                        _lb_in_arr[_li],
+                        _lb_out_arr[_li],
                         fit_shape,
                         mask=getattr(ndimage, "mask", None),
                     )
@@ -15809,6 +15868,16 @@ class PSF:
                     ),
                     dtype=float,
                 )
+                _lb_in_inv = (
+                    np.asarray(combined_inv["_lb_ann_in"], float)
+                    if "_lb_ann_in" in combined_inv.columns
+                    else np.full(len(_x_inv_lb), float(bright_inner))
+                )
+                _lb_out_inv = (
+                    np.asarray(combined_inv["_lb_ann_out"], float)
+                    if "_lb_ann_out" in combined_inv.columns
+                    else np.full(len(_x_inv_lb), float(bright_outer))
+                )
                 _bkg_err_inv = np.array(
                     [
                         local_bkg_flux_error(
@@ -15817,12 +15886,12 @@ class PSF:
                             _y,
                             _sig_map,
                             ndimage.data,
-                            bright_inner,
-                            bright_outer,
+                            _lb_in_inv[_ii],
+                            _lb_out_inv[_ii],
                             fit_shape,
                             mask=getattr(ndimage, "mask", None),
                         )
-                        for _x, _y in zip(_x_inv_lb, _y_inv_lb)
+                        for _ii, (_x, _y) in enumerate(zip(_x_inv_lb, _y_inv_lb))
                     ]
                 ) if _sig_map is not None else np.full(
                     len(flux_err_inv), np.nan
@@ -16425,7 +16494,9 @@ class PSF:
                     )
                     if not _tn or str(_tn) == "nan":
                         if _i == 0:
-                            _tn = self.input_yaml.get("target_name", "Main target")
+                            _tn = self.input_yaml.get(
+                                "target_name_display"
+                            ) or self.input_yaml.get("target_name", "Main target")
                             # Use "Main target" for generic placeholder names
                             if _tn in (
                                 "Transient",
@@ -16506,11 +16577,11 @@ class PSF:
 
             apply_autophot_mplstyle()
             # Each cell packs the main image plus appended axes: right
-            # projection 20% + 0.15 pad, bottom projection 20% + 0.15 pad,
+            # projection 20% + 0.15 pad, bottom projection 25% + 0.15 pad,
             # top colorbar 5% + 0.05 pad, all fractions of the main axes.
             ax_h = 3.4
             _col_w_factor = 1.0 + 0.15 + 0.20
-            _row_h_factor = 1.0 + 0.15 + 0.20 + 0.05 + 0.05
+            _row_h_factor = 1.0 + 0.15 + 0.25 + 0.05 + 0.05
             left, right, bottom, top = 0.05, 0.98, 0.15, 0.90
             wspace = 0.15
             hspace = 0.35
@@ -16551,7 +16622,7 @@ class PSF:
                     divider = make_axes_locatable(ax)
                     ax_R = divider.append_axes("right", size="20%", pad=0.15, sharey=ax)
                     ax_B = divider.append_axes(
-                        "bottom", size="20%", pad=0.15, sharex=ax
+                        "bottom", size="25%", pad=0.15, sharex=ax
                     )
                     cax = divider.append_axes("top", size="5%", pad=0.05)
                     ax.tick_params(axis="x", labelbottom=False)
@@ -16564,7 +16635,12 @@ class PSF:
                         _a.tick_params(axis="both", labelsize=8)
                     # Rotate tick labels on projection axes to avoid overlap
                     ax_B.tick_params(axis="x", labelrotation=30)
-                    ax_R.tick_params(axis="x", labelrotation=30)
+                    # The right projection strip is only 20% of the cell
+                    # width: tilted labels still pile up under it, so its
+                    # ticks go on top and read vertically (as in the
+                    # aperture and PSF-image panels).
+                    ax_R.xaxis.tick_top()
+                    ax_R.tick_params(axis="x", labelrotation=90)
                     _row_axes.append((ax, ax_R, ax_B))
                     _row_caxes.append(cax)
                 ax_list.append(_row_axes)
@@ -17109,7 +17185,7 @@ class PSF:
             for _row_axes in ax_list:
                 for _ax, _ax_R, _ax_B in _row_axes:
                     _ax_B.yaxis.set_major_locator(
-                        MaxNLocator(nbins=5, integer=False)
+                        MaxNLocator(nbins=3, integer=False)
                     )
                     _ax_R.xaxis.set_major_locator(
                         MaxNLocator(nbins=3, integer=False)
@@ -17120,7 +17196,11 @@ class PSF:
                         if _show_weights and _ax is _row_axes[-1][0]
                         else "Flux [e$^-$]"
                     )
-                    _ax_R.set_xlabel(
+                    # An xlabel under the 20%-wide strip overflows into the
+                    # neighbouring column; the unit label runs vertically on
+                    # the strip's right edge instead (the column gap is
+                    # empty at image-row height).
+                    _ax_R.set_ylabel(
                         "Weight [%]"
                         if _show_weights and _ax is _row_axes[-1][0]
                         else "Flux [e$^-$]"
