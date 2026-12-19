@@ -861,7 +861,7 @@ class Prepare:
             try:
                 objname = tns_data.get("objname", target_name)
                 prefix = str(tns_data.get("name_prefix", "") or "").strip()
-                display_name = f"{prefix}{objname}" if prefix else str(objname)
+                display_name = f"{prefix} {objname}" if prefix else str(objname)
 
                 # TNS returns object_type as {"id": ..., "name": "SN IIn"};
                 # SIMBAD/manual fallbacks may carry a plain string in "type".
@@ -930,9 +930,13 @@ class Prepare:
         # Cached TNS data wins over a fresh query.
         if transient_path.is_file():
             tns_response = AutophotYaml(str(transient_path), target_name).load()
-            self.logger.info(
-                "Using cached TNS information for %s.", tns_response["objname"]
+            _cache_prefix = str(tns_response.get("name_prefix", "") or "").strip()
+            _cache_name = (
+                f"{_cache_prefix} {tns_response['objname']}"
+                if _cache_prefix
+                else str(tns_response["objname"])
             )
+            self.logger.info("Using cached TNS information for %s.", _cache_name)
             _log_tns_summary(tns_response, source="cache")
             return tns_response
 
@@ -1029,7 +1033,12 @@ class Prepare:
                     sys.exit("Stopped: TNS and SIMBAD both failed and no RA/Dec provided for target_name.")
             
             AutophotYaml.create(str(transient_path), tns_response)
-            obj_name = tns_response.get("name_prefix", "") + tns_response["objname"]
+            _prefix = str(tns_response.get("name_prefix", "") or "").strip()
+            obj_name = (
+                f"{_prefix} {tns_response['objname']}"
+                if _prefix
+                else str(tns_response["objname"])
+            )
             self.logger.info("Retrieved TNS information for %s.", obj_name)
             _log_tns_summary(tns_response, source="query")
             return tns_response
