@@ -448,6 +448,77 @@ class TestTrailMaskAxisAligned:
         )
         assert not m[55:70, 55:70].any()
 
+    def test_trail_masked_after_blob_cap(self, flat_image):
+        """Regression: capping to max_defect_blobs filtered the slice list,
+        so enumerate indices no longer matched label ids and the trail mask
+        came back empty on exactly the crowded frames that need it."""
+        img = flat_image.copy()
+        img[20:80, 64] = 500.0  # 60-px vertical trail
+        rng = np.random.default_rng(1)
+        ys = rng.integers(0, img.shape[0], 700)
+        xs = rng.integers(0, img.shape[1], 700)
+        img[ys, xs] = 500.0  # many more bright blobs than max_defect_blobs
+        sub = BackgroundSubtractor({"background": {"max_defect_blobs": 50}})
+        m = sub._make_satellite_trail_mask(
+            img,
+            n_sigma=3.0,
+            min_length_px=40,
+            min_aspect_ratio=5.0,
+            min_area_px=30,
+        )
+        assert m[20:80, 64].all()
+
+
+class TestFaintParallelTrailSweep:
+    """The directional sweep masks faint trails parallel to detected ones.
+
+    Per-pixel thresholding fragments a faint trail into sub-threshold
+    pieces that never form a qualifying blob; once detected trails set a
+    dominant direction, sustained row-median excess along it is the
+    discriminant instead.
+    """
+
+    def _mask(self, img, **kw):
+        kw.setdefault("n_sigma", 3.0)
+        kw.setdefault("min_length_px", 40)
+        kw.setdefault("min_aspect_ratio", 5.0)
+        kw.setdefault("min_area_px", 30)
+        return BackgroundSubtractor({})._make_satellite_trail_mask(img, **kw)
+
+    def test_faint_parallel_trail_masked(self, flat_image):
+        img = flat_image.copy()
+        img[64, 20:80] = 500.0  # bright seed trail (detected by stage 1)
+        img[30:32, 30:90] += 1.5  # faint parallel trail: below 3 sigma/px
+        m = self._mask(img)
+        assert m[64, 20:80].all()
+        # The window-median flickers at the trail's ends; the core is masked.
+        assert m[30:32, 40:80].all()
+
+    def test_sweep_skipped_when_directions_incoherent(self, flat_image):
+        img = flat_image.copy()
+        img[64, 20:80] = 500.0   # horizontal trail
+        img[20:80, 96] = 500.0   # perpendicular trail -> no dominant PA
+        img[30:32, 30:90] += 1.5  # faint line along the horizontal one
+        m = self._mask(img)
+        assert m[64, 20:80].all()
+        assert m[20:80, 96].all()
+        # Incoherent seeds must not trigger the sweep: faint line survives.
+        assert not m[30:32, 30:90].any()
+
+    def test_sweep_disabled(self, flat_image):
+        img = flat_image.copy()
+        img[64, 20:80] = 500.0
+        img[30:32, 30:90] += 1.5
+        m = self._mask(img, directional_nsigma=0.0)
+        assert m[64, 20:80].all()
+        assert not m[30:32, 30:90].any()
+
+    def test_no_seed_trails_no_sweep(self, flat_image):
+        img = flat_image.copy()
+        img[30:32, 30:90] += 1.5  # faint line with no detected trails
+        m = self._mask(img)
+        assert not m[30:32, 30:90].any()
+
 
 class TestMaxiMaskIntegration:
     """Optional MaxiMask defect mask (background.use_maximask).
