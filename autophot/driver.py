@@ -553,6 +553,7 @@ try:
         log_step,
         log_exception,
         canonical_target_name,
+        display_target_name,
         print_progress_bar,
         resolve_verbose_level,
         sanitize_photometric_filters,
@@ -585,6 +586,7 @@ except Exception as _exc:  # pragma: no cover
             log_step,
             log_exception,
             canonical_target_name,
+            display_target_name,
             print_progress_bar,
             resolve_verbose_level,
             sanitize_photometric_filters,
@@ -1741,6 +1743,9 @@ def _run_periodogram(default_input, output_loc, reduced_loc, log):
             return
         from .analysis.periodogram import run_periodogram
 
+        _tname = display_target_name(default_input)
+        if _tname in ("Transient", "Center of Field"):
+            _tname = None
         results = run_periodogram(
             output_loc,
             outdir=reduced_loc,
@@ -1750,7 +1755,7 @@ def _run_periodogram(default_input, output_loc, reduced_loc, log):
             samples_per_peak=int(pp_cfg.get("periodogram_samples_per_peak", 5) or 5),
             top_peaks=int(pp_cfg.get("periodogram_top_peaks", 5) or 5),
             input_yaml=default_input,
-            target_name=default_input.get("target_name"),
+            target_name=_tname,
         )
         for res in results:
             log(f"Periodogram ({res['band']}): {res['figure']}")
@@ -1775,12 +1780,15 @@ def _run_photometry_table(default_input, output_loc, log):
 
         phot_cfg = default_input.get("photometry", {}) or {}
         snr_limit = float(phot_cfg.get("detection_limit", 3.0) or 3.0)
+        _tname = display_target_name(default_input)
+        if _tname in ("Transient", "Center of Field"):
+            _tname = None
         out = generate_photometry_table(
             output_loc,
             snr_limit=snr_limit,
             method="PSF",
             input_yaml=default_input,
-            target_name=default_input.get("target_name"),
+            target_name=_tname,
         )
         if out is not None and not out.empty:
             log(f"Photometry table written for {output_loc}")
