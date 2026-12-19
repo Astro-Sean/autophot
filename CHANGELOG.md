@@ -22,6 +22,13 @@ All notable changes to AutoPhOT are documented here. The format follows
   scripts (``autophot-main``, ``autophot-driver``,
   ``autophot-inspect-telescope``, ``autophot-gaia-curves``) are unchanged.
 - ``scripts/`` and ``docs/`` (minus the arXiv PDF) are now tracked.
+- User-facing transient labels now keep the TNS ``name_prefix`` (e.g.
+  ``SN 2022mop`` rather than ``2022mop``) in terminal output, stage
+  headers, the end-of-image summary, the ``Calib_*.csv`` target header,
+  and plot titles/labels (lightcurve table, periodogram, color
+  composite, aperture/PSF multi-target diagnostics, additional-target
+  names).  Catalog cache paths still use the canonical prefix-stripped
+  name so on-disk keys are unchanged.
 
 ### Removed
 
@@ -61,6 +68,31 @@ All notable changes to AutoPhOT are documented here. The format follows
   are only required for the CasJobs path.
 - ``fetch_refcat2_local`` cone filter now wraps RA across RA=0 instead of
   dropping sources east of the meridian.
+- Error-model audit fixes (Scorr/variance handling): PSF-path injection
+  trials now add the Poisson term on the realized stamp
+  (``clip(control + model, 0)/gain``) instead of a model-only term, so
+  trials share the ``calc_total_error`` convention the delivered fits
+  use - limits on Scorr-weighted epochs were biased deep at real-flux
+  sites.  The matched-filter map, its injection-trial stamp term, and
+  the empirical-FAP null now share one sigma convention
+  (``sqrt(V_D)`` minus the per-pixel astrometric term the map re-adds
+  coherently); the trial stamp ``z`` previously mixed the propagated
+  ``V_D`` scale with the smooth ``background_rms`` scale.
+- Frame-level systematic folds (SFFT kernel-model, flux-scale
+  discrepancy, LPI background-infill) now apply to additional-target
+  and other-transient rows, not only the primary target; the
+  inverted-column fold adds kernel+scale terms in quadrature.
+- ``local_bkg_flux_error`` budgets the annulus actually used (shrunk
+  radii or the global-median fallback), not the configured radii.
+- The ODR zeropoint systematic floor uses the mode-anchored
+  clipped-locus MAD, matching the MCMC estimator (BUG 147); the
+  all-points MAD was contamination-inflated.
+- ``maxPixel_err`` uses ``clip(peak,0)`` for the Poisson term (negative
+  peaks no longer get phantom noise); ``smooth_variance_sigma`` now
+  smooths the variance rather than sigma (removes the Jensen bias).
+- Silent error-map fills (``_sanitize_error_array`` non-finite pixels,
+  ``background_rms`` NaN fills, ``scorr_variance_bkg_map`` fallback)
+  now log instead of filling silently.
 - Stale catalog caches are refreshed for all nine backends (was three);
   pre-proper-motion Gaia caches and caches from failed GaiaXPy builds are
   detected and rebuilt once.
