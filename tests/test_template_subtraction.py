@@ -3187,3 +3187,62 @@ class TestSfftHoldoutSplit:
         f1, h1 = _sfft_holdout_split(srcs, frac=0.25)
         f2, h2 = _sfft_holdout_split(list(srcs), frac=0.25)
         assert h1 == h2 and f1 == f2
+
+
+class TestTargetResidualLineBand:
+    """_target_residual_line_band: a trail-like band through the fit
+    region must flag; point sources and broad residuals must not."""
+
+    def _diff(self, seed=0, shape=(80, 80)):
+        return np.random.default_rng(seed).normal(0.0, 1.0, shape)
+
+    def _call(self, diff, x0=40.0, y0=40.0, **kw):
+        from autophot.subtraction.templates import _target_residual_line_band
+
+        kw.setdefault("r_core_px", 6.0)
+        kw.setdefault("r_out_px", 32.0)
+        kw.setdefault("ann_med", 0.0)
+        kw.setdefault("ann_std", 1.0)
+        kw.setdefault("fwhm_px", 4.0)
+        return _target_residual_line_band(diff, x0, y0, **kw)
+
+    def test_horizontal_band_flags(self):
+        d = self._diff()
+        d[39:43, 5:75] += 5.0  # 4-px-tall band through the target
+        flagged, L, asp, n = self._call(d)
+        assert flagged
+        assert L >= 12 and asp >= 3
+
+    def test_diagonal_band_flags(self):
+        d = self._diff()
+        for dx in range(-35, 36):
+            y = 40 + int(round(dx * np.tan(np.radians(25.0))))
+            if 0 <= y < 80:
+                d[y : y + 4, 40 + dx] += 5.0
+        flagged, *_ = self._call(d)
+        assert flagged
+
+    def test_point_source_does_not_flag(self):
+        d = self._diff()
+        yy, xx = np.mgrid[0:80, 0:80]
+        d += 10.0 * np.exp(
+            -0.5 * ((xx - 40.0) ** 2 + (yy - 40.0) ** 2) / 1.5 ** 2
+        )
+        flagged, *_ = self._call(d)
+        assert not flagged
+
+    def test_broad_band_does_not_flag(self):
+        d = self._diff()
+        d[25:60, :] += 5.0  # 35-px-tall plateau: broad, not a line
+        flagged, *_ = self._call(d)
+        assert not flagged
+
+    def test_band_off_target_does_not_flag(self):
+        d = self._diff()
+        d[10:14, 5:75] += 5.0  # band well outside the fit region
+        flagged, *_ = self._call(d)
+        assert not flagged
+
+    def test_noise_only_does_not_flag(self):
+        flagged, *_ = self._call(self._diff())
+        assert not flagged
