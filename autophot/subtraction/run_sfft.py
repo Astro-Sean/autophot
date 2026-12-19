@@ -131,6 +131,47 @@ if not hasattr(np, "in1d"):
     np.in1d = in1d
     _early_log("Added numpy.in1d compatibility shim for NumPy 2.x")
 
+# SFFT <= 1.7.3 crowded-mode bug: AutoCrowdedPrep.GenSatMask hardcodes a
+# SExParam without 'FLAGS' but still forwards ONLY_FLAGS, so every ECP call
+# with a flag restriction dies in PY_SEx.PS on "FLAGS is required in
+# SExParam".  Patch PY_SEx.PS to append 'FLAGS' whenever a flag restriction
+# is requested but missing - the extra catalog column is harmless to
+# callers that index by name (sparse mode already lists FLAGS).
+def _ensure_flags_in_sexparam(sex_param, only_flags):
+    """Append 'FLAGS' to SExParam when a FLAGS restriction is requested."""
+    if only_flags is not None and sex_param is not None and "FLAGS" not in sex_param:
+        return list(sex_param) + ["FLAGS"]
+    return sex_param
+
+
+try:
+    import inspect as _inspect
+    import functools as _functools
+
+    from sfft.utils.pyAstroMatic.PYSEx import PY_SEx as _PY_SEx
+
+    _orig_ps = _PY_SEx.PS
+    if not getattr(_orig_ps, "_autophot_flags_patch", False):
+        _ps_sig = _inspect.signature(_orig_ps)
+
+        @_functools.wraps(_orig_ps)
+        def _flags_safe_ps(*args, **kwargs):
+            bound = _ps_sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            _p = bound.arguments
+            _p["SExParam"] = _ensure_flags_in_sexparam(
+                _p.get("SExParam"), _p.get("ONLY_FLAGS")
+            )
+            return _orig_ps(*bound.args, **bound.kwargs)
+
+        _flags_safe_ps._autophot_flags_patch = True
+        _PY_SEx.PS = staticmethod(_flags_safe_ps)
+        _early_log(
+            "Added PY_SEx FLAGS-in-SExParam shim for SFFT crowded-mode ONLY_FLAGS"
+        )
+except Exception as _shim_exc:
+    _early_log(f"PY_SEx FLAGS shim not applied: {_shim_exc}")
+
 # NumPy 2.0 compatibility: handle numpy.char removal
 # Most modern code doesn't use numpy.char, but we provide fallback if needed
 try:
@@ -833,13 +874,23 @@ def run_sfft() -> Optional[int]:
     warnings.filterwarnings("ignore")
     t0_total = time.time()
 
-    def log_info(msg: str) -> None:
+    def _interp(msg: str, args: tuple) -> str:
+        if args:
+            try:
+                msg = msg % args
+            except Exception:
+                pass
+        return msg
+
+    def log_info(msg: str, *args) -> None:
+        msg = _interp(msg, args)
         try:
             logger.info(msg)
         except Exception:
             print(msg)  # Fallback if logging not configured
 
-    def log_warning(msg: str) -> None:
+    def log_warning(msg: str, *args) -> None:
+        msg = _interp(msg, args)
         try:
             logger.warning(msg)
         except Exception:
@@ -1569,10 +1620,14 @@ def run_sfft() -> Optional[int]:
     # masked_sources arrive as 1-based FITS coordinates (SExtractor convention
     # from main.py). Convert to 0-based for sanitization (bounds check uses
     # 0-based limits), then convert back to 1-based for SFFT's XY_PriorBan.
+    # Banned positions are deliberately NOT dropped on invalid_mask: masking
+    # is exactly why they are banned (e.g. a transient inside a masked
+    # region), and a dropped ban position silently lets its flux feed the
+    # solve - a no-op ban on fully-masked pixels is the harmless direction.
     if masked_sources is not None:
         masked_sources = masked_sources - 1.0
     masked_sources = _sanitize_xy_sources(
-        masked_sources, "Masked sources", nx, ny, invalid_mask=output_invalid_mask
+        masked_sources, "Masked sources", nx, ny, invalid_mask=None
     )
     if masked_sources is not None:
         masked_sources = masked_sources + 1.0
@@ -1620,16 +1675,16 @@ def run_sfft() -> Optional[int]:
     if args.crowded and masked_sources is not None:
         if ban_disk_mask is not None:
             log_info(
-                "Crowded mode: %d banned position(s) enforced as pixel disks "
-                "via PriorBanMask (ECP has no XY_PriorBan channel).",
-                len(masked_sources),
+                f"Crowded mode: {len(masked_sources)} banned position(s) "
+                "enforced as pixel disks via PriorBanMask (ECP has no "
+                "XY_PriorBan channel)."
             )
         else:
             log_warning(
-                "Crowded mode: %d banned position(s) CANNOT be enforced - "
-                "XY_PriorBan is sparse-mode only and -masked_source_disk_px "
-                "is disabled; transient pixels may feed the kernel solve.",
-                len(masked_sources),
+                f"Crowded mode: {len(masked_sources)} banned position(s) "
+                "CANNOT be enforced - XY_PriorBan is sparse-mode only and "
+                "-masked_source_disk_px is disabled; transient pixels may "
+                "feed the kernel solve."
             )
         log_info(
             "Crowded mode: SFFT PostAnomalyCheck is sparse-mode only - "
@@ -2371,8 +2426,12 @@ def run_sfft() -> Optional[int]:
                 # has no XY_PriorBan channel, so the disks are OR'ed into
                 # ProZone via PriorBanMask.  Unlike the output mask, this
                 # only removes the pixels from the SOLVE - the transient
-                # keeps its flux in the delivered diff.
-                PriorBanMask=_ecp_ban_mask,
+                # keeps its flux in the delivered diff.  SFFT works on
+                # transposed arrays (PixA = fits.getdata(...).T), so the
+                # FITS-convention ban mask must be transposed first.
+                PriorBanMask=(
+                    _ecp_ban_mask.T if _ecp_ban_mask is not None else None
+                ),
                 BACKEND_4SUBTRACT=BACKEND_4SUBTRACT,
                 CUDA_DEVICE_4SUBTRACT=CUDA_DEVICE_4SUBTRACT,
                 NUM_CPU_THREADS_4SUBTRACT=NUM_CPU_THREADS_4SUBTRACT,
@@ -2975,11 +3034,13 @@ def run_sfft() -> Optional[int]:
         # disk is a verifiable exclusion failure.  Stamped on the diff
         # header so the photometry stage can flag it.
         try:
+            # SFFTPrepDict masks live in SFFT's transposed (nx, ny) pixel
+            # convention (cf. the pix_a_vis.T write-back in save_fitted_pix);
+            # transpose back to FITS (ny, nx) so the banned-position disks
+            # below land on the right pixels.
+            _am = prep_data.get("Active-Mask") if isinstance(prep_data, dict) else None
             _active_mask = (
-                np.asarray(prep_data.get("Active-Mask"), dtype=bool)
-                if isinstance(prep_data, dict)
-                and prep_data.get("Active-Mask") is not None
-                else None
+                np.asarray(_am, dtype=bool).T if _am is not None else None
             )
             _verify_r = max(_ban_disk_r, 1.5)
             _ban_mode = (
@@ -3046,12 +3107,11 @@ def run_sfft() -> Optional[int]:
                             )
                 if _ban_stats["n_missed"]:
                     log_warning(
-                        "Prior-ban verification: %d of %d banned positions "
-                        "still had solve-active pixels (%d px) - exclusion "
-                        "incomplete.",
-                        _ban_stats["n_missed"],
-                        _ban_stats["n_total"],
-                        _ban_stats["active_px"],
+                        f"Prior-ban verification: {_ban_stats['n_missed']} "
+                        f"of {_ban_stats['n_total']} banned positions still "
+                        f"had solve-active pixels "
+                        f"({_ban_stats['active_px']} px) - exclusion "
+                        "incomplete."
                     )
                 elif _ban_stats["n_total"]:
                     log_info(
@@ -3067,11 +3127,11 @@ def run_sfft() -> Optional[int]:
                         )
                     else:
                         log_warning(
-                            "Target exclusion FAILED: %d solve-active "
-                            "pixel(s) within %.1fpx of the target - its "
-                            "flux fed the kernel/flux-scale solve.",
-                            _tgt_stats["active_px"],
-                            _verify_r,
+                            f"Target exclusion FAILED: "
+                            f"{_tgt_stats['active_px']} solve-active "
+                            f"pixel(s) within {_verify_r:.1f}px of the "
+                            "target - its flux fed the kernel/flux-scale "
+                            "solve."
                         )
         except Exception as _ban_e:
             log_warning(f"Prior-ban verification failed (non-fatal): {_ban_e}")
