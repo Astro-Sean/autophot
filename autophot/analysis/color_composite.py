@@ -21,7 +21,12 @@ from pathlib import Path
 
 import numpy as np
 
-from ..core.functions import _celestial_wcs, data_path, read_output_csv
+from ..core.functions import (
+    _celestial_wcs,
+    data_path,
+    display_target_name,
+    read_output_csv,
+)
 from ..core.plotting_utils import get_plot_ext
 
 log = logging.getLogger(__name__.rsplit(".", 1)[-1])
@@ -523,7 +528,9 @@ def generate_color_image_from_run(reduced_loc, input_yaml=None, log=None):
     out_base = os.path.join(reduced_loc, "Color_Image")
     out_path = out_base + ext
     channel_map = cfg.get("color_image_channels") or None
-    target_name = cfg.get("target_name")
+    target_name = display_target_name(cfg)
+    if target_name in ("Transient", "Center of Field"):
+        target_name = None
     written = generate_color_image(
         band_frames,
         out_path,
