@@ -541,6 +541,44 @@ def photometric_bkg_error(variance, data, gain):
     return np.sqrt(b2)
 
 
+def scorr_variance_bkg_map(variance, data, background_rms, gain):
+    """Background-RMS map for injection trials under Scorr weighting.
+
+    Wraps :func:`photometric_bkg_error` for the limiting-magnitude
+    machinery.  The trial variance model is ``rms^2 + clip(observed,0)/gain``
+    - the same ``calc_total_error`` convention the delivered fits use,
+    evaluated on the realized stamp - so the injected star's own Poisson
+    term is added on top of the background term returned here.  ``V_D``
+    already carries the kernel-noise and
+    flux-correction propagation, so the smooth ``background_rms`` model
+    is only a per-pixel fallback where the propagated map is invalid or
+    floors at zero, then its own median.  The returned map is always
+    finite and positive: the trial gate never sees a non-finite error.
+    """
+    bkg = photometric_bkg_error(variance, data, gain)
+    if background_rms is None:
+        model = np.full(bkg.shape, np.nan)
+    else:
+        model = np.asarray(background_rms, dtype=np.float64)
+        if model.shape != bkg.shape:
+            model = np.full(bkg.shape, np.nan)
+    out = np.where(np.isfinite(bkg) & (bkg > 0), bkg, model)
+    bad = ~np.isfinite(out) | (out <= 0)
+    if np.any(bad):
+        fill = float(np.nanmedian(out)) if np.any(~bad) else np.nan
+        if not (np.isfinite(fill) and fill > 0):
+            fill = 1.0
+        logging.getLogger(__name__.rsplit(".", 1)[-1]).debug(
+            "scorr_variance_bkg_map: filled %d/%d non-finite pixels "
+            "with %.6g ADU.",
+            int(np.count_nonzero(bad)),
+            int(out.size),
+            fill,
+        )
+        out = np.where(bad, fill, out)
+    return out
+
+
 def fitted_psf_adu(psf, sources, shape, *, exposure_time, gain):
     """Render signed fitted rates in the original ADU frame without
     changing the PSF.
