@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 from autophot.photometry.aperture import Aperture
-from test_aperture_ee_selection import _gauss_field, _yaml
+from tests.test_aperture_ee_selection import _gauss_field, _yaml
 
 
 def _snr_radius(img, sources, fwhm, bkg=2.0, **phot):
