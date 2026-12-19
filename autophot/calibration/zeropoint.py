@@ -1797,8 +1797,26 @@ class Zeropoint:
 
         # Add systematic variance floor (same as MCMC BUG 147).
         # Per-source errors may not capture field-dependent systematics.
-        med_delta = np.nanmedian(delta)
-        mad_delta = np.nanmedian(np.abs(delta - med_delta)) * 1.4826
+        # The locus scatter is mode-anchored and 3-sigma-clipped, matching
+        # the MCMC estimator: the all-points MAD is contamination-inflated,
+        # which would push every per-point variance toward uniform and
+        # flatten the weighted mean toward the (usually faint) majority.
+        _c0 = self._crude_mode(delta)
+        mad_delta = np.nan
+        if np.isfinite(_c0):
+            _m0 = np.nanmedian(np.abs(delta - _c0)) * 1.4826
+            if np.isfinite(_m0) and _m0 > 1e-6:
+                _pre = np.abs(delta - _c0) < 3.0 * _m0
+                if _pre.sum() >= max(3, len(delta) // 4):
+                    _dp = delta[_pre]
+                    _mp = (
+                        np.nanmedian(np.abs(_dp - np.nanmedian(_dp))) * 1.4826
+                    )
+                    if np.isfinite(_mp) and _mp > 1e-6:
+                        mad_delta = _mp
+        if not (np.isfinite(mad_delta) and mad_delta > 0):
+            med_delta = np.nanmedian(delta)
+            mad_delta = np.nanmedian(np.abs(delta - med_delta)) * 1.4826
         if mad_delta < 1e-6:
             mad_delta = np.nanstd(delta)
         var_perp_raw = var_perp.copy()
@@ -1808,7 +1826,7 @@ class Zeropoint:
             var_perp = var_perp + _sys_floor
             logger.debug(
                 "ODR: added systematic floor %.4f mag^2 (sigma=%.4f mag) "
-                "to var_perp (MAD=%.4f)",
+                "to var_perp (locus MAD=%.4f)",
                 _sys_floor,
                 np.sqrt(_sys_floor),
                 mad_delta,
