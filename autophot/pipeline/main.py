@@ -243,6 +243,7 @@ from ..subtraction.significance import (
     fitted_psf_adu,
     photometric_bkg_error,
     residual_reweighted_error,
+    scorr_variance_bkg_map,
 )
 from ..subtraction.templates import Templates
 from ..subtraction import run_IDC
@@ -739,6 +740,70 @@ def _ap_resid_terms(input_yaml):
     if not np.isfinite(e):
         e = 0.0
     return r, e
+
+
+def _fold_frame_systematics(df, flux_col, inst_err_col, frac=None, const_flux=None):
+    """Fold a frame-level flux systematic into a photometry table.
+
+    Adds the term in quadrature to ``<flux_col>_err`` and to the
+    instrumental-magnitude error column ``inst_err_col`` (dm =
+    1.0857 * dF/|F|), for every row with usable values -- frame-level
+    terms apply to all fitted rows, not just the primary target.
+
+    ``frac``       : fractional term (dF = frac * |flux|), for the
+                     SFFT kernel-model and flux-scale-discrepancy terms.
+    ``const_flux`` : absolute term in flux units (dF = const), for the
+                     LPI background-infill scatter.
+
+    Returns True if any instrumental-magnitude error was updated.
+    """
+    if df is None or len(df) == 0:
+        return False
+    if flux_col in df.columns:
+        _af = np.abs(np.asarray(df[flux_col], float))
+    else:
+        _af = np.full(len(df), np.nan)
+    _f_ok = np.isfinite(_af) & (_af > 0)
+    if frac is not None:
+        _fterm = float(frac) * _af
+        _mterm = 1.0857 * float(frac)
+        _gate = _f_ok
+    else:
+        _fterm = float(const_flux)
+        _mterm = np.where(
+            _af > 0,
+            1.0857 * float(const_flux) / np.where(_af > 0, _af, 1.0),
+            np.nan,
+        )
+        # An absolute scatter term applies to any finite error, even
+        # rows whose flux itself failed.
+        _gate = np.ones(len(df), dtype=bool)
+    updated = False
+    flux_err_col = f"{flux_col}_err"
+    if flux_err_col in df.columns:
+        _fe = np.asarray(df[flux_err_col], float)
+        _ok = np.isfinite(_fe) & _gate & np.isfinite(_fterm)
+        df[flux_err_col] = np.where(_ok, np.hypot(_fe, _fterm), _fe)
+    if inst_err_col in df.columns:
+        # Only write a finite magnitude error when the magnitude itself
+        # is finite: an err on a NaN magnitude is meaningless.
+        _inst_val_col = inst_err_col[: -len("_err")]
+        _ival = (
+            np.asarray(df[_inst_val_col], float)
+            if _inst_val_col in df.columns
+            else np.full(len(df), np.nan)
+        )
+        _ie = np.asarray(df[inst_err_col], float)
+        _ok = (
+            np.isfinite(_ie)
+            & np.isfinite(_ival)
+            & _f_ok
+            & np.isfinite(_mterm)
+        )
+        if np.any(_ok):
+            df[inst_err_col] = np.where(_ok, np.hypot(_ie, _mterm), _ie)
+            updated = True
+    return updated
 
 
 def _vet_sparse_prior_candidates(
@@ -3266,12 +3331,12 @@ def run_photometry():
             target_dec = input_yaml["target_dec"]
             if target_ra is None or target_dec is None:
                 logging.error(
-                    f"Target name '{input_yaml['target_name']}' provided but "
+                    f"Target name '{display_target_name(input_yaml)}' provided but "
                     f"target_ra={target_ra}, target_dec={target_dec}. "
                     "Please provide valid coordinates or remove target_name."
                 )
                 raise ValueError(
-                    f"Missing coordinates for target '{input_yaml['target_name']}'. "
+                    f"Missing coordinates for target '{display_target_name(input_yaml)}'. "
                     "Provide target_ra/target_dec or remove target_name."
                 )
             target_coords = SkyCoord(
@@ -4716,7 +4781,11 @@ def run_photometry():
 
         # Target position priority: user coords -> TNS name -> header keys ->
         # image centre; logged once at the end.
-        tname = input_yaml.get("target_name") or "Transient"
+        tname = (
+            input_yaml.get("target_name_display")
+            or input_yaml.get("target_name")
+            or "Transient"
+        )
         section_title = (
             f"Target position ({tname})"
             if (tname and str(tname).strip() != "Transient")
@@ -12133,6 +12202,7 @@ def run_photometry():
                             if ConsistentSources is not None
                             else 0
                         )
+                        _actual_backend = ""
                         try:
                             _actual_backend = (
                                 str(get_header(fpath).get("SUBALGO", ""))
@@ -12169,7 +12239,7 @@ def run_photometry():
                             "%s subtraction (forceconv=%s, kernel=%s); "
                             "matched %d sources; diff med %.2f, std %.2f ADU; "
                             "%.1f%% masked",
-                            _ts_cfg.get("method", "?"),
+                            _actual_backend or _ts_cfg.get("method", "?"),
                             _convd_rep,
                             _ts_cfg.get("kernel_order", "?"),
                             _n_match,
@@ -13193,12 +13263,6 @@ def run_photometry():
                                         _fig, _axes = plt.subplots(
                                             1, 3, figsize=fit_to_pagewidth(15, 5)
                                         )
-                                        _fig.suptitle(
-                                            f"PSF Convolution - gridded ePSF cell {_ic} "
-                                            f"(ForceConv=SCI, KerHW={_kerhw}, order={_kerorder})\n"
-                                            f"{base_filename}",
-                                            fontsize=11,
-                                        )
                                         _v0 = _zs.get_limits(_epsf_native)
                                         _im0 = _axes[0].imshow(
                                             _epsf_native,
@@ -13256,7 +13320,7 @@ def run_photometry():
                                         _fig.colorbar(
                                             _im2, ax=_axes[2], fraction=0.046, pad=0.04
                                         )
-                                        safe_tight_layout(_fig, rect=[0, 0, 1, 0.92])
+                                        safe_tight_layout(_fig)
                                         _plot_path = os.path.join(
                                             os.path.dirname(fpath),
                                             f"PSF_Convolution_{os.path.splitext(base_filename)[0]}{get_plot_ext(input_yaml)}",
@@ -13418,11 +13482,6 @@ def run_photometry():
                                     _cmap_v = _cmap_v.with_extremes(bad="none")
 
                                     _fig, _axes = plt.subplots(1, 3, figsize=fit_to_pagewidth(15, 5))
-                                    _fig.suptitle(
-                                        f"PSF Convolution (ForceConv=SCI, KerHW={_kerhw}, order={_kerorder})\n"
-                                        f"{base_filename}",
-                                        fontsize=11,
-                                    )
                                     # Original ePSF (native resolution for fair comparison)
                                     _v0 = _zs.get_limits(_epsf_native)
                                     _im0 = _axes[0].imshow(
@@ -13481,7 +13540,7 @@ def run_photometry():
                                     _fig.colorbar(
                                         _im2, ax=_axes[2], fraction=0.046, pad=0.04
                                     )
-                                    safe_tight_layout(_fig, rect=[0, 0, 1, 0.92])
+                                    safe_tight_layout(_fig)
                                     _plot_path = os.path.join(
                                         os.path.dirname(fpath),
                                         f"PSF_Convolution_{os.path.splitext(base_filename)[0]}{get_plot_ext(input_yaml)}",
@@ -15224,7 +15283,7 @@ def run_photometry():
         if _sub_resid_flags:
             logging.warning(
                 "Subtraction-stage target flags: %s (see diff header "
-                "TANN*/TCTDIST/BAN*/TGTACTPX cards).",
+                "TANN*/TCTDIST/BAN*/TGTACTPX/TLIN* cards).",
                 "; ".join(_sub_resid_flags),
             )
 
@@ -15233,6 +15292,10 @@ def run_photometry():
         # pixels with non-finite or non-positive propagated variance end
         # up inside mask_for_target (the fitter's own error path cannot
         # represent them).
+        # Empirical-FAP null boxes are drawn on the full frame; their per-
+        # pixel noise weights must share the target fit's error convention
+        # or the null z population is mis-scaled relative to the target z.
+        _null_bkg_frame = background_rms
         if _vd_target is not None:
             _bad_v = ~np.isfinite(_vd_target) | (_vd_target <= 0)
             if np.all(_bad_v):
@@ -15258,6 +15321,19 @@ def run_photometry():
                     "Photometry error model: propagated V_D (Scorr "
                     "denominator) weighting the target fits."
                 )
+                try:
+                    _null_bkg_frame = scorr_variance_bkg_map(
+                        _vd_corr,
+                        image,
+                        background_rms,
+                        resolve_gain_e_per_adu(None, input_yaml),
+                    )
+                except Exception as _nbe:
+                    logging.warning(
+                        "Scorr-variance null RMS map failed (%s); the "
+                        "empirical-FAP null keeps background_rms.",
+                        _nbe,
+                    )
 
         # Centroid-refinement box: ~1xFWHM, forced odd for a central pixel.
         boxsize = int(np.ceil(ImageFWHM))
@@ -15310,44 +15386,28 @@ def run_photometry():
                     )
         if np.isfinite(lpi_extra_flux_err) and "flux_AP_err" in TargetPosition.columns:
             try:
-                old = float(TargetPosition["flux_AP_err"].iloc[0])
-                TargetPosition.loc[TargetPosition.index[0], "flux_AP_err"] = float(
-                    np.sqrt(old**2 + float(lpi_extra_flux_err) ** 2)
+                # Frame-level term: every fitted row (primary + additional
+                # targets, which are still in TargetPosition here) carries
+                # the same LPI infill scatter.
+                _fold_frame_systematics(
+                    TargetPosition,
+                    "flux_AP",
+                    f"inst_{input_yaml['imageFilter']}_AP_err",
+                    const_flux=float(lpi_extra_flux_err),
                 )
-                # Keep SNR consistent with updated uncertainty if possible.
+                # Keep SNR consistent with the updated uncertainty.
                 if (
                     "flux_AP" in TargetPosition.columns
                     and "SNR" in TargetPosition.columns
                 ):
-                    f = float(TargetPosition["flux_AP"].iloc[0])
-                    ferr = float(TargetPosition["flux_AP_err"].iloc[0])
-                    if np.isfinite(f) and np.isfinite(ferr) and ferr > 0:
-                        TargetPosition.loc[TargetPosition.index[0], "SNR"] = f / ferr
-                        # Propagate the inflated flux error to the instrumental
-                        # magnitude error column (dm = 1.0857/SNR) so the extra
-                        # LPI term reaches the calibrated magnitude error budget
-                        # assembled in errorTerms below.
-                        _lpi_inst_err_col = f"inst_{input_yaml['imageFilter']}_AP_err"
-                        if _lpi_inst_err_col in TargetPosition.columns:
-                            # |flux|/flux_err: on difference images a
-                            # negative flux still carries the inflated
-                            # error - skipping it here would drop the LPI
-                            # term exactly where it matters most.  But only
-                            # write a finite magnitude error when the
-                            # magnitude itself is finite: a negative-flux
-                            # AP measurement reports inst_AP=NaN, and a
-                            # finite err on a NaN magnitude is meaningless.
-                            _lpi_inst_col = _lpi_inst_err_col[: -len("_err")]
-                            _lpi_inst_val = (
-                                float(TargetPosition[_lpi_inst_col].iloc[0])
-                                if _lpi_inst_col in TargetPosition.columns
-                                else np.nan
-                            )
-                            _lpi_snr = abs(f) / ferr
-                            if _lpi_snr > 0 and np.isfinite(_lpi_inst_val):
-                                TargetPosition.loc[
-                                    TargetPosition.index[0], _lpi_inst_err_col
-                                ] = float(2.5 / np.log(10.0) / _lpi_snr)
+                    _lf = np.asarray(TargetPosition["flux_AP"], float)
+                    _lfe = np.asarray(TargetPosition["flux_AP_err"], float)
+                    _ok = np.isfinite(_lf) & np.isfinite(_lfe) & (_lfe > 0)
+                    TargetPosition["SNR"] = np.where(
+                        _ok,
+                        _lf / np.where(_ok, _lfe, 1.0),
+                        np.asarray(TargetPosition["SNR"], float),
+                    )
             except Exception as _e:
                 logging.debug(
                     "LPI flux-error update failed; keeping pipeline "
@@ -15534,6 +15594,7 @@ def run_photometry():
             mf_map_kernel = None
             mf_map_edge = 0
             mf_map_resel_area = 1.0
+            _mf_sigma_frame = None
             _phot_cfg_mf = input_yaml.get("photometry", {}) or {}
             try:
                 if (
@@ -15546,7 +15607,10 @@ def run_photometry():
                         matched_filter_snr_map,
                     )
                     from ..photometry.psf import epsf_at_position
-                    from ..subtraction.significance import _astrometric_noise_axis
+                    from ..subtraction.significance import (
+                        _astrometric_noise_axis,
+                        _astrometric_variance,
+                    )
 
                     _mf_fwhm = 0.0
                     for _hk in ("DIFFFWHM", "FWHM"):
@@ -15656,6 +15720,38 @@ def run_photometry():
                             mf_map_mask |= np.asarray(
                                 hardware_defects_mask, dtype=bool
                             )
+                        # Prefer the propagated diff variance (the same
+                        # noise model the scorr products and the
+                        # Scorr-weighted fits use) over the smooth
+                        # background_rms model: V_D carries the real
+                        # source-Poisson and measured-blank-sky terms the
+                        # model lacks, so the map's null stops
+                        # under-counting at host/residual sites.  V_D
+                        # already includes a per-pixel astrometric term;
+                        # when the map adds the coherent sigma_ast*grad
+                        # term on top, the per-pixel part must come out
+                        # first or astrometry is double-counted.
+                        if _vd_corr is not None:
+                            try:
+                                _vd_mf = np.asarray(_vd_corr, dtype=float)
+                                if _vd_mf.shape == np.shape(image):
+                                    if _sa_xy is not None and _gimg is not None:
+                                        _vd_mf = _vd_mf - _astrometric_variance(
+                                            _gimg, _sa_xy[0], _sa_xy[1]
+                                        )
+                                    _vd_mf = np.where(
+                                        np.isfinite(_vd_mf) & (_vd_mf > 0),
+                                        _vd_mf,
+                                        np.nan,
+                                    )
+                                    if np.any(np.isfinite(_vd_mf)):
+                                        _sig = np.sqrt(_vd_mf)
+                            except Exception as _vd_mf_e:
+                                logging.debug(
+                                    "MF map Scorr variance sigma failed "
+                                    "(%s); keeping background_rms.",
+                                    _vd_mf_e,
+                                )
                         mf_snr_map, _mf_amp_map, mf_map_edge = (
                             matched_filter_snr_map(
                                 image,
@@ -15667,6 +15763,12 @@ def run_photometry():
                                 astrometric_out=_mf_ast_out,
                             )
                         )
+                        # Hand the injection trials the exact sigma map
+                        # the frame map was built with so the stamp's z
+                        # contribution shares the frame's noise
+                        # convention (z_trial = z_frame + z_stamp is only
+                        # meaningful under one scale).
+                        _mf_sigma_frame = _sig
                         if _mf_ast_out is not None:
                             mf_map_factor = _mf_ast_out.get("factor")
                         # Release the full-frame gradient arrays; the map
@@ -15759,7 +15861,7 @@ def run_photometry():
                     inverted_image=inverted_image,
                     mask=mask_for_target,
                     null_image=image,
-                    null_background_rms=background_rms,
+                    null_background_rms=_null_bkg_frame,
                     null_mask=hardware_defects_mask,
                     null_offset=(cutout_x0, cutout_y0),
                     null_exclude_xy=_null_excl,
@@ -15789,14 +15891,14 @@ def run_photometry():
                     ):
                         break
 
+                    _vd_gain = resolve_gain_e_per_adu(
+                        None, input_yaml
+                    )
                     if _vd_fit is None:
                         # The fit's own effective variance: the supplied
                         # map plus the source-Poisson term
                         # calc_total_error re-adds (= V_D when the Scorr
                         # weighting supplied it).
-                        _vd_gain = resolve_gain_e_per_adu(
-                            None, input_yaml
-                        )
                         _vd_fit = np.asarray(
                             _tgt_fit_err, dtype=float
                         ) ** 2 + np.clip(
@@ -16618,6 +16720,15 @@ def run_photometry():
         # available, since downstream code (limits, output dict) uses it.
         idx = TargetPosition.index[0]
 
+        # Frame-level systematic folds below apply to every fitted row --
+        # the primary-target table (post-split) and the additional-target
+        # rows alike, so same-frame rows share the subtraction systematics.
+        _sys_fold_tables = [
+            _t
+            for _t in (TargetPosition, _additional_targets_fit_results)
+            if _t is not None and len(_t) > 0
+        ]
+
         _cal_applied = []
         for method in ["AP", "PSF"]:
             if (
@@ -16648,66 +16759,36 @@ def run_photometry():
                 and "psf_kernel_model_err_frac" in input_yaml
             ):
                 _ker_err_frac = float(input_yaml.get("psf_kernel_model_err_frac", 0.0))
-                if _ker_err_frac > 0 and "flux_PSF" in TargetPosition.columns:
-                    _f_psf = float(TargetPosition["flux_PSF"].iloc[0])
-                    if np.isfinite(_f_psf) and abs(_f_psf) > 0:
-                        _ker_flux_err = _ker_err_frac * abs(_f_psf)
-                        _inst_err_col = f"{inst_col}_err"
-                        # Fold into flux_PSF_err too: otherwise the reported
-                        # S/N (flux/err) is optimistic relative to the
-                        # magnitude error that already carries this term.
-                        if "flux_PSF_err" in TargetPosition.columns:
-                            _old_f_err = float(TargetPosition["flux_PSF_err"].iloc[0])
-                            if np.isfinite(_old_f_err):
-                                TargetPosition.at[idx, "flux_PSF_err"] = float(
-                                    np.hypot(_old_f_err, _ker_flux_err)
-                                )
-                        if _inst_err_col in TargetPosition.columns:
-                            _old_inst_err = float(TargetPosition[_inst_err_col].iloc[0])
-                            if np.isfinite(_old_inst_err):
-                                # Convert flux error to magnitude error and
-                                # add in quadrature: dm = 1.0857 * dF / F
-                                _ker_mag_err = 1.0857 * _ker_flux_err / abs(_f_psf)
-                                TargetPosition.at[idx, _inst_err_col] = float(
-                                    np.sqrt(_old_inst_err**2 + _ker_mag_err**2)
-                                )
-                                logging.info(
-                                    "PSF: Adding kernel model uncertainty %.4f mag "
-                                    "(fractional=%.4f) to instrumental magnitude error.",
-                                    _ker_mag_err,
-                                    _ker_err_frac,
-                                )
+                if _ker_err_frac > 0:
+                    # Frame-level term on every fitted row (primary +
+                    # additional targets), not just the primary row.
+                    _ker_applied = False
+                    for _tp in _sys_fold_tables:
+                        _ker_applied |= _fold_frame_systematics(
+                            _tp,
+                            "flux_PSF",
+                            f"{inst_col}_err",
+                            frac=_ker_err_frac,
+                        )
+                    if _ker_applied:
+                        logging.info(
+                            "PSF: Adding kernel model uncertainty %.4f mag "
+                            "(fractional=%.4f) to instrumental magnitude error.",
+                            1.0857 * _ker_err_frac,
+                            _ker_err_frac,
+                        )
             # The LPI background infill runs before the PSF fit, so its
             # predicted-scatter term belongs in the PSF error budget exactly
             # as it does for AP (folded at the flux_AP_err update above) -
             # same aperture-integrated conservative proxy, already in e-/s.
-            if (
-                method == "PSF"
-                and np.isfinite(lpi_extra_flux_err)
-                and "flux_PSF_err" in TargetPosition.columns
-            ):
-                _lpi_f_err = float(TargetPosition["flux_PSF_err"].iloc[0])
-                if np.isfinite(_lpi_f_err):
-                    TargetPosition.at[idx, "flux_PSF_err"] = float(
-                        np.hypot(_lpi_f_err, lpi_extra_flux_err)
+            if method == "PSF" and np.isfinite(lpi_extra_flux_err):
+                for _tp in _sys_fold_tables:
+                    _fold_frame_systematics(
+                        _tp,
+                        "flux_PSF",
+                        f"{inst_col}_err",
+                        const_flux=float(lpi_extra_flux_err),
                     )
-                _lpi_inst_col = f"{inst_col}_err"
-                _lpi_flux = (
-                    float(TargetPosition["flux_PSF"].iloc[0])
-                    if "flux_PSF" in TargetPosition.columns
-                    else np.nan
-                )
-                if (
-                    _lpi_inst_col in TargetPosition.columns
-                    and np.isfinite(_lpi_flux)
-                    and abs(_lpi_flux) > 0
-                ):
-                    _lpi_old_ierr = float(TargetPosition[_lpi_inst_col].iloc[0])
-                    if np.isfinite(_lpi_old_ierr):
-                        _lpi_mag_err = 1.0857 * lpi_extra_flux_err / abs(_lpi_flux)
-                        TargetPosition.at[idx, _lpi_inst_col] = float(
-                            np.hypot(_lpi_old_ierr, _lpi_mag_err)
-                        )
             # Uncorrected SFFT flux-scale discrepancy: the kernel integral and
             # aperture scales disagree by this fraction, a calibration bias
             # on every diff flux that no per-pixel error
@@ -16729,36 +16810,29 @@ def run_photometry():
                         TargetPosition.at[idx, _prov_col] = _prov_val
             if PreformSubtraction and _fscal_frac > 0:
                 _f_col = "flux_AP" if method == "AP" else "flux_PSF"
-                _fe_col = f"{_f_col}_err"
-                if (
-                    _f_col in TargetPosition.columns
-                    and _fe_col in TargetPosition.columns
-                ):
-                    _fs_flux = float(TargetPosition[_f_col].iloc[0])
-                    _fs_err = float(TargetPosition[_fe_col].iloc[0])
-                    if (
-                        np.isfinite(_fs_flux)
-                        and abs(_fs_flux) > 0
-                        and np.isfinite(_fs_err)
-                    ):
-                        TargetPosition.at[idx, _fe_col] = float(
-                            np.hypot(_fs_err, _fscal_frac * abs(_fs_flux))
-                        )
-                _fs_inst_err = f"{inst_col}_err"
-                _fs_flux_val = (
-                    float(TargetPosition[_f_col].iloc[0])
-                    if _f_col in TargetPosition.columns
-                    else np.nan
-                )
-                if (
-                    _fs_inst_err in TargetPosition.columns
-                    and np.isfinite(_fs_flux_val)
-                    and abs(_fs_flux_val) > 0
-                ):
-                    _fs_old = float(TargetPosition[_fs_inst_err].iloc[0])
-                    if np.isfinite(_fs_old):
-                        TargetPosition.at[idx, _fs_inst_err] = float(
-                            np.hypot(_fs_old, 1.0857 * _fscal_frac)
+                for _tp in _sys_fold_tables:
+                    _fold_frame_systematics(
+                        _tp,
+                        _f_col,
+                        f"{inst_col}_err",
+                        frac=_fscal_frac,
+                    )
+                if method == "AP":
+                    # Keep SNR consistent with the updated uncertainty,
+                    # mirroring the LPI fold above; SNR_PSF is recomputed
+                    # downstream from flux_PSF_err so needs no refresh.
+                    for _tp in _sys_fold_tables:
+                        if not {"flux_AP", "flux_AP_err", "SNR"} <= set(
+                            _tp.columns
+                        ):
+                            continue
+                        _lf = np.asarray(_tp["flux_AP"], float)
+                        _lfe = np.asarray(_tp["flux_AP_err"], float)
+                        _ok = np.isfinite(_lf) & np.isfinite(_lfe) & (_lfe > 0)
+                        _tp["SNR"] = np.where(
+                            _ok,
+                            _lf / np.where(_ok, _lfe, 1.0),
+                            np.asarray(_tp["SNR"], float),
                         )
             # NOTE: the empirically measured aperture noise inflation
             # (DIFFAINF) is deliberately NOT folded into the error budget
@@ -17116,8 +17190,8 @@ def run_photometry():
             _fscal_frac_inv = float(
                 input_yaml.get("flux_scale_discrep_frac", 0.0) or 0.0
             )
-            _inv_mag_sys = (2.5 / np.log(10.0)) * (
-                max(_ker_frac_inv, 0.0) + max(_fscal_frac_inv, 0.0)
+            _inv_mag_sys = (2.5 / np.log(10.0)) * np.hypot(
+                max(_ker_frac_inv, 0.0), max(_fscal_frac_inv, 0.0)
             )
             if "inst_inverted_err" in TargetPosition.columns:
                 _iie = float(TargetPosition.at[idx, "inst_inverted_err"])
@@ -17154,6 +17228,81 @@ def run_photometry():
                 if np.isfinite(_fae):
                     TargetPosition.at[idx, "flux_AP_err_inverted"] = float(
                         np.hypot(_fae, float(lpi_extra_flux_err))
+                    )
+            # The flux-space columns of the inverted/normal diagnostic
+            # families carry the same frame systematics the primary flux
+            # errors received above, so the reported snr_*_inverted and
+            # snr_psf_normal sit on the same error budget as snr.
+            _frac_psf = float(np.hypot(max(_ker_frac_inv, 0.0), max(_fscal_frac_inv, 0.0)))
+            for _inv_fcol in ("flux_PSF_inverted", "flux_PSF_normal"):
+                _ec = f"{_inv_fcol}_err"
+                if (
+                    _inv_fcol in TargetPosition.columns
+                    and _ec in TargetPosition.columns
+                ):
+                    _fv = float(TargetPosition.at[idx, _inv_fcol])
+                    _ev = float(TargetPosition.at[idx, _ec])
+                    if np.isfinite(_fv) and abs(_fv) > 0 and np.isfinite(_ev):
+                        _terms = [
+                            t
+                            for t in (
+                                _frac_psf * abs(_fv),
+                                float(lpi_extra_flux_err)
+                                if np.isfinite(lpi_extra_flux_err)
+                                else np.nan,
+                            )
+                            if np.isfinite(t)
+                        ]
+                        if _terms:
+                            TargetPosition.at[idx, _ec] = float(
+                                np.hypot(_ev, *_terms)
+                            )
+            if (
+                "flux_AP_err_inverted" in TargetPosition.columns
+                and "flux_AP_inverted" in TargetPosition.columns
+            ):
+                _afv = float(TargetPosition.at[idx, "flux_AP_inverted"])
+                _fev = float(TargetPosition.at[idx, "flux_AP_err_inverted"])
+                if (
+                    np.isfinite(_afv)
+                    and abs(_afv) > 0
+                    and np.isfinite(_fev)
+                    and max(_fscal_frac_inv, 0.0) > 0
+                ):
+                    _fev = float(
+                        np.hypot(_fev, max(_fscal_frac_inv, 0.0) * abs(_afv))
+                    )
+                    TargetPosition.at[idx, "flux_AP_err_inverted"] = _fev
+                if "SNR_AP_inverted" in TargetPosition.columns:
+                    if np.isfinite(_afv) and np.isfinite(_fev) and _fev > 0:
+                        TargetPosition.at[idx, "SNR_AP_inverted"] = float(
+                            _afv / _fev
+                        )
+            # The normal-direction snapshot's instrumental magnitude error
+            # carries the same terms the primary inst_*_err received.
+            _inst_ne_col = f"inst_{input_yaml['imageFilter']}_PSF_normal_err"
+            if (
+                "flux_PSF_normal" in TargetPosition.columns
+                and _inst_ne_col in TargetPosition.columns
+            ):
+                _nfv = float(TargetPosition.at[idx, "flux_PSF_normal"])
+                _nie = float(TargetPosition.at[idx, _inst_ne_col])
+                _nm_terms = []
+                if _frac_psf > 0:
+                    _nm_terms.append((2.5 / np.log(10.0)) * _frac_psf)
+                if (
+                    np.isfinite(lpi_extra_flux_err)
+                    and np.isfinite(_nfv)
+                    and abs(_nfv) > 0
+                ):
+                    _nm_terms.append(
+                        (2.5 / np.log(10.0))
+                        * float(lpi_extra_flux_err)
+                        / abs(_nfv)
+                    )
+                if _nm_terms and np.isfinite(_nie):
+                    TargetPosition.at[idx, _inst_ne_col] = float(
+                        np.hypot(_nie, *_nm_terms)
                     )
 
         # Close the section with an outcome line so the header always has a
@@ -17386,6 +17535,29 @@ def run_photometry():
                                 )
                                 if _o_floor > 0:
                                     _ot_terms.append(_o_floor)
+                                # Frame-level subtraction systematics the
+                                # primary path folds into flux/inst errors:
+                                # kernel spatial-model and flux-scale
+                                # discrepancy fractions apply to every flux
+                                # measured on this difference image.
+                                if _method == "PSF" and PreformSubtraction:
+                                    _o_kf = float(
+                                        input_yaml.get(
+                                            "psf_kernel_model_err_frac", 0.0
+                                        )
+                                        or 0.0
+                                    )
+                                    if _o_kf > 0:
+                                        _ot_terms.append(1.0857 * _o_kf)
+                                if PreformSubtraction:
+                                    _o_fs = float(
+                                        input_yaml.get(
+                                            "flux_scale_discrep_frac", 0.0
+                                        )
+                                        or 0.0
+                                    )
+                                    if _o_fs > 0:
+                                        _ot_terms.append(1.0857 * _o_fs)
                                 _cal_err = (
                                     quadrature_add(_ot_terms) if _ot_terms else np.nan
                                 )
@@ -17947,6 +18119,38 @@ def run_photometry():
                                 )
                                 image_for_limits = image
 
+                        # Trials must be scored under the same error
+                        # convention the delivered target fit uses: when
+                        # Scorr weighting is active, hand the propagated
+                        # per-pixel variance (minus the source-Poisson
+                        # term the trial WLS re-adds) to the injection
+                        # recovery instead of the smooth background
+                        # model.  V_D already carries the kernel-noise
+                        # and flux-correction scaling, so no
+                        # background_rms rescaling is applied on top.
+                        if _vd_target is not None:
+                            try:
+                                lim_rms = scorr_variance_bkg_map(
+                                    _vd_corr,
+                                    image_for_limits,
+                                    background_rms,
+                                    resolve_gain_e_per_adu(
+                                        None, input_yaml
+                                    ),
+                                )
+                                logging.info(
+                                    "Limiting magnitude: scoring "
+                                    "injection trials with the "
+                                    "propagated Scorr variance map."
+                                )
+                            except Exception as _lve:
+                                logging.warning(
+                                    "Scorr variance map for the "
+                                    "limiting magnitude failed (%s); "
+                                    "using background_rms.",
+                                    _lve,
+                                )
+
                         # Consistent with target photometry (see recovery_method auto above):
                         # allow negative annulus medians (do not floor to 0) during
                         # injection/recovery measurements.
@@ -17997,6 +18201,7 @@ def run_photometry():
                                         mf_map_edge=mf_map_edge,
                                         mf_map_factor=mf_map_factor,
                                         mf_map_mask=mf_map_mask,
+                                        mf_map_sigma=_mf_sigma_frame,
                                     )
                                 )
 
@@ -18070,6 +18275,7 @@ def run_photometry():
                                     mf_map_edge=mf_map_edge,
                                     mf_map_factor=mf_map_factor,
                                     mf_map_mask=mf_map_mask,
+                                    mf_map_sigma=_mf_sigma_frame,
                                 )
                                 if isinstance(_lim_details, dict):
                                     InjectedLimit = float(
@@ -18322,6 +18528,17 @@ def run_photometry():
                 len(getattr(_psf_builder, "psf_relaxed_cuts", None) or [])
                 if "_psf_builder" in locals()
                 else 0
+            ),
+            # ePSF defect-dominance diagnostic (PSFDFCT card in the PSF
+            # FITS header): the surviving star pool piled up at the
+            # FWHM floor, the signature of a hot-pixel/CR-dominated
+            # pool that ensemble-relative vetoes cannot repair.  Entered
+            # into quality_flags as PSF_DEFECT_POOL so the warning is
+            # load-bearing, not log-only.
+            "psf_pool_defect_dominated": (
+                bool(getattr(_psf_builder, "psf_pool_defect_dominated", False))
+                if "_psf_builder" in locals()
+                else False
             ),
             "separation": separation if "separation" in locals() else np.nan,
             "beta": target_beta,
@@ -19791,6 +20008,11 @@ def run_photometry():
                     _at_out["diff_quality"] = str(
                         input_yaml.get("_sub_diffqual", "") or ""
                     )
+                    # Structural PSF-pool diagnostics are shared with the
+                    # primary target row and must reach the bitmask below.
+                    _at_out["psf_pool_defect_dominated"] = bool(
+                        output.get("psf_pool_defect_dominated", False)
+                    )
                     # Same per-epoch verdict contract as the primary row.
                     try:
                         _at_out["quality_flags"] = int(
@@ -19881,7 +20103,10 @@ def run_photometry():
         # Write calibration file with zeropoint and sequence star information
         target_lines = ["# Target information"]
         if "target_name" in input_yaml and input_yaml["target_name"]:
-            target_lines.append(f"# target_name: {input_yaml['target_name']}")
+            target_lines.append(
+                f"# target_name: "
+                f"{input_yaml.get('target_name_display') or input_yaml['target_name']}"
+            )
         if "target_ra" in input_yaml and input_yaml["target_ra"] is not None:
             target_lines.append(f"# target_ra: {input_yaml['target_ra']:.6f} deg")
         if "target_dec" in input_yaml and input_yaml["target_dec"] is not None:
@@ -20169,7 +20394,14 @@ def run_photometry():
         end = time.time()
 
         _res_pairs = [
-            ("Target", str(input_yaml.get("target_name") or "-")),
+            (
+                "Target",
+                str(
+                    input_yaml.get("target_name_display")
+                    or input_yaml.get("target_name")
+                    or "-"
+                ),
+            ),
             ("Filter", str(input_yaml.get("imageFilter") or "-")),
             (
                 "Detection",
