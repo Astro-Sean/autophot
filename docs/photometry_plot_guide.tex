@@ -142,18 +142,18 @@ clip matters: a cell that contains a star shows a narrow sky body plus
 a bright tail, and the clip removes the tail so the cell reports sky,
 not star. The coarse mesh map is median-filtered, then interpolated
 back to full resolution, which is what produces the smooth second
-panel of Figure~\ref{fig:background}. The whole structure is visible
-in the run: the background surface peaks near the galaxy centre around
-$(x,y)\approx(500,450)$, the RMS map brightens there too (the
-source-Poisson part of the noise), and the subtracted panel is flat
-grey except for genuine sources.
+panel of Figure~\ref{fig:background}. The structure to look for is
+visible in this run: the surface should follow only the large-scale
+sky and host light, the RMS map should brighten where real flux adds
+source-Poisson noise (here, over the galaxy's centre), and the
+subtracted panel should be flat grey except for genuine sources.
 
 The RMS map is the product that matters downstream. It is written as
 \code{<base>.weight.fits} and is the per-pixel noise input to source
 detection, aperture and PSF fitting, and the injection trials of
-Section~\ref{sec:limits}. On this frame it reads
-$\sigma_{\rm bkg}\approx61$~ADU on blank sky, rising to
-$\approx62$~ADU over the galaxy. When a later plot quotes an S/N, this
+Section~\ref{sec:limits}. On this frame the blank-sky RMS is about
+sixty counts and rises gently over the host, which is the expected
+source-Poisson contribution. When a later plot quotes an S/N, this
 map is where the N comes from.
 
 Unhealthy looks like: visible source imprints in the background panel
@@ -182,10 +182,10 @@ for building the PSF model, reference stars for photometric
 calibration, and stars for measuring the image FWHM. The pools
 overlap; a good isolated star usually serves all three roles.
 Figure~\ref{fig:sourcecheck} is the sanity check that the pools landed
-on real objects: markers should sit on point sources, the bright
-saturated star at upper left should be excluded from all pools (it is,
-its pixels are masked), and the galaxy near $(x,y)\approx(500,450)$
-should carry no FWHM or PSF marker.
+on real objects: markers should sit on point sources, saturated stars
+should be excluded from all pools (their pixels are masked), and
+extended objects like the host galaxy should carry no FWHM or PSF
+marker.
 
 The FWHM colour scale earns its keep here: any marker painted far from
 the frame's median seeing is either a galaxy, a blend, or a defect,
@@ -214,14 +214,14 @@ counts, so
 \begin{equation}
 m_{\rm peak} \;=\; m_{\rm inst} + b ,
 \end{equation}
-with $b$ set by the PSF concentration. The run measures $b=2.83$~mag,
-i.e.\ the brightest pixel carries about $10^{-0.4b}\approx7\%$ of the
-starlight, consistent with a $\sim$3~pixel FWHM. Saturation shows up
+with $b$ set by the PSF concentration; for a well-sampled few-pixel
+FWHM the peak carries only a few percent of the starlight (here
+$b\approx2.8$~mag, or about 7\%). Saturation shows up
 at the bright end: when pixels approach the full-well depth the peak stops
 growing while the wings keep adding flux, so saturated stars peel off
 the line toward fainter $m_{\rm peak}$ than the relation predicts.
 When the header supplies a SATURATE level the plot shades that regime;
-here no sources reach it, and the six flagged outliers are faint,
+here no sources reach it, and the flagged outliers are faint,
 low-S/N detections rather than nonlinear response.
 
 \begin{figure}[ht]
@@ -242,13 +242,12 @@ Matched to reference stars,
 m_{{\rm cal},i} \;=\; m_{{\rm inst},i} + \mathrm{ZP} ,
 \end{equation}
 a slope-one locus whose intercept is a first look at the zero-point
-($21.67\pm0.08$~mag here, before the formal fit of
-Section~\ref{sec:zeropoint}). The vertical dotted lines mark the flux
-range the pipeline treats as linear; sources beyond the bright bound
-are excluded from the calibrator pool regardless of how clean they
-look. On this frame the bright end is tight and the rejected points
-are mostly faint catalogue contaminants, which is the common case on
-photometric data.
+before the formal fit of Section~\ref{sec:zeropoint}. The vertical
+dotted lines mark the flux range the pipeline treats as linear;
+sources beyond the bright bound are excluded from the calibrator pool
+regardless of how clean they look. The common case on photometric
+data is what this frame shows: a tight bright end with rejects that
+are mostly faint catalogue contaminants.
 
 The practical reading for both panels: a healthy relation is straight
 all the way to the brightest inlier. A downturn at the bright end
@@ -280,13 +279,12 @@ and cosmic rays sit below it.
 
 The pipeline takes the sigma-clipped median of SExtractor's
 FWHM\_IMAGE over vetted stars and rejects anything outside
-$\pm3\sigma$. In the run (Figure~\ref{fig:fwhm}) the median is
-3.57~px over the catalogue stars and nine outliers sit at FWHM
-$>$~6~px, all faint extended sources or blended pairs near the galaxy.
-The adopted image FWHM lands at $3.23\pm0.16$~px once the cross-check
-Gaussian fit is folded in, and the fitted ePSF itself measures
-3.12~px. All three numbers live inside the $\pm1\sigma$ band, which
-is the consistency the plot exists to demonstrate.
+$\pm3\sigma$. The consistency the plot exists to demonstrate is that
+three independent estimates should live inside the $\pm1\sigma$ band:
+the catalogue-star median, the adopted image FWHM (folded with a
+Gaussian-fit cross-check), and the ePSF's own FWHM. In this run they
+span roughly 3.1--3.6~px, and the rejected points above the band are
+faint extended sources and blended pairs near the galaxy.
 
 The magnitude axis adds a second message: the FWHM band should not
 tilt or widen with brightness. A rising FWHM toward bright stars means
@@ -329,10 +327,10 @@ Figure~\ref{fig:cog} shows what that looks like in the data. The blue
 profiles agree tightly because they were selected to; the grey ones
 are the stars the vetting threw out, and their wildly different
 shapes are the reason vetting exists at all (a growth curve that never
-flattens is a galaxy, not a star). The adopted radius sits at about
-$1.85\times$FWHM, the 95\% enclosed-energy point: large enough that
-the aperture correction is small and stable, small enough that the
-annulus still sees mostly sky.
+flattens is a galaxy, not a star). The adopted radius lands where the
+median curve flattens, typically within a couple of FWHM: large enough
+that the aperture correction is small and stable, small enough that
+the annulus still sees mostly sky.
 
 \FloatBarrier
 \subsection{The measurement itself}
@@ -391,9 +389,9 @@ the MAD of the residuals standardised by Equation~\ref{eq:apnoise};
 $\eta$ only ever inflates. It is the difference between the noise the
 data model claims and the noise the frame actually shows.
 
-The run's aperture row is a clean example: $F_{\rm
-ap}=106.5\pm2.7$~e$^-$~s$^{-1}$, i.e.\ S/N $=39.1$, and
-Equation~\ref{eq:sigmam} gives $\sigma_{m_{\rm inst}}=0.028$~mag.
+The run's aperture row is a clean example: it ends at
+S/N~$\approx40$, and Equation~\ref{eq:sigmam} puts
+$\sigma_{m_{\rm inst}}$ at a few hundredths of a magnitude.
 
 %======================================================================
 \FloatBarrier
@@ -432,13 +430,15 @@ oversampling factor adapts to star count (each fine gridpoint needs
 enough star samples behind it).
 
 Figure~\ref{fig:epsfbuild} shows the ensemble and the result. The
-fourteen stamps on the left are the survivors of a long veto list
-(isolation, saturation margin, elongation, defect masks, profile
-shape, ensemble outlier tests); the panel is worth opening because a
-single contaminated stamp explains most bad ePSFs. Here all fourteen
-look like the same star at different noise draws, which is exactly
-right. The bright core of the delivered model, right, is visibly
-narrower than any single noisy stamp.
+stamps on the left are the survivors of a long veto list (isolation,
+saturation margin, elongation, defect masks, profile shape, ensemble
+outlier tests); the panel is worth opening because a single
+contaminated stamp explains most bad ePSFs. Here the surviving stars
+look like the same star at different noise draws, which is what the
+ensemble should look like. The stamp count is the other number to
+watch: fourteen went into this model, a thin ensemble whose cost the
+next section shows. The bright core of the delivered model, right,
+is visibly narrower than any single noisy stamp.
 
 \begin{figure}[ht]
 \centering
@@ -454,9 +454,8 @@ built from too few stars, or walked narrow by over-iteration, shows up
 immediately as a core smaller than the stars it was built from; the
 pipeline rejects models whose own FWHM falls outside
 $[0.85,1.5]\times$ the image FWHM and falls back to an analytic Moffat
-\citep{moffat1969}. This frame's ePSF at 3.12~px passes, though only
-fourteen stars went into it, which is thin; the consequences appear in
-the next section.
+\citep{moffat1969}. This frame's ePSF passes the width gate; its
+weakness is ensemble size, not shape.
 
 \FloatBarrier
 \subsection{Fitting the target}
@@ -500,17 +499,17 @@ this example shows why the layers exist:
   saw.
 \end{enumerate}
 
-This run is the instructive failure case. The fit itself is fine: the
-residual panel of Figure~\ref{fig:psftarget} is noise-like and
-$\chi^2_{\rm red}=0.98$. But only fourteen stars built the ePSF, so
-the held-out validation measures a model uncertainty of about 50\%,
-and the delivered error becomes $\sigma_F=68.6$~e$^-$~s$^{-1}$ on
-$F_{\rm PSF}=130.5$, an S/N of 1.9 that flags the epoch LOW\_SN. The
-statistical component alone (\code{flux\_PSF\_err\_stat}) is just
-2.0; the model floor is doing all the work, which is the term's
-purpose: a fourteen-star ePSF cannot be trusted to better than half
-the flux, so the aperture channel ($\mathrm{S/N}=39$, much less
-model-dependent) is the measurement to trust on this epoch.
+This run is the instructive failure case. The fit itself is fine:
+the residual panel of Figure~\ref{fig:psftarget} is noise-like and
+$\chi^2_{\rm red}\approx1$. But the fourteen-star ePSF gives a
+held-out model scatter of about 50\%, so the delivered error grows
+to half the flux (an S/N of about two) and the epoch flags LOW\_SN. The statistical
+component alone (\code{flux\_PSF\_err\_stat}) would claim an S/N of
+about sixty; the model floor is doing all the work. The reading rule
+generalises: when \code{flux\_PSF\_err} sits far above
+\code{flux\_PSF\_err\_stat} the ePSF ensemble is the bottleneck, and
+the aperture channel (here S/N~$\approx40$, far less model-dependent)
+is the measurement to trust.
 
 %======================================================================
 \FloatBarrier
@@ -539,16 +538,14 @@ frame to the sky. For each matched calibrator,
 \end{equation}
 where $C_1-C_2$ is a catalogue colour and $c_1$ a fitted colour term
 (the bandpasses of the survey and the camera are never identical, so
-starlight of different colours transforms differently). The fit is
-done separately on the aperture and PSF fluxes, which is why
-Figure~\ref{fig:zeropoint} reports two numbers: $\mathrm{ZP}_{\rm
-AP}=21.665\pm0.030$ and $\mathrm{ZP}_{\rm PSF}=21.866\pm0.023$~mag.
-The 0.20~mag offset between the channels is the aperture correction:
-the aperture admits about 95\% of the light (Section~\ref{sec:cog})
-and its zero-point absorbs that loss because it is fitted on raw
-$F_{\rm ap}$. Applying each ZP to its own channel reproduces the same
-calibrated magnitude for the target, $16.60$ and $16.58$~mag
-respectively, as it must.
+starlight of different colours transforms differently). The fit runs
+separately on the aperture and PSF fluxes, which is why
+Figure~\ref{fig:zeropoint} reports two numbers. The offset between
+the channels, a few tenths of a magnitude here, is the aperture
+correction: the aperture admits about 95\% of the light
+(Section~\ref{sec:cog}) and its zero-point absorbs that loss because
+it is fitted on raw $F_{\rm ap}$. Applying each ZP to its own channel
+reproduces the same calibrated magnitude, as it must.
 
 Two details of the fit deserve attention. First,
 outlier rejection uses a per-point pull,
@@ -564,22 +561,22 @@ spatial block-bootstrap floors (the latter counts effective
 independent calibrators), and finally a flat
 \code{zeropoint.systematic\_err} of 0.02~mag added in quadrature for
 field-correlated calibration systematics that no amount of calibrator
-statistics can reduce. The 0.02--0.03~mag errors on this frame are the
-scatter and formal terms; the systematic floor is what keeps a
-dense-field zero-point honest at the few-millimag level.
+statistics can reduce. The errors delivered on this frame sit at the
+few-hundredths-of-a-mag level, carried by the scatter and formal
+terms; the systematic floor is what keeps a dense-field zero-point
+honest at the few-millimag level.
 
 The free slope is a separate check: the plot also fits
 $m_{\rm cal}$ against $m_{\rm inst}$ without fixing the slope and
-recovers $0.998\pm0.022$, i.e.\ slope one within errors: the instrumental scale
+should recover a value consistent with unity, as it does here: the instrumental scale
 is linear across the magnitude range used, which is the assumption
 every calibration makes. A measured slope far from one is a red flag
 for nonlinearity (Section~\ref{sec:linearity}), a wrong filter, or a
 catalogue mismatch.
 
-For the target, $m_{\rm cal}=m_{\rm inst}+\mathrm{ZP}$: the aperture
-channel gives $-5.068+21.665=16.60\pm0.04$~mag, quoted in
-\citet{brennan2022autophot} convention as the epoch's primary
-measurement.
+For the target, $m_{\rm cal}=m_{\rm inst}+\mathrm{ZP}$; the aperture
+channel is quoted in \citet{brennan2022autophot} convention as the
+epoch's primary measurement.
 
 %======================================================================
 \FloatBarrier
@@ -609,12 +606,11 @@ must be expressed in science units. The scale factor FSCALE is
 measured from pipeline-vetted sources common to both frames (the
 target region is excluded so the transient cannot bias it). In
 magnitude space the comparison is Figure~\ref{fig:fluxcomp}, top: a
-slope-one relation whose intercept, $-0.929$~mag here, is the offset
-in the flux scale, i.e.\ the template carries about
-$10^{0.4\times0.929}\approx2.3\times$ the effective counts of the
-science frame. The three diamonds at upper right are sources rejected
-by the PSF-quality vetoes; the lower panel is the same comparison in
-S/N space and shows how much deeper the template is.
+slope-one relation whose intercept is the offset in the flux scale,
+here about a factor of two in the template's favour. Points the
+PSF-quality vetoes reject stand off the locus; the lower panel is the
+same comparison in S/N space and shows how much deeper the template
+is.
 
 The plotted relation is also the diagnostic: a straight locus means a
 single multiplicative scale works everywhere; a curved or scattered
@@ -652,19 +648,18 @@ $\to$ SCAMP$+$SWarp $\to$ reproject $\to$ astroalign
 \citep{spalipy,bertin2006scamp,bertin2010swarp,robitaille2020reproject,beroiz2020astroalign})
 tries methods until one passes the gates on matched-source count and
 residual RMS. Figures~\ref{fig:alignvec} and~\ref{fig:alignoff} are
-the evidence for the accepted alignment. In the run, twelve matched
-sources give a median shift of $(-0.11,-0.12)$~px and per-axis RMS of
-$(0.21,0.18)$~px, with no coherent field-scale pattern in the vector
-map; the quadrant residuals ($0.11$--$0.35$~px) are what the
+the evidence for the accepted alignment. In the run the matched
+sources scatter around zero shift with a per-axis RMS of a few tenths
+of a pixel and no coherent field-scale pattern in the vector map; the
+per-quadrant values printed on the figure are what the
 astrometric-noise term of Equation~\ref{eq:vd} consumes.
 
 The right panel of Figure~\ref{fig:alignvec} is the honest version of
 the test. A good global RMS can hide a locally bad alignment, and what
 matters for subtraction is the residual \emph{near each source}, so
 the interpolated residual field is drawn over the whole frame: the
-bright ridge toward the bottom right ($\sim$0.9~px) is where the
-residuals are worst and where subtraction artifacts should be looked
-for first.
+bright ridge toward the bottom right is where the residuals are worst
+and where subtraction artifacts should be looked for first.
 
 \FloatBarrier
 \subsection{Matching the PSFs}
@@ -757,13 +752,13 @@ S_{\rm MF}(x) \;=\; \frac{\sum_i w_i p_i d_i}
 evaluated at every pixel with the difference-image PSF $p$; the
 backend-agnostic equivalent of ZOGY's $S_{\rm corr}$
 \citep{zackay2016proper}. The map's own null distribution calibrates
-it: at the target the map reads \code{mf\_map\_snr}$=75.5$, and
-divided by the local null width it is \code{mf\_map\_zcal}$=54.2$
-``sigma of this annulus'', with empirical tail fraction
-\code{mf\_map\_pfalse}$=5.6\times10^{-4}$. It is written as
-\code{mfsig\_*.fits}, drawn in Figure~\ref{fig:tvf}, and is the
-reason the faint positive blob in the difference inset is a
-detection rather than a suggestion.
+it: the scan height divided by the local null width is a ``sigma of
+this annulus'' (\code{mf\_map\_zcal}), and the annulus tail fraction
+is an empirical FAP (\code{mf\_map\_pfalse}). On this run the target
+sits at several tens of local sigma, which is why the faint positive
+blob in the difference inset is a detection rather than a suggestion.
+The map is written as \code{mfsig\_*.fits} and drawn in
+Figure~\ref{fig:tvf}.
 
 On subtraction epochs the same products feed the advisory target
 verification figure (\code{Target\_Verification\_<base>.png}, enabled
@@ -832,16 +827,15 @@ the transition. The fit uses every trial, not just the binned
 fractions, and a site bootstrap distributes $m_{50}$.
 
 Figure~\ref{fig:completeness} shows both detection thresholds on this
-frame. The adopted crossings sit at instrumental
-$m_{50}=-2.48\pm0.05$ for both $\mathrm{S/N}\ge3$ and
-$\mathrm{S/N}\ge5$, which through the PSF zero-point is the apparent
-limit $19.4$~mag. The numbers carry the logic of the whole document:
-detections are reported down to $\mathrm{S/N}=3$ (with the matched-
-filter and empirical-FAP corroboration described in
-Section~\ref{sec:subcheck}), and the delivered \code{limiting\_mag} is
-the $m_{50}$ measured at that same detection threshold. The target
-itself at $i=16.60$ is nearly three magnitudes above the limit,
-consistent with its firm detection.
+frame. The adopted crossings sit within a few tenths of a magnitude
+of each other for the two thresholds, which through the zero-point is
+an apparent limit of about $19.4$~mag. The logic is the point of the
+whole document: detections are reported down to $\mathrm{S/N}=3$
+(with the matched-filter and empirical-FAP corroboration described in
+Section~\ref{sec:subcheck}), and the delivered \code{limiting\_mag}
+is the $m_{50}$ measured at that same detection threshold. A firm
+detection should sit comfortably above the limit; this target does,
+by nearly three magnitudes.
 
 Because trials inherit the pipeline's own systematics, this is a
 \emph{measured} limit rather than a theoretical one: correlated noise,
