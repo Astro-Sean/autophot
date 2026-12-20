@@ -94,7 +94,9 @@ from ..core.functions import (
     fit_to_pagewidth,
 )
 from ..core.plotting_utils import (
+    autophot_sci_axes,
     apply_autophot_mplstyle,
+    autophot_colorbar,
     get_plot_color,
     get_plot_ext,
     mask_legend_patch,
@@ -2523,6 +2525,7 @@ class BackgroundSubtractor:
             f"{prefix_title}_{base}{get_plot_ext(getattr(self, 'config', None))}",
         )
 
+        autophot_sci_axes(fig)
         fig.savefig(
             save_path_png,
             dpi=150,
@@ -3939,7 +3942,7 @@ class BackgroundSubtractor:
         """Attach a horizontal colorbar above *ax* with the given *label*."""
         divider = make_axes_locatable(ax)
         cax = divider.append_axes("top", size="5%", pad=0.05)
-        cbar = fig.colorbar(im, cax=cax, orientation="horizontal")
+        cbar = autophot_colorbar(im, cax=cax, orientation="horizontal")
         cbar.ax.xaxis.set_ticks_position("top")
         cbar.ax.xaxis.set_label_position("top")
         cbar.set_label(str(label))

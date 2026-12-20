@@ -562,6 +562,7 @@ class Find_FWHM:
 
         if plot:
             from ..core.plotting_utils import (
+                autophot_sci_axes,
                 apply_autophot_mplstyle,
                 get_marker_size,
                 get_plot_color,
@@ -603,6 +604,7 @@ class Find_FWHM:
             write_dir = self.input_yaml["write_dir"]
             base = os.path.basename(fpath).split(".")[0]
             png_out = os.path.join(write_dir, f"Segmentation_{base}{get_plot_ext(self.input_yaml)}")
+            autophot_sci_axes(fig)
             fig.savefig(png_out, bbox_inches="tight", dpi=150, facecolor=get_plot_color("figure_facecolor"))
             plt.close(fig)
 
@@ -963,7 +965,7 @@ class Find_FWHM:
                 from ..core.plotting_utils import (
                     get_plot_ext,
                     get_ransac_color, get_marker_size, get_alpha, get_line_width,
-                    apply_autophot_mplstyle, ransac_legend_top_outside, ransac_grid, ransac_savefig,
+                    apply_autophot_mplstyle, autophot_colorbar, ransac_legend_top_outside, ransac_grid, ransac_savefig,
                     format_log_colorbar_ticks,
                 )
                 plt.ioff()
@@ -1047,7 +1049,7 @@ class Find_FWHM:
                         label=f"Inliers [{len(df_lin)}]",
                         zorder=5,
                     )
-                    cb = fig.colorbar(sc_in, ax=ax, label="S/N", pad=0.02)
+                    cb = autophot_colorbar(sc_in, ax=ax, label="S/N", pad=0.02)
                     format_log_colorbar_ticks(cb, snr_norm.vmin, snr_norm.vmax)
                 else:
                     ax.plot(

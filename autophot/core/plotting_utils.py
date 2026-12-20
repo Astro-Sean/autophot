@@ -289,6 +289,40 @@ def apply_autophot_mplstyle():
         plt.style.use(p)
 
 
+def autophot_sci_axes(fig, *, powerlimits=(-1, 15)):
+    """
+    Apply scientific-notation offsets to the y axes of ``fig``.
+
+    Every linear y axis still carrying matplotlib's default ScalarFormatter
+    gets a ``ScalarFormatter(useMathText=True)`` with ``powerlimits`` so
+    values outside ``10**a .. 10**b`` print as ``x10^n`` tick math, matching
+    the colorbar convention in :func:`autophot_colorbar`. The default
+    (-1, 15) means only ranges smaller than 0.1 pick up an offset.
+
+    Colorbar axes (handled by :func:`autophot_colorbar`), non-linear y
+    scales, axes whose formatter is not a ScalarFormatter (FuncFormatter,
+    StrMethodFormatter, log formatters, ...), axes with offsets disabled,
+    and axes that already set custom ``powerlimits`` are all left alone.
+    """
+    from matplotlib.ticker import ScalarFormatter
+
+    for ax in fig.get_axes():
+        if getattr(ax, "_colorbar", None) is not None:
+            continue
+        if ax.get_yscale() != "linear":
+            continue
+        cur = ax.yaxis.get_major_formatter()
+        if not isinstance(cur, ScalarFormatter):
+            continue
+        if not cur.get_useOffset():
+            continue
+        if list(getattr(cur, "_powerlimits", [-5, 6])) != [-5, 6]:
+            continue
+        fmt = ScalarFormatter(useMathText=True)
+        fmt.set_powerlimits(powerlimits)
+        ax.yaxis.set_major_formatter(fmt)
+
+
 def safe_tight_layout(fig=None, **kwargs):
     """
     ``fig.tight_layout()`` without the "Axes not compatible" UserWarning.
@@ -357,6 +391,30 @@ def format_log_colorbar_ticks(cb, vmin, vmax, max_ticks=6):
     cb.ax.yaxis.set_minor_locator(NullLocator())
 
 
+def autophot_colorbar(mappable, cax=None, ax=None, *, powerlimits=(-2, 2), **kwargs):
+    """Colorbar with plain tick labels and a x10^n offset tag.
+
+    Values outside [10^-2, 10^2] switch the whole bar to the
+    ePSF-style scientific-notation convention (plain digits plus a
+    x10^n offset tag at the bar's end). An explicit ``format`` kwarg
+    keeps the caller's formatter instead.
+    """
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import ScalarFormatter
+
+    cbar = plt.colorbar(mappable, cax=cax, ax=ax, **kwargs)
+    from matplotlib.colors import LogNorm
+    if kwargs.get("format") is None and not isinstance(
+        getattr(mappable, "norm", None), LogNorm
+    ):
+        fmt = ScalarFormatter(useMathText=True)
+        fmt.set_powerlimits(powerlimits)
+        fmt.set_scientific(True)
+        axis = cbar.ax.yaxis if cbar.orientation == "vertical" else cbar.ax.xaxis
+        axis.set_major_formatter(fmt)
+    return cbar
+
+
 PLOT_FORMATS = ("png", "svg")
 
 
@@ -381,6 +439,7 @@ def get_plot_ext(input_yaml=None) -> str:
 
 def ransac_savefig(fig, path):
     """Consistent save settings for all RANSAC / calibration plots."""
+    autophot_sci_axes(fig)
     fig.savefig(path, bbox_inches="tight", dpi=150, facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
 
 

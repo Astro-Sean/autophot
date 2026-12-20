@@ -945,8 +945,9 @@ def plot_optimized_catalog_coverage(
         parents=True, exist_ok=True
     )
     try:
-        from ..core.plotting_utils import get_plot_color
+        from ..core.plotting_utils import get_plot_color, autophot_sci_axes
 
+        autophot_sci_axes(fig)
         fig.savefig(
             outpath,
             dpi=150,
@@ -6677,7 +6678,8 @@ class Catalog:
 
             # Plotting
             from ..core.plotting_utils import (
-                apply_autophot_mplstyle, get_ransac_color, get_marker_size,
+                apply_autophot_mplstyle, autophot_colorbar, get_ransac_color,
+                get_marker_size,
                 get_alpha, get_line_width, ransac_grid, ransac_savefig,
                 set_mag_axes_inverted_xy, format_log_colorbar_ticks,
                 get_plot_ext,
@@ -6752,7 +6754,7 @@ class Catalog:
                         label=f"Inliers [{np.sum(ransac_inliers)}]",
                         zorder=5,
                     )
-                    cb = fig.colorbar(sc_in, ax=ax1, label="S/N", pad=0.02)
+                    cb = autophot_colorbar(sc_in, ax=ax1, label="S/N", pad=0.02)
                     format_log_colorbar_ticks(cb, snr_norm.vmin, snr_norm.vmax)
                 else:
                     ax1.plot(
@@ -7448,7 +7450,7 @@ class Catalog:
             side_length = int(np.ceil(np.sqrt(num_stars)))
             ncols = side_length
             nrows = ceil(num_stars / ncols)
-            from ..core.plotting_utils import apply_autophot_mplstyle, get_plot_color, get_plot_ext
+            from ..core.plotting_utils import apply_autophot_mplstyle, get_plot_color, get_plot_ext, autophot_sci_axes
             apply_autophot_mplstyle()
             plt.ioff()
             fpath = self.input_yaml["fpath"]
@@ -7534,6 +7536,7 @@ class Catalog:
             output_path = os.path.join(
                 write_dir, f"Zeropoint_Sources_{base}{get_plot_ext(self.input_yaml)}"
             )
+            autophot_sci_axes(fig)
             fig.savefig(
                 output_path,
                 bbox_inches="tight",

@@ -29,6 +29,7 @@ import shutil
 from ..core.functions import set_size, fit_to_pagewidth, get_distance_modulus, border_msg
 from ..core.quality_flags import QualityFlag
 from ..core.plotting_utils import (
+    autophot_sci_axes,
     apply_autophot_mplstyle,
     get_marker_size,
     get_plot_color,
@@ -1981,6 +1982,7 @@ def plot_lightcurve(
     outname = f'{_plot_tag}.{format}'
     outpath = os.path.join(save_path, outname)
     save_kw = dict(dpi=dpi) if format.lower() != "pdf" else {}
+    autophot_sci_axes(fig)
     fig.savefig(outpath, **save_kw, bbox_inches="tight", facecolor=get_plot_color("figure_facecolor"))
 
     if show and interactive_display_allowed():

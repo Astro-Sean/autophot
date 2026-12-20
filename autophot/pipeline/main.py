@@ -2137,7 +2137,7 @@ def run_photometry():
     matplotlib.use("Agg")
     # Hard guarantee for the per-image work: no plot call may pop a GUI
     # window during image iteration, even if a show flag ever leaks in.
-    from ..core.plotting_utils import force_headless_plots
+    from ..core.plotting_utils import force_headless_plots, autophot_sci_axes
 
     force_headless_plots()
 
@@ -6708,6 +6708,7 @@ def run_photometry():
                     os.path.dirname(fpath),
                     f"FWHM_vs_InstMag_{os.path.splitext(os.path.basename(fpath))[0]}{get_plot_ext(input_yaml)}",
                 )
+                autophot_sci_axes(_fig)
                 _fig.savefig(
                     _plot_path,
                     dpi=150,
@@ -8207,7 +8208,7 @@ def run_photometry():
                 IsolatedSources.to_csv(
                     os.path.join(
                         cur_dir,
-                        f"PSFSources_Template_{input_yaml['base']}.csv",
+                        f"PSF_Sources_Template_{input_yaml['base']}.csv",
                     ),
                     index=False,
                     float_format="%.6f",
@@ -13249,6 +13250,7 @@ def run_photometry():
                                         from ..core.functions import fit_to_pagewidth
                                         from ..core.plotting_utils import (
                                             apply_autophot_mplstyle,
+                                            autophot_colorbar,
                                             get_plot_color,
                                             get_plot_ext,
                                             overlay_mask_hatch,
@@ -13279,7 +13281,7 @@ def run_photometry():
                                         )
                                         _axes[0].set_xlabel("X (px)")
                                         _axes[0].set_ylabel("Y (px)")
-                                        _fig.colorbar(
+                                        autophot_colorbar(
                                             _im0, ax=_axes[0], fraction=0.046, pad=0.04
                                         )
                                         _v1 = _zs.get_limits(_ker_2d)
@@ -13298,7 +13300,7 @@ def run_photometry():
                                         )
                                         _axes[1].set_xlabel("X (px)")
                                         _axes[1].set_ylabel("Y (px)")
-                                        _fig.colorbar(
+                                        autophot_colorbar(
                                             _im1, ax=_axes[1], fraction=0.046, pad=0.04
                                         )
                                         _v2 = _zs.get_limits(_epsf_conv_native)
@@ -13317,7 +13319,7 @@ def run_photometry():
                                         )
                                         _axes[2].set_xlabel("X (px)")
                                         _axes[2].set_ylabel("Y (px)")
-                                        _fig.colorbar(
+                                        autophot_colorbar(
                                             _im2, ax=_axes[2], fraction=0.046, pad=0.04
                                         )
                                         safe_tight_layout(_fig)
@@ -13325,6 +13327,7 @@ def run_photometry():
                                             os.path.dirname(fpath),
                                             f"PSF_Convolution_{os.path.splitext(base_filename)[0]}{get_plot_ext(input_yaml)}",
                                         )
+                                        autophot_sci_axes(_fig)
                                         _fig.savefig(
                                             _plot_path,
                                             dpi=150,
@@ -13470,6 +13473,7 @@ def run_photometry():
                                     from ..core.functions import fit_to_pagewidth
                                     from ..core.plotting_utils import (
                                         apply_autophot_mplstyle,
+                                        autophot_colorbar,
                                         get_plot_color,
                                         get_plot_ext,
                                         overlay_mask_hatch,
@@ -13499,7 +13503,7 @@ def run_photometry():
                                     )
                                     _axes[0].set_xlabel("X (px)")
                                     _axes[0].set_ylabel("Y (px)")
-                                    _fig.colorbar(
+                                    autophot_colorbar(
                                         _im0, ax=_axes[0], fraction=0.046, pad=0.04
                                     )
                                     # SFFT kernel
@@ -13517,7 +13521,7 @@ def run_photometry():
                                     )
                                     _axes[1].set_xlabel("X (px)")
                                     _axes[1].set_ylabel("Y (px)")
-                                    _fig.colorbar(
+                                    autophot_colorbar(
                                         _im1, ax=_axes[1], fraction=0.046, pad=0.04
                                     )
                                     # Convolved ePSF (native resolution)
@@ -13537,7 +13541,7 @@ def run_photometry():
                                     )
                                     _axes[2].set_xlabel("X (px)")
                                     _axes[2].set_ylabel("Y (px)")
-                                    _fig.colorbar(
+                                    autophot_colorbar(
                                         _im2, ax=_axes[2], fraction=0.046, pad=0.04
                                     )
                                     safe_tight_layout(_fig)
@@ -13545,6 +13549,7 @@ def run_photometry():
                                         os.path.dirname(fpath),
                                         f"PSF_Convolution_{os.path.splitext(base_filename)[0]}{get_plot_ext(input_yaml)}",
                                     )
+                                    autophot_sci_axes(_fig)
                                     _fig.savefig(
                                         _plot_path,
                                         dpi=150,
@@ -13908,7 +13913,7 @@ def run_photometry():
                             )
                             _axes_r[0].set_xlabel("X (px)")
                             _axes_r[0].set_ylabel("Y (px)")
-                            _fig_r.colorbar(
+                            autophot_colorbar(
                                 _im0r, ax=_axes_r[0], fraction=0.046, pad=0.04
                             )
                             _v1r = _zs_r.get_limits(_ker_2d_re)
@@ -13925,7 +13930,7 @@ def run_photometry():
                             )
                             _axes_r[1].set_xlabel("X (px)")
                             _axes_r[1].set_ylabel("Y (px)")
-                            _fig_r.colorbar(
+                            autophot_colorbar(
                                 _im1r, ax=_axes_r[1], fraction=0.046, pad=0.04
                             )
                             _v2r = _zs_r.get_limits(_epsf_conv_native_re)
@@ -13944,7 +13949,7 @@ def run_photometry():
                             )
                             _axes_r[2].set_xlabel("X (px)")
                             _axes_r[2].set_ylabel("Y (px)")
-                            _fig_r.colorbar(
+                            autophot_colorbar(
                                 _im2r, ax=_axes_r[2], fraction=0.046, pad=0.04
                             )
                             safe_tight_layout(_fig_r, rect=[0, 0, 1, 0.92])
@@ -13952,6 +13957,7 @@ def run_photometry():
                                 os.path.dirname(fpath),
                                 f"PSF_Reconv_Target_{os.path.splitext(base_filename)[0]}{get_plot_ext(input_yaml)}",
                             )
+                            autophot_sci_axes(_fig_r)
                             _fig_r.savefig(
                                 _plot_path_re,
                                 dpi=150,

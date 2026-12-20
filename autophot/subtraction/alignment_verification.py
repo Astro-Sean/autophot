@@ -411,16 +411,16 @@ class AlignmentVerifier:
         ax_sci, ax_ref = axes[0]
         ax_diff, ax_off = axes[1]
 
-        from ..core.plotting_utils import get_plot_color, overlay_mask_hatch
+        from ..core.plotting_utils import autophot_colorbar, get_plot_color, overlay_mask_hatch, autophot_sci_axes
         im = ax_sci.imshow(sci_data, cmap=_cmap, origin='lower')
         overlay_mask_hatch(ax_sci, ~np.isfinite(np.asarray(sci_data)))
         ax_sci.set_title('Science Image')
-        fig.colorbar(im, ax=ax_sci)
+        autophot_colorbar(im, ax=ax_sci)
 
         im = ax_ref.imshow(ref_data, cmap=_cmap, origin='lower')
         overlay_mask_hatch(ax_ref, ~np.isfinite(np.asarray(ref_data)))
         ax_ref.set_title('Reference Image')
-        fig.colorbar(im, ax=ax_ref)
+        autophot_colorbar(im, ax=ax_ref)
         # Panels in a row share the same y extent; repeat labels add clutter.
         ax_ref.tick_params(axis='y', labelleft=False)
 
@@ -436,7 +436,7 @@ class AlignmentVerifier:
         )
         overlay_mask_hatch(ax_diff, ~np.isfinite(np.asarray(diff_data)))
         ax_diff.set_title('Difference (Science - Reference)')
-        fig.colorbar(im, ax=ax_diff)
+        autophot_colorbar(im, ax=ax_diff)
 
         # 2. Coordinate offset map
         points = (results.get('coordinate_accuracy') or {}).get('test_points') or []
@@ -446,13 +446,14 @@ class AlignmentVerifier:
             offsets = [p['offset_pixels'] for p in points]
 
             scatter = ax_off.scatter(xs, ys, c=offsets, cmap='viridis', s=20)
-            fig.colorbar(scatter, ax=ax_off, label='Offset (pixels)')
+            autophot_colorbar(scatter, ax=ax_off, label='Offset (pixels)')
             ax_off.set_title('Coordinate Offset Map')
             ax_off.set_xlabel('X (pixels)')
             ax_off.set_ylabel('Y (pixels)')
         else:
             ax_off.set_visible(False)
 
+        autophot_sci_axes(fig)
         fig.savefig(
             output_dir / f'Alignment_Verification_{base}{get_plot_ext({"plot_format": self.plot_format})}',
             dpi=150, bbox_inches='tight', facecolor=get_plot_color("figure_facecolor"),

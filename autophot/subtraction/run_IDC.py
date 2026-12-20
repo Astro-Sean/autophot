@@ -639,7 +639,9 @@ class ImageDistortionCorrector:
             vmin, vmax = zscale.get_limits(data)
 
             from ..core.plotting_utils import (
+                autophot_sci_axes,
                 apply_autophot_mplstyle,
+                autophot_colorbar,
                 get_plot_color,
                 overlay_mask_hatch,
                 safe_tight_layout,
@@ -662,7 +664,7 @@ class ImageDistortionCorrector:
                 data, cmap=cmap, vmin=vmin, vmax=vmax, origin="lower", **imshow_kwargs
             )
             overlay_mask_hatch(ax, ~np.isfinite(np.asarray(data)))
-            plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+            autophot_colorbar(im, ax=ax, fraction=0.046, pad=0.04)
 
             from matplotlib.collections import PatchCollection
 
@@ -700,6 +702,7 @@ class ImageDistortionCorrector:
                 )
 
             safe_tight_layout()
+            autophot_sci_axes(fig)
             fig.savefig(
                 output_plot_path,
                 dpi=150,
@@ -9611,7 +9614,7 @@ class ImageDistortionCorrector:
                     rebin_scale,
                 )
 
-            from ..core.plotting_utils import apply_autophot_mplstyle, get_plot_color
+            from ..core.plotting_utils import apply_autophot_mplstyle, get_plot_color, autophot_sci_axes
 
             apply_autophot_mplstyle()
 
@@ -9681,11 +9684,11 @@ class ImageDistortionCorrector:
                 **imshow_kwargs,
                 origin="lower",
             )
-            from ..core.plotting_utils import overlay_mask_hatch
+            from ..core.plotting_utils import autophot_colorbar, overlay_mask_hatch
 
             overlay_mask_hatch(ax1, ~np.isfinite(np.asarray(sci_data)))
             ax1.set_title("Science Image")
-            cbar1 = fig.colorbar(im1, ax=ax1, fraction=0.046, pad=0.04)
+            cbar1 = autophot_colorbar(im1, ax=ax1, fraction=0.046, pad=0.04)
             cbar1.set_label("Science [ADU]", fontsize=7)
             cbar1.ax.tick_params(labelsize=6)
             ax1.set_xlabel("X [Pixel]")
@@ -9699,7 +9702,7 @@ class ImageDistortionCorrector:
                 origin="lower",
             )
             overlay_mask_hatch(ax2, ~np.isfinite(np.asarray(ref_data)))
-            cbar2 = fig.colorbar(im2, ax=ax2, fraction=0.046, pad=0.04)
+            cbar2 = autophot_colorbar(im2, ax=ax2, fraction=0.046, pad=0.04)
             cbar2.set_label("Reference [ADU]", fontsize=7)
             cbar2.ax.tick_params(labelsize=6)
             ax2.set_xlabel("X [Pixel]")
@@ -10257,6 +10260,7 @@ class ImageDistortionCorrector:
                     frameon=False,
                 )
 
+            autophot_sci_axes(fig)
             fig.savefig(
                 output_plot_path,
                 dpi=150,

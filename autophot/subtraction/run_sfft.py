@@ -3695,6 +3695,7 @@ def run_sfft() -> Optional[int]:
                         )
                         from ..core.plotting_utils import (
                             apply_autophot_mplstyle,
+                            autophot_colorbar,
                             get_divergent_color,
                             get_plot_color,
                             safe_tight_layout,
@@ -3756,7 +3757,7 @@ def run_sfft() -> Optional[int]:
                         _kax[0].set_ylabel("Y offset [px]")
                         _kax[0].set_aspect("equal", adjustable="box")
                         _kax[0].locator_params(axis="both", nbins=5)
-                        _kcbar = _kfig.colorbar(
+                        _kcbar = autophot_colorbar(
                             _im,
                             ax=_kax[0],
                             fraction=0.046,
@@ -3831,6 +3832,7 @@ def run_sfft() -> Optional[int]:
                         _kax[1].legend(loc="best", frameon=False, fontsize=8, ncol=2)
 
                         safe_tight_layout(_kfig)
+                        autophot_sci_axes(_kfig)
                         _kfig.savefig(
                             os.path.join(
                                 out_dir, f"SFFT_Kernel_{out_base}.{_plot_fmt}"
@@ -4213,6 +4215,8 @@ def run_sfft() -> Optional[int]:
                         median + CVREJ_MAGD_THRESH,
                     )
                     from ..core.plotting_utils import (
+                        autophot_sci_axes,
+                        autophot_sci_axes,
                         apply_autophot_mplstyle,
                         get_plot_color,
                     )
@@ -4257,6 +4261,7 @@ def run_sfft() -> Optional[int]:
                     png_path = os.path.join(
                         out_dir, f"SFFT_Matching_{out_base}.{_plot_fmt}"
                     )
+                    autophot_sci_axes(fig)
                     fig.savefig(
                         png_path,
                         bbox_inches="tight",

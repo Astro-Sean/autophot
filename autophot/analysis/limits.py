@@ -294,7 +294,7 @@ from ..photometry.aperture import (
     resolve_exposure_time_seconds,
     resolve_gain_e_per_adu,
 )
-from ..core.plotting_utils import apply_autophot_mplstyle, get_marker_size, get_plot_ext, overlay_mask_hatch, safe_tight_layout, PLOT_COLORS
+from ..core.plotting_utils import apply_autophot_mplstyle, get_marker_size, get_plot_ext, overlay_mask_hatch, safe_tight_layout, PLOT_COLORS, autophot_sci_axes
 
 
 def _effective_exposure_seconds(input_yaml: dict) -> float:
@@ -6500,6 +6500,7 @@ class Limits:
             outdir, f"Injection_EMCEE_{base}{get_plot_ext(getattr(self, 'input_yaml', None))}"
         )
         fig.suptitle(f"EMCEE recovery diagnostic (m_inj={float(m_inj):.3f})", fontsize=10)
+        autophot_sci_axes(fig)
         fig.savefig(save_png, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
         plt.close(fig)
 
@@ -6769,6 +6770,7 @@ class Limits:
             # sits at the lower right, so lower-left is free for the legend.
             ax.legend(loc="lower left", fontsize=8, frameon=False)
             safe_tight_layout(fig)
+            autophot_sci_axes(fig)
             fig.savefig(save_png, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
             plt.close(fig)
         except Exception:
@@ -7026,6 +7028,7 @@ class Limits:
         save_loc = os.path.join(
             write_dir, f"SNR_vs_Mag_{base}{get_plot_ext(getattr(self, 'input_yaml', None))}"
         )
+        autophot_sci_axes(fig)
         fig.savefig(save_loc, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
         plt.close(fig)
 
@@ -7639,6 +7642,7 @@ class Limits:
         save_loc_png = os.path.join(
             write_dir, f"Completeness_{base}{get_plot_ext(getattr(self, 'input_yaml', None))}"
         )
+        autophot_sci_axes(fig)
         fig.savefig(save_loc_png, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
         plt.close(fig)
 
@@ -8016,6 +8020,7 @@ class Limits:
         save_path = os.path.join(
             write_dir, f"Injection_Recovery_{base}{get_plot_ext(getattr(self, 'input_yaml', None))}"
         )
+        autophot_sci_axes(fig)
         fig.savefig(save_path, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
         plt.close(fig)
 

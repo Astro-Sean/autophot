@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__.rsplit(".", 1)[-1])
 try:
     from ..core.plotting_utils import (
         apply_autophot_mplstyle,
+        autophot_colorbar,
         get_divergent_color,
         get_marker_size,
         get_plot_color,
@@ -261,6 +262,7 @@ class Plot:
         additional_locations (list or None): Additional full-frame ``(x, y)``
             transient positions to mark and keep inside the target inset.
         """
+        from ..core.plotting_utils import autophot_sci_axes
         import matplotlib.pyplot as plt
         from ..core.functions import set_size, fit_to_pagewidth
         from matplotlib.collections import LineCollection, PatchCollection
@@ -849,6 +851,7 @@ class Plot:
                     columnspacing=1.5,
                 )
 
+            autophot_sci_axes(fig)
             fig.savefig(
                 save_path, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white')
             )
@@ -902,6 +905,7 @@ class Plot:
         aperture_radius : float or None
             If provided, draw a circular aperture at the target position (cutout coords).
         """
+        from ..core.plotting_utils import autophot_sci_axes
         import numpy as np
         import matplotlib.pyplot as plt
         from astropy.visualization import ZScaleInterval
@@ -1079,6 +1083,7 @@ class Plot:
             frameon=False,
         )
 
+        autophot_sci_axes(fig)
         fig.savefig(save_path, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
         plt.close(fig)
 
@@ -1109,6 +1114,7 @@ class Plot:
         mask (ndarray or None): Optional mask to overlay on the image (default is None).
         """
 
+        from ..core.plotting_utils import autophot_sci_axes
         try:
             import matplotlib.pyplot as plt
             import numpy as np
@@ -1402,7 +1408,7 @@ class Plot:
                         )
                         _fwhm_marker_drawn = True
 
-                    cbar = fig.colorbar(sm, ax=ax1, pad=0.02, aspect=40)
+                    cbar = autophot_colorbar(sm, ax=ax1, pad=0.02, aspect=40)
                     cbar.set_label("FWHM (pixels)", fontsize=7)
                     cbar.ax.tick_params(labelsize=6)
 
@@ -1543,7 +1549,7 @@ class Plot:
                         )
                     )
                     if show_grid_cbar:
-                        cbar = fig.colorbar(
+                        cbar = autophot_colorbar(
                             distortion_grid_artist,
                             ax=ax1,
                             pad=0.01,
@@ -1623,6 +1629,7 @@ class Plot:
                     write_dir, f"Source_Check_Subtracted_{base}{_ext}"
                 )
 
+            autophot_sci_axes(fig)
             fig.savefig(
                 save_loc, dpi=150, bbox_inches="tight", bbox_extra_artists=[leg],
                 facecolor=PLOT_COLORS.get('figure_facecolor', 'white')
@@ -2108,6 +2115,7 @@ class Plot:
                                 x_fit_err, y_fit_err.
         imageWCS (astropy.wcs.WCS, optional): WCS object for logging.
         """
+        from ..core.plotting_utils import autophot_sci_axes
         import matplotlib.pyplot as plt
         from ..core.functions import set_size
         import numpy as np
@@ -2362,7 +2370,7 @@ class Plot:
                     size=Size.Fixed(0.14),
                     pad=Size.Fixed(0.52 if _has_twin else 0.12),
                 )
-                cbar = fig.colorbar(_sc_obj, cax=_cax)
+                cbar = autophot_colorbar(_sc_obj, cax=_cax)
                 cbar.set_label("Distance from target [px]", fontsize="small")
                 cbar.ax.tick_params(labelsize="x-small")
 
@@ -2404,6 +2412,7 @@ class Plot:
             # tight bbox picks up the colorbar label beyond the right edge.
             fig.subplots_adjust(left=0.10, right=0.86, top=0.90, bottom=0.14)
 
+            autophot_sci_axes(fig)
             fig.savefig(save_path, dpi=150, bbox_inches="tight",
                         facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
             plt.close(fig)
@@ -2439,6 +2448,7 @@ class Plot:
         match_radius_arcsec : float
             Maximum sky separation for cross-matching (default 2 arcsec).
         """
+        from ..core.plotting_utils import autophot_sci_axes
         import matplotlib.pyplot as plt
         from ..core.functions import set_size, fit_to_pagewidth
         import numpy as np
@@ -2814,7 +2824,7 @@ class Plot:
                     size=Size.Fixed(0.14),
                     pad=Size.Fixed(0.52 if _has_twin else 0.12),
                 )
-                cbar = fig.colorbar(_sc_obj, cax=_cax)
+                cbar = autophot_colorbar(_sc_obj, cax=_cax)
                 cbar.set_label("Distance from target [px]", fontsize="small")
                 cbar.ax.tick_params(labelsize="x-small")
 
@@ -2851,6 +2861,7 @@ class Plot:
             # tight bbox picks up the colorbar label beyond the right edge.
             fig.subplots_adjust(left=0.10, right=0.86, top=0.90, bottom=0.14)
 
+            autophot_sci_axes(fig)
             fig.savefig(save_path, dpi=150, bbox_inches="tight",
                         facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
             plt.close(fig)
@@ -2974,7 +2985,7 @@ class Plot:
                 _cax2 = make_axes_locatable(ax2).append_axes(
                     "right", size="4%", pad=0.12
                 )
-                _cb2 = fig2.colorbar(_qv, cax=_cax2)
+                _cb2 = autophot_colorbar(_qv, cax=_cax2)
                 _cb2.set_label("residual [px]", fontsize="small")
                 _cb2.ax.tick_params(labelsize="x-small")
                 # Per-quadrant median residual magnitude, annotated on the plot.
@@ -3090,7 +3101,7 @@ class Plot:
                         _cax3 = make_axes_locatable(ax3).append_axes(
                             "right", size="4%", pad=0.12
                         )
-                        _cb3 = fig2.colorbar(_sf, cax=_cax3)
+                        _cb3 = autophot_colorbar(_sf, cax=_cax3)
                         _cb3.set_label("residual [px]", fontsize="small")
                         _cb3.ax.tick_params(labelsize="x-small")
                         # Smoothed direction field on a coarse grid, only
@@ -3177,6 +3188,7 @@ class Plot:
                     write_dir,
                     f"Alignment_Vectors_{base}{get_plot_ext(self.input_yaml)}",
                 )
+                autophot_sci_axes(fig2)
                 fig2.savefig(
                     _vec_path, dpi=150,
                     facecolor=PLOT_COLORS.get("figure_facecolor", "white"),
@@ -3251,6 +3263,7 @@ class Plot:
             pixel coordinates) and ``inverse().apply_transform`` (science
             -> template), used to outline the shared footprint.
         """
+        from ..core.plotting_utils import autophot_sci_axes
         try:
             import matplotlib.pyplot as plt
             import numpy as np
@@ -3553,6 +3566,7 @@ class Plot:
                 bbox=dict(facecolor=PLOT_COLORS.get('stats_bbox', 'white'), edgecolor=PLOT_COLORS.get('legend_edgecolor', '#999999'), alpha=0.9, boxstyle="round,pad=0.3"),
             )
 
+            autophot_sci_axes(fig)
             fig.savefig(save_path, dpi=150, bbox_inches="tight",
                         facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
             plt.close(fig)

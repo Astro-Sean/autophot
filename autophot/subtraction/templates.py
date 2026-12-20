@@ -23214,7 +23214,7 @@ class Templates:
                                 _sfft_pass_kernel_hw = _saved_pass_hw
                             retry_log_path = (
                                 scienceDir
-                                / f"sfft_{Path(base_name).stem}_postanom_retry.txt"
+                                / f"SFFT_{Path(base_name).stem}_postanom_retry.txt"
                             )
                             # Back up the first-pass diff+solution before the retry
                             # overwrites them: a failed or degenerate retry must not

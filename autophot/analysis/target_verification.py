@@ -96,6 +96,7 @@ def plot_target_verification(path, row, difference, scorr, mf_map,
     from ..core.plotting_utils import (
         PLOT_COLORS,
         apply_autophot_mplstyle,
+        autophot_colorbar,
         ransac_savefig,
     )
 
@@ -134,7 +135,7 @@ def plot_target_verification(path, row, difference, scorr, mf_map,
 
     # Square cutout cells, sized the same way as subtraction_check, laid
     # out manually so each horizontal colorbar sits exactly under its
-    # panel at the panel's width - fig.colorbar(ax=...) would steal space
+    # panel at the panel's width - autophot_colorbar(ax=...) would steal space
     # from the parent and the equal-aspect panel would then shrink.
     ax_s = 2.9
     gap_in, left_in, right_in, top_in = 0.12, 0.55, 0.07, 0.30
@@ -214,7 +215,7 @@ def plot_target_verification(path, row, difference, scorr, mf_map,
             data, extent=extent, origin="lower", aspect="equal",
             cmap=cmap, vmin=vmin, vmax=vmax, interpolation="nearest",
         )
-        cbar = fig.colorbar(im, cax=cax, orientation="horizontal")
+        cbar = autophot_colorbar(im, cax=cax, orientation="horizontal")
         cbar.set_label(clabel, fontsize=9)
         ax.add_patch(
             Circle(exp_off, 3.0, fill=False, edgecolor=exp_color, lw=1.0)

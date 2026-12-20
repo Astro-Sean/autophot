@@ -2180,7 +2180,7 @@ class Aperture:
         """
         logger = logging.getLogger(__name__.rsplit(".", 1)[-1])
         plt.ioff()
-        from ..core.plotting_utils import apply_autophot_mplstyle, get_plot_color
+        from ..core.plotting_utils import apply_autophot_mplstyle, get_plot_color, autophot_sci_axes
         apply_autophot_mplstyle()
 
         fpath = self.input_yaml["fpath"]
@@ -2485,6 +2485,7 @@ class Aperture:
         from ..core.plotting_utils import get_plot_color, get_plot_ext
         save_name = f"Aperture_Target_{base}{get_plot_ext(self.input_yaml)}"
         save_name = os.path.join(write_dir, save_name)
+        autophot_sci_axes(fig)
         fig.savefig(save_name, bbox_inches="tight", dpi=150, facecolor=get_plot_color("figure_facecolor"))
         plt.close(fig)
         logger.info(
@@ -2514,7 +2515,7 @@ class Aperture:
         """
         logger = logging.getLogger(__name__.rsplit(".", 1)[-1])
         plt.ioff()
-        from ..core.plotting_utils import apply_autophot_mplstyle, get_plot_color
+        from ..core.plotting_utils import apply_autophot_mplstyle, get_plot_color, autophot_sci_axes
         apply_autophot_mplstyle()
 
         fpath = self.input_yaml["fpath"]
@@ -2638,6 +2639,7 @@ class Aperture:
                 else f"Aperture_Source_{label}{_ext}"
             )
             save_name = os.path.join(write_dir, save_name)
+            autophot_sci_axes(fig)
             fig.savefig(save_name, bbox_inches="tight", dpi=150, facecolor=get_plot_color("figure_facecolor"))
             plt.close(fig)
             return
@@ -2816,6 +2818,7 @@ class Aperture:
             else f"Aperture_Source_{label}{_ext}"
         )
         save_name = os.path.join(write_dir, save_name)
+        autophot_sci_axes(fig)
         fig.savefig(save_name, bbox_inches="tight", dpi=150, facecolor=get_plot_color("figure_facecolor"))
         plt.close(fig)
 
@@ -3774,7 +3777,7 @@ class Aperture:
         # ---- Plotting (reuses profiles already in profiles_map) ------------
         if plot:
             # No second Pool - profiles were computed in the analysis pass.
-            from ..core.plotting_utils import apply_autophot_mplstyle
+            from ..core.plotting_utils import apply_autophot_mplstyle, autophot_sci_axes
             try:
                 apply_autophot_mplstyle()
             except Exception:
@@ -3888,6 +3891,7 @@ class Aperture:
 
             safe_tight_layout(fig)
 
+            autophot_sci_axes(fig)
             fig.savefig(save_loc, bbox_inches="tight", dpi=150, facecolor=get_plot_color("figure_facecolor"))
             plt.close(fig)
 
@@ -4247,7 +4251,7 @@ class Aperture:
 
         if plot:
             plt.ioff()
-            from ..core.plotting_utils import apply_autophot_mplstyle, get_plot_color, get_plot_ext, safe_tight_layout
+            from ..core.plotting_utils import apply_autophot_mplstyle, get_plot_color, get_plot_ext, safe_tight_layout, autophot_sci_axes
             apply_autophot_mplstyle()
             fig, ax = plt.subplots(figsize=set_size(540, aspect=1.2))
             try:
@@ -4267,6 +4271,7 @@ class Aperture:
                 write_dir,
                 f"Aperture_Correction_{base_name}{get_plot_ext(self.input_yaml)}",
             )
+            autophot_sci_axes(fig)
             fig.savefig(
                 png_path,
                 bbox_inches="tight",

@@ -360,7 +360,7 @@ from ..core.functions import (
     STATUS,
 )
 from ..core.log_format import table as _log_table, write_debug_dump
-from ..core.plotting_utils import apply_autophot_mplstyle, get_marker_size, get_plot_ext, overlay_mask_hatch, safe_tight_layout, PLOT_COLORS
+from ..core.plotting_utils import apply_autophot_mplstyle, autophot_colorbar, get_marker_size, get_plot_ext, overlay_mask_hatch, safe_tight_layout, PLOT_COLORS, autophot_sci_axes
 from .aperture import (
     _empirical_noise_factor,
     gain_e_per_adu_from_header,
@@ -5413,6 +5413,7 @@ def plot_analytic_psf(
         ax_yr.tick_params(axis="y", labelleft=False)
 
         if save_path:
+            autophot_sci_axes(fig)
             fig.savefig(
                 save_path, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white')
             )
@@ -11656,6 +11657,7 @@ class PSF:
                     axis.ticklabel_format(style="sci", axis="y", scilimits=(0, 0))
 
             if save_path:
+                autophot_sci_axes(fig)
                 fig.savefig(save_path, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
                 plt.close(fig)
                 return None
@@ -12667,6 +12669,7 @@ class PSF:
             write_dir,
             f"PSF_Grid_{base}{get_plot_ext(self.input_yaml)}",
         )
+        autophot_sci_axes(fig)
         fig.savefig(out, dpi=150, bbox_inches="tight", facecolor=PLOT_COLORS.get('figure_facecolor', 'white'))
         plt.close(fig)
         logging.getLogger(__name__.rsplit(".", 1)[-1]).info(
@@ -12838,7 +12841,7 @@ class PSF:
             )
         )
 
-        cbar = fig.colorbar(im, ax=ax_right, fraction=0.046, pad=0.04)
+        cbar = autophot_colorbar(im, ax=ax_right, fraction=0.046, pad=0.04)
         cbar.formatter.set_powerlimits((-1, 1))
         cbar.formatter.set_useMathText(True)
         cbar.ax.tick_params(labelsize=6)
@@ -12901,6 +12904,7 @@ class PSF:
         psf_sources_png = os.path.join(
             write_dir, f"PSF_Sources_{base}{get_plot_ext(self.input_yaml)}"
         )
+        autophot_sci_axes(fig)
         fig.savefig(
             psf_sources_png,
             bbox_inches="tight",
@@ -17133,7 +17137,7 @@ class PSF:
                     )
                     bottom_w.set_ylim(bottom=0)
                     right_w.set_xlim(left=0)
-                    cb = fig.colorbar(
+                    cb = autophot_colorbar(
                         imw, cax=cax, orientation="horizontal"
                     )
                     cb.set_label("PSF flux weight [% of total]")
@@ -17144,7 +17148,7 @@ class PSF:
             # Every row gets its own colorbar so each target keeps the limits
             # used by its science and residual stamps.
             for _trow, _im1 in enumerate(_science_images):
-                _cbar = fig.colorbar(
+                _cbar = autophot_colorbar(
                     _im1,
                     cax=cax_list[_trow][0],
                     orientation="horizontal",
@@ -17160,7 +17164,7 @@ class PSF:
             if psfphot is not None:
                 for _trow, _im2 in enumerate(_residual_images):
                     _residual_cax = cax_list[_trow][1]
-                    cbar2 = fig.colorbar(
+                    cbar2 = autophot_colorbar(
                         _im2, cax=_residual_cax, orientation="horizontal"
                     )
                     cbar2.set_label(
@@ -17175,7 +17179,7 @@ class PSF:
                 _epsf_col = 1 + int(psfphot is not None)
                 for _trow, _im3 in enumerate(_epsf_images):
                     _epsf_cax = cax_list[_trow][_epsf_col]
-                    cbar3 = fig.colorbar(
+                    cbar3 = autophot_colorbar(
                         _im3, cax=_epsf_cax, orientation="horizontal"
                     )
                     cbar3.set_label(f"Normalised ePSF (x{epsf.oversampling})")
@@ -17244,6 +17248,7 @@ class PSF:
             save_name_png = (
                 f"PSF_Target_{base}{_ext}" if plotTarget else f"PSF_Residuals_{base}{_ext}"
             )
+            autophot_sci_axes(fig)
             fig.savefig(
                 os.path.join(write_dir, save_name_png),
                 bbox_inches="tight",
@@ -17436,6 +17441,7 @@ class PSF:
                         ax2d.axhline(orig_arr[i], color=PLOT_COLORS.get('threshold_line', '#D9A020'), lw=0.5, ls=":")
 
         fig.suptitle("PSF MCMC posterior", y=0.98, fontsize=10)
+        autophot_sci_axes(fig)
         fig.savefig(
             outpath_png,
             dpi=150,

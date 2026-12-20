@@ -296,7 +296,9 @@ class RemoveCosmicRays:
 
         from ..core.functions import fit_to_pagewidth
         from ..core.plotting_utils import (
+            autophot_sci_axes,
             apply_autophot_mplstyle,
+            autophot_colorbar,
             get_plot_color,
             get_plot_ext,
             mask_legend_patch,
@@ -350,7 +352,7 @@ class RemoveCosmicRays:
         axes[0].set_title(
             f"Original ({n_cr:,} CR pixels)", fontsize=9
         )
-        _cb0 = fig.colorbar(im0, ax=axes[0], orientation="vertical", fraction=0.046, pad=0.04)
+        _cb0 = autophot_colorbar(im0, ax=axes[0], orientation="vertical", fraction=0.046, pad=0.04)
         _cb0.set_label("ADU", fontsize=8)
 
         # --- Right panel: cleaned image ---
@@ -367,7 +369,7 @@ class RemoveCosmicRays:
         axes[1].set_title("Cleaned", fontsize=9)
         # Both panels share the same y extent; repeat labels add clutter.
         axes[1].tick_params(axis="y", labelleft=False)
-        _cb1 = fig.colorbar(im1, ax=axes[1], orientation="vertical", fraction=0.046, pad=0.04)
+        _cb1 = autophot_colorbar(im1, ax=axes[1], orientation="vertical", fraction=0.046, pad=0.04)
         _cb1.set_label("ADU", fontsize=8)
 
         # --- Finalize ---
@@ -385,6 +387,7 @@ class RemoveCosmicRays:
         )
 
         png_path = os.path.join(write_dir, f"Cosmic_Rays_{base}{get_plot_ext(self.input_yaml)}")
+        autophot_sci_axes(fig)
         fig.savefig(
             png_path, bbox_inches="tight", dpi=150, facecolor=get_plot_color("figure_facecolor")
         )

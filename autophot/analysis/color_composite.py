@@ -27,7 +27,7 @@ from ..core.functions import (
     display_target_name,
     read_output_csv,
 )
-from ..core.plotting_utils import get_plot_ext
+from ..core.plotting_utils import get_plot_ext, autophot_sci_axes
 
 log = logging.getLogger(__name__.rsplit(".", 1)[-1])
 
@@ -272,6 +272,7 @@ def save_rgb_png(rgb, path, title=None, dpi=200):
             color="white",
             path_effects=[pe.withStroke(linewidth=2, foreground="black")],
         )
+    autophot_sci_axes(fig)
     fig.savefig(path, dpi=dpi)
     plt.close(fig)
     return path
