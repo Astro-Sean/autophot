@@ -103,6 +103,8 @@ output_file = AutomatedPhotometry.run_photometry(default_input=config)
 
 [`docs/autophot_methods.pdf`](docs/autophot_methods.pdf) describes the pipeline stages and the photometry, calibration, and detection methods. It also lists every `default_input.yml` parameter with its default and usage notes. The LaTeX source is `docs/autophot_methods.tex`; its tables are generated from `default_input.yml`.
 
+[`docs/photometry_plot_guide.pdf`](docs/photometry_plot_guide.pdf) walks through every diagnostic plot of a real run on the example data: background, source vetting, aperture and PSF photometry, the zeropoint, the subtraction chain, and the completeness curve, with the equations behind each measurement. A good first read for new users.
+
 The [`examples/run_autophot.ipynb`](examples/run_autophot.ipynb) notebook runs template subtraction on real data. Its reference appendix covers folder layouts, catalogs, alignment and subtraction, photometry, post-processing, command-line tools, and the package layout.
 
 <h2 align="center">Citation</h2>
