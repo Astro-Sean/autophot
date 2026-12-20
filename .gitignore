@@ -82,6 +82,7 @@ docs/*.pdf
 !docs/*.tex
 !docs/*.bib
 !docs/autophot_methods.pdf
+!docs/photometry_plot_guide.pdf
 !docs/figures/*.pdf
 docs/*.md
 docs/*.aux
