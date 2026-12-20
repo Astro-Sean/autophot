@@ -7,7 +7,7 @@ authors:
     given-names: S. J.
   - family-names: Fraser
     given-names: M.
-license: MIT
+license: LicenseRef-MITNC-1.0
 repository-code: "https://github.com/Astro-Sean/autophot"
 preferred-citation:
   type: article
