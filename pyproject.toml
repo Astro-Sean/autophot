@@ -8,7 +8,7 @@ version = "1.5.15"
 description = "AutoPhOT object photometry pipeline (CCD/NIR; calibrated aperture/PSF photometry; template subtraction)."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE"]
 authors = [{name = "AutoPhOT contributors"}]
 keywords = ["astronomy", "photometry", "transients", "image subtraction", "lightcurve"]
