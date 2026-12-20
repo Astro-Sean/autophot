@@ -113,35 +113,6 @@ refcat:
   K_err: !!str dK
 
 
-tic:
-  RA: !!str ra
-  DEC: !!str dec
-  g: !!str gmag
-  g_err: !!str e_gmag
-  r: !!str rmag
-  r_err: !!str e_rmag
-  i: !!str imag
-  i_err: !!str e_imag
-  z: !!str zmag
-  z_err: !!str e_zmag
-  u: !!str umag
-  u_err: !!str e_umag
-  B: !!str Bmag
-  B_err: !!str e_Bmag
-  V: !!str Vmag
-  V_err: !!str e_Vmag
-  J: !!str Jmag
-  J_err: !!str e_Jmag
-  H: !!str Hmag
-  H_err: !!str e_Hmag
-  K: !!str Kmag
-  K_err: !!str e_Kmag
-  G: !!str GAIAmag
-  G_err: !!str e_GAIAmag
-  T: !!str Tmag
-  T_err: !!str e_Tmag
-
-
 gaia:
   RA: !!str ra
   DEC: !!str dec

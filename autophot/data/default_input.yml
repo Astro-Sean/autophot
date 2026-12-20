@@ -562,7 +562,7 @@ default_input:
       # zeropoint bright/faint window) per band. A per-band coverage CSV is written under
       # `<wdir>/catalog_queries/`. Only resolvable backends are tried: refcat needs either
       # MAST credentials (casjobs), a local copy (refcat_local_dir), or the credential-free
-      # VizieR path; custom needs catalog_custom_fpath; tic is untested and skipped.
+      # VizieR path; custom needs catalog_custom_fpath.
       # Gaia joins the scan but is gated by a cheap COUNT(*) of XP-spectra sources in the
       # reachable cone - the ADQL + GaiaXPy synthetic-photometry build only runs when the
       # field can plausibly supply enough calibrators.

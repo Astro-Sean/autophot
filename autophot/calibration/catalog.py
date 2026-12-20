@@ -116,15 +116,7 @@ AUTO_OPTIMIZE_CATALOGS = (
     "2mass",
     "skymapper",
     "legacy",
-    "tic",
 )
-
-# Eligible backends removed from the default "auto" scan, with the reason
-# shown in the run printout.  Gaia stays in the scan: the XP source-count
-# pre-check made its participation cheap - one COUNT(*) query decides
-# whether the ADQL + GaiaXPy build can possibly supply enough calibrators
-# (see ``_gaia_xp_cone_source_count``).
-AUTO_OPTIMIZE_EXCLUDED = {"tic": "Excluded as the TIC catalog is untested by developer"}
 
 
 # Fixed marker/color per catalog so the optimizer coverage plot keeps a
@@ -137,7 +129,6 @@ CATALOG_PLOT_STYLE = {
     "2mass": {"marker": "D", "color": "tab:red"},
     "skymapper": {"marker": "v", "color": "tab:cyan"},
     "legacy": {"marker": "P", "color": "tab:pink"},
-    "tic": {"marker": "X", "color": "tab:olive"},
     "refcat": {"marker": "h", "color": "tab:brown"},
     "custom": {"marker": "d", "color": "tab:gray"},
 }
@@ -228,20 +219,6 @@ CATALOG_MAGSYS = {
         "i": "abmag",
     },
     "2mass": "vegamag",
-    "tic": {
-        "u": "abmag",
-        "g": "abmag",
-        "r": "abmag",
-        "i": "abmag",
-        "z": "abmag",
-        "B": "vegamag",
-        "V": "vegamag",
-        "J": "vegamag",
-        "H": "vegamag",
-        "K": "vegamag",
-        "G": "vegamag",
-        "T": "vegamag",
-    },
     "custom": "unknown",
     "combined": "mixed",
 }
@@ -2037,7 +2014,6 @@ def _select_vizier_table_by_columns(catalog_search, required, label=""):
 # schema - warned (once per group per process) rather than raised, because
 # the catalog is still usable without it.
 _BACKEND_GATE_COLUMNS = {
-    "tic": [("objType",)],
     "gaia": [("pmra", "pmdec")],
     "legacy": [
         ("type",),
@@ -2995,7 +2971,7 @@ class Catalog:
         target_coords : SkyCoord
             SkyCoord object with the RA and DEC of the target.
         catalogName : str
-            Name of the catalog to fetch ('refcat', 'gaia', 'apass', '2mass', 'sdss', 'skymapper', 'panstarrs'/'pan_starrs', 'legacy', 'tic', 'custom').
+            Name of the catalog to fetch ('refcat', 'gaia', 'apass', '2mass', 'sdss', 'skymapper', 'panstarrs'/'pan_starrs', 'legacy', 'custom').
         radius : float, optional
             Search radius around the target in **arcminutes** (default is 10).
         target_name : str, optional
@@ -3216,7 +3192,6 @@ class Catalog:
                     "legacy": {"mag_g", "mag_g_e"},
                     "sdss": {"gmag"},
                     "apass": {"Vmag", "Bmag"},
-                    "tic": {"Tmag", "rmag"},
                     "refcat": {"RA", "Dec", "dg", "dr"},
                 }
                 _need = _quality_cols.get(catalogName, set())
@@ -3280,100 +3255,7 @@ class Catalog:
                     float(q_radius_arcmin),
                 )
 
-                if catalogName == "tic":
-                    logger.info(
-                        f"Downloading reference sources from {catalogName.upper()}"
-                    )
-                    from astroquery.mast import Catalogs
-
-                    result = Catalogs.query_region(
-                        query_coords,
-                        radius=q_radius_arcmin * u.arcmin,
-                        catalog="TIC",
-                    )
-                    if len(result) == 0:
-                        selectedCatalog = pd.DataFrame()
-                        self._require_nonempty_catalog(
-                            selectedCatalog, catalogName, query_coords, q_radius_arcmin
-                        )
-                    else:
-                        # objType is kept so point sources can be separated
-                        # from galaxies below.
-                        selected_cols = [
-                            "ID",
-                            "ra",
-                            "dec",
-                            "objType",
-                            "rmag",
-                            "e_rmag",
-                            "gmag",
-                            "e_gmag",
-                            "imag",
-                            "e_imag",
-                            "zmag",
-                            "e_zmag",
-                            "umag",
-                            "e_umag",
-                            "Bmag",
-                            "e_Bmag",
-                            "Vmag",
-                            "e_Vmag",
-                            "Jmag",
-                            "e_Jmag",
-                            "Hmag",
-                            "e_Hmag",
-                            "Kmag",
-                            "e_Kmag",
-                            "GAIAmag",
-                            "e_GAIAmag",
-                            "Tmag",
-                            "e_Tmag",
-                        ]
-
-                        # Keep only columns the result table actually has.
-                        available_cols = [
-                            col for col in selected_cols if col in result.colnames
-                        ]
-
-                        selectedCatalog = result[available_cols].to_pandas()
-
-                        _warn_missing_gate_columns(selectedCatalog, "tic")
-
-                        # Point sources only: objType is a string flag
-                        # ('STAR', 'EXT-SRC', ...) on the MAST TIC API;
-                        # the 0x300000 bitmask form is kept for any
-                        # service revision that returns it numerically.
-                        if "objType" in selectedCatalog.columns:
-                            n_before = len(selectedCatalog)
-                            _obj = selectedCatalog["objType"]
-                            _obj_num = pd.to_numeric(_obj, errors="coerce")
-                            if _obj_num.notna().any():
-                                _is_star = _obj_num == 0x300000
-                            else:
-                                _is_star = (
-                                    _obj.astype(str).str.strip().str.upper()
-                                    == "STAR"
-                                )
-                            if _is_star.sum() > 0:
-                                selectedCatalog = selectedCatalog[_is_star].copy()
-                                n_gal = n_before - len(selectedCatalog)
-                                if n_gal > 0:
-                                    logger.info(
-                                        "TIC: removed %d non-stellar sources (objType != STAR); %d stars remain.",
-                                        n_gal, len(selectedCatalog),
-                                    )
-                            else:
-                                logger.warning(
-                                    "TIC: no rows matched the STAR objType "
-                                    "gate; keeping the response unfiltered."
-                                )
-                            selectedCatalog = selectedCatalog.drop(columns=["objType"], errors="ignore")
-
-                        # Write to target_dir (not cwd) to avoid misplaced files.
-                        csv_path = os.path.join(target_dir, f"{fname}.csv")
-                        selectedCatalog.to_csv(csv_path, index=False, na_rep=np.nan)
-
-                elif catalogName == "gaia":
+                if catalogName == "gaia":
                     # Gaia DR3+XP uses a smaller radius than the full catalog
                     # search radius to reduce archive load. Hard limit of
                     # 10 arcmin (10/60 deg), optionally smaller if
@@ -5792,12 +5674,12 @@ class Catalog:
             in ``images``.
         catalog_names : list of str, optional
             Backends to try; defaults to all feasible catalogs (every entry
-            of AUTO_OPTIMIZE_CATALOGS minus AUTO_OPTIMIZE_EXCLUDED, plus
+            of AUTO_OPTIMIZE_CATALOGS, plus
             "refcat" when any of its backends can run - the local and
             VizieR paths need no credentials - and "custom" when its file
             is configured).
             Passing an explicit list restricts the scan to the named
-            backends and bypasses AUTO_OPTIMIZE_EXCLUDED.
+            backends.
             "gaia" is gated differently: a cheap COUNT(*) of XP-spectra
             sources in the reachable cone runs first, and the ADQL +
             GaiaXPy synthetic-photometry build is skipped entirely when
@@ -5881,14 +5763,6 @@ class Catalog:
                 )
             if cat_cfg.get("catalog_custom_fpath"):
                 catalog_names.append("custom")
-            excluded = {
-                n: AUTO_OPTIMIZE_EXCLUDED[n]
-                for n in catalog_names
-                if n in AUTO_OPTIMIZE_EXCLUDED
-            }
-            catalog_names = [
-                c for c in catalog_names if c not in AUTO_OPTIMIZE_EXCLUDED
-            ]
         catalog_names = list(
             dict.fromkeys(
                 self._normalize_catalog_name(str(c)) for c in catalog_names

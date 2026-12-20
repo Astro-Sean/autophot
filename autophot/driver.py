@@ -2935,7 +2935,6 @@ class AutomatedPhotometry:
                     from .calibration.catalog import (
                         Catalog as _Catalog,
                         AUTO_OPTIMIZE_CATALOGS as _AUTO_CATALOGS,
-                        AUTO_OPTIMIZE_EXCLUDED as _AUTO_EXCLUDED,
                         plot_optimized_catalog_coverage as _plot_coverage,
                         _footprints_from_image_infos as _mk_footprints,
                         _footprint_region,
@@ -3427,7 +3426,6 @@ class AutomatedPhotometry:
                                     _pool = {
                                         _cat._normalize_catalog_name(str(c))
                                         for c in _cand
-                                        if str(c) not in _AUTO_EXCLUDED
                                     }
                                     if isinstance(_use_cat, dict):
                                         _pool |= {
@@ -3605,11 +3603,10 @@ class AutomatedPhotometry:
                                 for _c in _rank.index:
                                     _push(_c)
                         for _c in _AUTO_CATALOGS:
-                            if _c not in _AUTO_EXCLUDED:
-                                _push(_c)
+                            _push(_c)
                         # Gaia is already in the scan list; the explicit
-                        # push keeps it as a valid last resort even if it
-                        # is re-excluded from the bulk scan later.
+                        # push keeps it as a valid last resort even if the
+                        # bulk scan skipped it.
                         _push("gaia")
                         return _ordered
 

@@ -1156,8 +1156,7 @@ GaiaXPy \citep{weiler2023gaiaxpy} and SVO filter transmission curves
 \code{sdss} \citep{york2000sdss}, \code{apass}
 \citep{henden2016apass}, \code{2mass} \citep{skrutskie2006twomass},
 \code{legacy} (DESI Legacy Imaging Surveys; \citealp{dey2019legacy}),
-\code{skymapper} \citep{wolf2018skymapper}, \code{tic} (TESS Input
-Catalog; currently excluded from the \code{auto} scan as untested),
+\code{skymapper} \citep{wolf2018skymapper},
 \code{custom} (user CSV; \code{catalog\_custom\_fpath}), and
 \code{gaia\_custom} -- a curve-map custom catalogue built by convolving
 Gaia XP spectra with user-supplied band transmission curves
@@ -2049,7 +2048,7 @@ header convention.
 
 Bundled with the package. Maps each catalogue backend
 (\code{gaia}, \code{refcat}, \code{pan\_starrs}, \code{sdss},
-\code{apass}, \code{2mass}, \code{legacy}, \code{skymapper}, \code{tic},
+\code{apass}, \code{2mass}, \code{legacy}, \code{skymapper},
 \code{custom}) to its column names for \code{RA}, \code{DEC}, and every
 supported band plus its error column; \code{custom} also maps
 \code{name}, \code{RA\_err}, \code{DEC\_err}. Band keys are

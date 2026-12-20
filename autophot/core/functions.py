@@ -3521,7 +3521,6 @@ _CONFIG_ENUM_VALUES = {
         "apass",
         "2mass",
         "refcat",
-        "tic",
         "skymapper",
         "custom",
     },

@@ -1,7 +1,7 @@
 """Regression tests for the catalog-acquisition adversarial review.
 
 Each test pins one confirmed criticism: schema assumptions that silently
-no-op (APASS ``cls``, TIC ``objType``, the 2MASS dual-table resolution),
+no-op (APASS ``cls``, the 2MASS dual-table resolution),
 the combined build's fail-stop on partially covered member catalogs,
 epoch-mixed rows from clean(), the RefCat2 local cone's missing RA wrap,
 the ``max_distance`` ratchet, process-global astroquery mutation, the
@@ -179,30 +179,6 @@ class TestGateColumnWarnings:
         with caplog.at_level(logging.WARNING):
             missing = _warn_missing_gate_columns(df, "skymapper")
         assert not missing
-
-
-class TestTicObjType:
-    """TIC objType is a string ('STAR'), not the 0x300000 bitmask the
-    numeric comparison assumed - the star cut never fired."""
-
-    def test_string_objtype_filters_nonstars(self, tmp_path, monkeypatch):
-        import astroquery.mast
-
-        tbl = Table()
-        tbl["ID"] = [1, 2, 3]
-        tbl["ra"] = [150.0, 150.001, 150.002]
-        tbl["dec"] = [30.0, 30.001, 30.002]
-        tbl["objType"] = ["STAR", "EXT-SRC", "STAR"]
-        tbl["rmag"] = [15.0, 16.0, 15.5]
-        tbl["e_rmag"] = [0.01] * 3
-        tbl["Tmag"] = [15.0, 16.0, 15.5]
-        tbl["e_Tmag"] = [0.01] * 3
-        monkeypatch.setattr(
-            astroquery.mast.Catalogs, "query_region", lambda *a, **k: tbl
-        )
-        cat = _make_catalog(tmp_path)
-        out = cat.download(CENTER, "tic", radius=10, target_name="T1")
-        assert len(out) == 2
 
 
 class TestGaiaStaleCache:
