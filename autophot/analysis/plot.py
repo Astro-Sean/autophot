@@ -835,10 +835,13 @@ class Plot:
                     )
                 )
             if legend_handles:
+                # Anchor the legend's bottom edge just above the figure
+                # so it clears the per-panel titles; the tight savefig
+                # bbox grows the canvas to include it.
                 fig.legend(
                     handles=legend_handles,
-                    loc="upper center",
-                    bbox_to_anchor=(0.5, 1.0),
+                    loc="lower center",
+                    bbox_to_anchor=(0.5, 1.01),
                     ncol=len(legend_handles),
                     fontsize=8,
                     frameon=False,
