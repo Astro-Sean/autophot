@@ -1055,9 +1055,10 @@ remove_stale_autophot_code
 
 # -----------------------------------------------------------------------------
 # Commit and push the release changes: README citation refresh, version bump,
-# requirements sync, the refreshed example-notebook outputs, and the
-# notebook's tested package version. Warn-only: a git failure must not fail a
-# build that already uploaded successfully.
+# requirements sync, the refreshed example-notebook outputs, the notebook's
+# tested package version, and the re-rendered docs PDFs and run figures.
+# Warn-only: a git failure must not fail a build that already uploaded
+# successfully.
 # -----------------------------------------------------------------------------
 if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   # Refresh the committed example-notebook outputs (plots, printed results)
@@ -1092,6 +1093,36 @@ if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/n
       rm -f "${NB_OUTPUT}"
     fi
   fi
+  # Re-render the committed LaTeX docs so the pushed PDFs match their
+  # sources (and, for the plot guide, this release's run figures).
+  # Warn-only: a missing TeX engine or a failed compile must not fail a
+  # build that already uploaded successfully.
+  TEX_CMD=""
+  if command -v tectonic >/dev/null 2>&1; then
+    TEX_CMD="tectonic"
+  elif conda run -n textools tectonic --version >/dev/null 2>&1; then
+    TEX_CMD="conda run -n textools tectonic"
+  fi
+  if [[ -z "${TEX_CMD}" ]]; then
+    log "WARNING: no LaTeX engine found (tectonic on PATH or the textools env); skipping docs re-render."
+  else
+    # Re-vendor the run figures the plot guide embeds, so its PDF shows
+    # this release's plots.
+    if [[ -d "${REPO_ROOT}/examples/example_data_REDUCED/images" ]]; then
+      mkdir -p "${REPO_ROOT}/docs/figures/example_run"
+      cp -f "${REPO_ROOT}"/examples/example_data_REDUCED/images/*.png \
+          "${REPO_ROOT}/docs/figures/example_run/" || \
+        log "WARNING: could not refresh docs/figures/example_run."
+    fi
+    while IFS= read -r pdf_path; do
+      tex_path="${pdf_path%.pdf}.tex"
+      [[ -f "${REPO_ROOT}/${tex_path}" ]] || continue
+      log "Re-rendering ${tex_path}..."
+      if ! (cd "${REPO_ROOT}/docs" && ${TEX_CMD} "$(basename "${tex_path}")") >/dev/null 2>&1; then
+        log "WARNING: ${tex_path} failed to compile; the committed PDF may be stale."
+      fi
+    done < <(git -C "${REPO_ROOT}" ls-files 'docs/*.pdf')
+  fi
   # conda/recipe/ is gitignored (local build recipe), so it is not staged.
   git add \
     README.md \
@@ -1099,7 +1130,8 @@ if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/n
     pyproject.toml \
     requirements.txt \
     CITATION.cff \
-    examples/run_autophot.ipynb
+    examples/run_autophot.ipynb \
+    docs
   if git diff --cached --quiet; then
     log "No staged changes; nothing to commit."
   else
