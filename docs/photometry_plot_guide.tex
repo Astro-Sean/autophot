@@ -740,10 +740,10 @@ S_{\rm MF}(x) \;=\; \frac{\sum_i w_i p_i d_i}
 evaluated at every pixel with the difference-image PSF $p$; the
 backend-agnostic equivalent of ZOGY's $S_{\rm corr}$
 \citep{zackay2016proper}. The map's own null distribution calibrates
-it: at the target the map reads \code{mf\_map\_snr}$=85.7$, and
-divided by the local null width it is \code{mf\_map\_zcal}$=60.5$
+it: at the target the map reads \code{mf\_map\_snr}$=75.5$, and
+divided by the local null width it is \code{mf\_map\_zcal}$=54.2$
 ``sigma of this annulus'', with empirical tail fraction
-\code{mf\_map\_pfalse}$=6\times10^{-4}$. This is the number the
+\code{mf\_map\_pfalse}$=5.6\times10^{-4}$. This is the number the
 detection machinery consumes, and the reason the faint positive blob
 in the difference inset is a detection rather than a suggestion.
 
@@ -752,11 +752,21 @@ verification figure (\code{Target\_Verification\_<base>.png}, enabled
 by \code{photometry.plot\_target\_verification}), which draws the
 difference, $S_{\rm corr}$, and calibrated matched-filter panels as
 37-pixel cutouts centred on the requested position, marking the fitted
-position for comparison. It was written after this example run and is
-described in Section~\ref{sec:tvf}.
+position for comparison (Figure~\ref{fig:tvf}).
 
 \subsection{The target verification figure}
 \label{sec:tvf}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.97\textwidth]{\figdir/Target_Verification_images.png}
+\caption{Target verification cutouts for this run: difference image,
+$S_{\rm corr}=D/\sqrt{V_D}$ (``direct score'' scaled by its local
+noise), and the matched-filter map divided by its local null width.
+The magenta circle marks the requested position and the cyan cross the
+fitted position.}
+\label{fig:tvf}
+\end{figure}
 
 The verification figure condenses the detection logic into three
 cutouts at the requested position: the raw difference, the direct
@@ -766,9 +776,10 @@ and the scan map of Equation~\ref{eq:mf} divided by its local null
 width. The reading rule mirrors the gate in
 \code{core/detection.py}: a real source is compact and centred in all
 three, while a significance peak with nothing in the difference panel
-is a residual artifact. The figure is advisory; the numeric verdicts
-it displays (\code{detection\_check}, \code{magnitude\_check}) are
-columns, not pixels.
+is a residual artifact. In this run the recovered flux is compact,
+centred, and present in all three panels. The figure is advisory; the
+numeric verdicts it displays (\code{detection\_check},
+\code{magnitude\_check}) are columns, not pixels.
 
 %======================================================================
 \section{How deep the data go}
@@ -801,15 +812,15 @@ the transition. The fit uses every trial, not just the binned
 fractions, and a site bootstrap distributes $m_{50}$.
 
 Figure~\ref{fig:completeness} shows both detection thresholds on this
-frame. The adopted crossings sit at instrumental $m_{50}=-1.99\pm0.07$
-for $\mathrm{S/N}\ge3$ and $-2.46\pm0.04$ for $\mathrm{S/N}\ge5$, which
-through the PSF zero-point are the apparent limits $19.9$ and
-$19.4$~mag. The numbers carry the logic of the whole document:
+frame. The adopted crossings sit at instrumental
+$m_{50}=-2.48\pm0.05$ for both $\mathrm{S/N}\ge3$ and
+$\mathrm{S/N}\ge5$, which through the PSF zero-point is the apparent
+limit $19.4$~mag. The numbers carry the logic of the whole document:
 detections are reported down to $\mathrm{S/N}=3$ (with the matched-
 filter and empirical-FAP corroboration described in
-Section~\ref{sec:subcheck}), while non-detections quote the
-$\mathrm{S/N}\ge5$ limit, the stricter bound. The target itself at
-$i=16.60$ is nearly three magnitudes above even the shallow limit,
+Section~\ref{sec:subcheck}), and the delivered \code{limiting\_mag} is
+the $m_{50}$ measured at that same detection threshold. The target
+itself at $i=16.60$ is nearly three magnitudes above the limit,
 consistent with its firm detection.
 
 Because trials inherit the pipeline's own systematics, this is a
