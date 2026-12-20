@@ -98,10 +98,12 @@ agents.md
 # Generated test artifacts (test code itself is versioned)
 tests/MaxiMask/output/
 
-# Regenerated figure outputs (the README PNG stays tracked)
+# Regenerated figure outputs (the README PNGs stay tracked)
 figures/*.pdf
 figures/*.json
 !figures/citations_over_time.png
+!figures/example_subtraction.png
+!docs/figures/example_run/*.png
 
 # Local debug/cluster scripts (not production)
 scripts/debug_*.py
