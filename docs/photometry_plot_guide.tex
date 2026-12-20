@@ -12,6 +12,7 @@
 \usepackage{xcolor}
 \usepackage{caption}
 \captionsetup{font=small,labelfont=bf}
+\usepackage{placeins}
 \usepackage{enumitem}
 \usepackage{microtype}
 \usepackage{hyperref}
@@ -73,6 +74,7 @@ deeper algorithm reference is \code{docs/autophot\_methods.pdf};
 parameter names refer to \code{autophot/data/default\_input.yml}.
 \end{abstract}
 
+\FloatBarrier
 \section{The example run and the conventions it uses}
 \label{sec:setup}
 
@@ -109,9 +111,11 @@ Three conventions run through every measurement and every plot.
 \end{enumerate}
 
 %======================================================================
+\FloatBarrier
 \section{The frame and its contents}
 %======================================================================
 
+\FloatBarrier
 \subsection{Background estimation}
 \label{sec:background}
 
@@ -158,6 +162,7 @@ subtracted panel (meshes too coarse for the sky structure), or an RMS
 map brighter than the science histogram justifies (a mask that leaked
 real sources into the background).
 
+\FloatBarrier
 \subsection{Which sources the pipeline sees}
 \label{sec:sourcecheck}
 
@@ -187,6 +192,7 @@ the frame's median seeing is either a galaxy, a blend, or a defect,
 and the per-pool vetoes exist to catch exactly those. Section
 \ref{sec:fwhm} shows the same information as a scatter plot.
 
+\FloatBarrier
 \subsection{Detector linearity and saturation}
 \label{sec:linearity}
 
@@ -250,6 +256,7 @@ means saturated or nonlinear stars, and any calibrator in the downturn
 would drag the zero-point low (saturated stars measure fainter than
 they are, so the fitted ZP underestimates the true offset).
 
+\FloatBarrier
 \subsection{Image FWHM and the star pool}
 \label{sec:fwhm}
 
@@ -288,9 +295,11 @@ fanning toward faint stars is measurement noise, expected and
 harmless, visible here below $m_{\rm inst}\approx-9$.
 
 %======================================================================
+\FloatBarrier
 \section{Aperture photometry}
 %======================================================================
 
+\FloatBarrier
 \subsection{Choosing the aperture: the curve of growth}
 \label{sec:cog}
 
@@ -325,6 +334,7 @@ $1.85\times$FWHM, the 95\% enclosed-energy point: large enough that
 the aperture correction is small and stable, small enough that the
 annulus still sees mostly sky.
 
+\FloatBarrier
 \subsection{The measurement itself}
 \label{sec:aperture}
 
@@ -386,9 +396,11 @@ ap}=106.5\pm2.7$~e$^-$~s$^{-1}$, i.e.\ S/N $=39.1$, and
 Equation~\ref{eq:sigmam} gives $\sigma_{m_{\rm inst}}=0.028$~mag.
 
 %======================================================================
+\FloatBarrier
 \section{PSF photometry}
 %======================================================================
 
+\FloatBarrier
 \subsection{Building the empirical PSF}
 \label{sec:epsf}
 
@@ -446,6 +458,7 @@ $[0.85,1.5]\times$ the image FWHM and falls back to an analytic Moffat
 fourteen stars went into it, which is thin; the consequences appear in
 the next section.
 
+\FloatBarrier
 \subsection{Fitting the target}
 \label{sec:psffit}
 
@@ -501,6 +514,7 @@ and the aperture channel ($\mathrm{S/N}=39$, much less
 model-dependent) is the measurement to trust on this epoch.
 
 %======================================================================
+\FloatBarrier
 \section{Photometric calibration}
 \label{sec:zeropoint}
 %======================================================================
@@ -569,6 +583,7 @@ channel gives $-5.068+21.665=16.60\pm0.04$~mag, quoted in
 measurement.
 
 %======================================================================
+\FloatBarrier
 \section{Template subtraction}
 %======================================================================
 
@@ -576,6 +591,7 @@ The example's science case needs the host galaxy removed. Four stages
 prepare the template before any subtraction happens, and each has its
 plot.
 
+\FloatBarrier
 \subsection{Matching the flux scale}
 \label{sec:fluxmatch}
 
@@ -607,6 +623,7 @@ single multiplicative scale works everywhere; a curved or scattered
 one means the two frames have different response shapes and a
 position-dependent or colour-dependent scale is needed.
 
+\FloatBarrier
 \subsection{Matching the geometry}
 \label{sec:alignment}
 
@@ -651,6 +668,7 @@ bright ridge toward the bottom right ($\sim$0.8~px) is where the
 residuals are worst and where subtraction artifacts should be looked
 for first.
 
+\FloatBarrier
 \subsection{Matching the PSFs}
 \label{sec:kernel}
 
@@ -689,6 +707,7 @@ frame, below the $\sim$3\% threshold at which the discrepancy enters
 the photometric error budget, so it is recorded as the
 \code{flux\_scale\_discrep\_pct} column only.
 
+\FloatBarrier
 \subsection{The difference image and its significance}
 \label{sec:subcheck}
 
@@ -754,6 +773,7 @@ difference, $S_{\rm corr}$, and calibrated matched-filter panels as
 37-pixel cutouts centred on the requested position, marking the fitted
 position for comparison (Figure~\ref{fig:tvf}).
 
+\FloatBarrier
 \subsection{The target verification figure}
 \label{sec:tvf}
 
@@ -782,6 +802,7 @@ numeric verdicts it displays (\code{detection\_check},
 \code{magnitude\_check}) are columns, not pixels.
 
 %======================================================================
+\FloatBarrier
 \section{How deep the data go}
 \label{sec:limits}
 %======================================================================
@@ -832,6 +853,7 @@ their scatter and rescales reported errors when they systematically
 misjudge the true noise.
 
 %======================================================================
+\FloatBarrier
 \section{From plot to number}
 %======================================================================
 
@@ -873,6 +895,7 @@ wrong, the diagnostic folder is where the explanation lives, and it is
 read in the order this document was written.
 
 %======================================================================
+\FloatBarrier
 \section{Further reading}
 %======================================================================
 
@@ -891,6 +914,7 @@ implementations of \code{EPSFBuilder}, \code{PSFPhotometry}, and
 \code{Background2D}. The pipeline paper is \citet{brennan2022autophot}
 and the code lives at \url{https://github.com/Astro-Sean/autophot}.
 
+\FloatBarrier
 \bibliography{references}
 
 \end{document}
