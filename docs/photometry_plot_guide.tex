@@ -216,8 +216,8 @@ m_{\rm peak} \;=\; m_{\rm inst} + b ,
 \end{equation}
 with $b$ set by the PSF concentration. The run measures $b=2.83$~mag,
 i.e.\ the brightest pixel carries about $10^{-0.4b}\approx7\%$ of the
-starlight, consistent with a $\sim$3~pixel FWHM. The interest is the
-bright end: when pixels approach the full-well depth the peak stops
+starlight, consistent with a $\sim$3~pixel FWHM. Saturation shows up
+at the bright end: when pixels approach the full-well depth the peak stops
 growing while the wings keep adding flux, so saturated stars peel off
 the line toward fainter $m_{\rm peak}$ than the relation predicts.
 When the header supplies a SATURATE level the plot shades that regime;
@@ -361,7 +361,7 @@ rather than source wings. In Figure~\ref{fig:aptarget} the slice
 profiles show the source sitting on a flat pedestal; the dashed level
 is $B_{\rm ann}$.
 
-The error is where photometry gets interesting. The propagated
+The error budget deserves more room than the flux. The propagated
 variance has three terms:
 \begin{equation}
 \sigma_F^2 \;=\;
@@ -420,7 +420,7 @@ replaces the question ``how much light is inside this circle'' with
 ``what amplitude of the known profile lives at this position'', which
 is both more precise and deblendable.
 
-The catch is that the profile must be known. AutoPhOT builds it from
+The profile must be known: AutoPhOT builds it from
 the frame itself using photutils' \code{EPSFBuilder}
 \citep{bradley2022photutils,anderson2000epsf}: cutouts of vetted,
 isolated, unsaturated stars are flux-normalised inside a common
@@ -507,10 +507,9 @@ the held-out validation measures a model uncertainty of about 50\%,
 and the delivered error becomes $\sigma_F=68.6$~e$^-$~s$^{-1}$ on
 $F_{\rm PSF}=130.5$, an S/N of 1.9 that flags the epoch LOW\_SN. The
 statistical component alone (\code{flux\_PSF\_err\_stat}) is just
-1.9; the model floor is doing all the work. That is the point of the
-term: the pipeline did not fail to fit, it measured correctly that a
-fourteen-star ePSF cannot be trusted to better than half the flux,
-and the aperture channel ($\mathrm{S/N}=39$, much less
+2.0; the model floor is doing all the work, which is the term's
+purpose: a fourteen-star ePSF cannot be trusted to better than half
+the flux, so the aperture channel ($\mathrm{S/N}=39$, much less
 model-dependent) is the measurement to trust on this epoch.
 
 %======================================================================
@@ -551,7 +550,7 @@ $F_{\rm ap}$. Applying each ZP to its own channel reproduces the same
 calibrated magnitude for the target, $16.60$ and $16.58$~mag
 respectively, as it must.
 
-Two details of the fitting matter more than the fit itself. First,
+Two details of the fit deserve attention. First,
 outlier rejection uses a per-point pull,
 $|\delta_i|<3\sqrt{\mathrm{MAD}_{\rm clip}^2+\sigma_i^2}$, seeded on
 the densest $\Delta m$ locus, so discrepant high-precision points
@@ -569,9 +568,9 @@ statistics can reduce. The 0.02--0.03~mag errors on this frame are the
 scatter and formal terms; the systematic floor is what keeps a
 dense-field zero-point honest at the few-millimag level.
 
-The fitted slope deserves a word. The plot also fits
-$m_{\rm cal}$ against $m_{\rm inst}$ freely and recovers
-$0.998\pm0.022$, i.e.\ slope one within errors: the instrumental scale
+The free slope is a separate check: the plot also fits
+$m_{\rm cal}$ against $m_{\rm inst}$ without fixing the slope and
+recovers $0.998\pm0.022$, i.e.\ slope one within errors: the instrumental scale
 is linear across the magnitude range used, which is the assumption
 every calibration makes. A measured slope far from one is a red flag
 for nonlinearity (Section~\ref{sec:linearity}), a wrong filter, or a
@@ -615,8 +614,7 @@ in the flux scale, i.e.\ the template carries about
 $10^{0.4\times0.929}\approx2.3\times$ the effective counts of the
 science frame. The three diamonds at upper right are sources rejected
 by the PSF-quality vetoes; the lower panel is the same comparison in
-S/N space and is used to reason about how much deeper the template
-actually is.
+S/N space and shows how much deeper the template is.
 
 The plotted relation is also the diagnostic: a straight locus means a
 single multiplicative scale works everywhere; a curved or scattered
@@ -664,7 +662,7 @@ The right panel of Figure~\ref{fig:alignvec} is the honest version of
 the test. A good global RMS can hide a locally bad alignment, and what
 matters for subtraction is the residual \emph{near each source}, so
 the interpolated residual field is drawn over the whole frame: the
-bright ridge toward the bottom right ($\sim$0.8~px) is where the
+bright ridge toward the bottom right ($\sim$0.9~px) is where the
 residuals are worst and where subtraction artifacts should be looked
 for first.
 
@@ -714,10 +712,10 @@ the photometric error budget, so it is recorded as the
 \begin{figure}[ht]
 \centering
 \includegraphics[width=\textwidth]{\figdir/Subtraction_Check_images.png}
-\caption{The subtraction products: science, matched reference,
-difference, and matched-filter significance, each with a zoom on the
-target. Cyan boxes mark the matched sources used for alignment and
-flux scaling; magenta hatching marks masked pixels.}
+\caption{The subtraction products: science, matched reference, and
+difference, each with a zoom on the target. Cyan boxes mark the
+matched sources used for alignment and flux scaling; magenta hatching
+marks masked pixels.}
 \label{fig:subcheck}
 \end{figure}
 
@@ -729,7 +727,7 @@ around field stars would mean kernel or alignment mismatch; extended
 grey residuals around the galaxy mean structured host light the
 template does not share.
 
-The fourth panel needs the noise model. Rather than assuming
+Judging the difference panel needs the noise model. Rather than assuming
 $\mathrm{Var}_D=\sigma_{\rm sci}^2+\sigma_{\rm tpl}^2$, the pipeline
 propagates a per-pixel variance
 \begin{equation}
@@ -748,9 +746,9 @@ extra variance. The same $V_D$ weights the target photometry on
 difference epochs, which is why a transient sitting on a steep
 gradient reports a larger, honest error.
 
-The direct significance map is $S_{\rm corr}=D/\sqrt{V_D}$; the
-plotted fourth panel is its matched-filtered version, the scan
-statistic
+The direct significance map is $S_{\rm corr}=D/\sqrt{V_D}$, written
+as \code{*\_scorr\_*.fits}; the detection machinery instead consumes
+its matched-filtered version, the scan statistic
 \begin{equation}
 S_{\rm MF}(x) \;=\; \frac{\sum_i w_i p_i d_i}
 {\sqrt{\sum_i w_i p_i^2}}, \qquad w_i=1/V_{D,i},
@@ -762,9 +760,10 @@ backend-agnostic equivalent of ZOGY's $S_{\rm corr}$
 it: at the target the map reads \code{mf\_map\_snr}$=75.5$, and
 divided by the local null width it is \code{mf\_map\_zcal}$=54.2$
 ``sigma of this annulus'', with empirical tail fraction
-\code{mf\_map\_pfalse}$=5.6\times10^{-4}$. This is the number the
-detection machinery consumes, and the reason the faint positive blob
-in the difference inset is a detection rather than a suggestion.
+\code{mf\_map\_pfalse}$=5.6\times10^{-4}$. It is written as
+\code{mfsig\_*.fits}, drawn in Figure~\ref{fig:tvf}, and is the
+reason the faint positive blob in the difference inset is a
+detection rather than a suggestion.
 
 On subtraction epochs the same products feed the advisory target
 verification figure (\code{Target\_Verification\_<base>.png}, enabled
@@ -882,8 +881,8 @@ Plot & Controls & Recorded in \\
 \code{Flux\_Comparison\_*} & FSCALE & subtraction header \\
 \code{Alignment\_*} & residual RMS $\to\sigma_{\rm ast}$ & \code{Alignment\_<base>.json}, \code{ALIGRMS} \\
 \code{SFFT\_Kernel\_*} & matching kernel $K$ & kernel FITS products \\
-\code{Subtraction\_Check\_*} & $D$, $V_D$, scan map & \code{diff\_*.fits}, \code{mfsig\_*.fits} \\
-\code{Target\_Verification\_*} & detection corroboration & \code{detection\_check}, \code{magnitude\_check} \\
+\code{Subtraction\_Check\_*} & difference quality $D$, $V_D$ & \code{diff\_*.fits} \\
+\code{Target\_Verification\_*} & $S_{\rm corr}$, scan-map check & \code{*\_scorr\_*.fits}, \code{mfsig\_*.fits}, \code{detection\_check} \\
 \code{Completeness\_*} & $m_{50}$ per S/N threshold & limiting-magnitude columns \\
 \bottomrule
 \end{tabular}
