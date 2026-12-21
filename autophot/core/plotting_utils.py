@@ -412,6 +412,9 @@ def autophot_colorbar(mappable, cax=None, ax=None, *, powerlimits=(-2, 2), **kwa
         fmt.set_scientific(True)
         axis = cbar.ax.yaxis if cbar.orientation == "vertical" else cbar.ax.xaxis
         axis.set_major_formatter(fmt)
+        # set_ticks()/update_ticks() restore cbar.formatter onto the axis;
+        # point it at the sci formatter so later re-ticking keeps it.
+        cbar.formatter = fmt
     if cbar.orientation == "horizontal":
         # The x10^n offset text sits at the bar's right end, on the same
         # line as a top-positioned axis label on narrow bars.  Lifting the

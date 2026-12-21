@@ -394,6 +394,19 @@ class Plot:
                 ax.set_ylim(0, ref_height)
                 ax.set_title(title, fontsize=10, pad=5)
                 ax.set_xlabel("X [Pixel]", fontsize=9)
+                # wspace is near zero, so a panel's edge tick label and
+                # its neighbour's opposite edge tick read as one number
+                # ("1000"+"0" -> "10000").  Prune only the shared edges:
+                # the frame keeps 0 on the first panel and the full-width
+                # tick on the last.
+                _prune = (
+                    "both"
+                    if 0 < i < n_images - 1
+                    else ("upper" if i < n_images - 1 else ("lower" if i > 0 else None))
+                )
+                if _prune is not None:
+                    from matplotlib.ticker import MaxNLocator
+                    ax.xaxis.set_major_locator(MaxNLocator(nbins=6, prune=_prune))
                 if i == 0:
                     ax.set_ylabel("Y [Pixel]", fontsize=9)
                 else:
@@ -2976,6 +2989,14 @@ class Plot:
                             va="top" if _near_top else "bottom",
                             clip_on=True,
                             zorder=6,
+                            bbox=dict(
+                                facecolor=PLOT_COLORS.get(
+                                    "stats_bbox", "white"
+                                ),
+                                alpha=0.75,
+                                edgecolor="none",
+                                pad=1.2,
+                            ),
                         )
                 # Anchor the colorbar to the axes so it matches the plot
                 # height exactly (the aspect-equal axes is shorter than
